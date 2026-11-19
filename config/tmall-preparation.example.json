@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "platform": {
+    "name": "tmall",
+    "site_url": "",
+    "brand": "",
+    "category": "",
+    "access_mode": "browser_session",
+    "product_urls": [],
+    "account_id": "",
+    "credential_env": ""
+  },
+  "vision": {
+    "service": "Relay Station / Qwen 3.5 Omni Plus (documented vision and tools; live unverified)",
+    "api_docs_url": "https://www.yuque.com/moxinqian/relay-station/44de43beb1bcdc92d1de8b85c8303c8e",
+    "base_url": "https://relay-station.czyfwpla.cn/v1",
+    "api_type": "relay_chat_completions",
+    "model_id": "qwen3.5-omni-plus",
+    "api_key_env": "VSA_RELAY_API_KEY"
+  },
+  "images": {
+    "service": "Relay Station / Seedream 5.0 Pro (live unverified)",
+    "api_docs_url": "https://www.yuque.com/moxinqian/relay-station/384e3768e9ff3db7feeb666305097ce7",
+    "base_url": "https://relay-station.czyfwpla.cn/v1",
+    "api_type": "relay_async_images",
+    "model_id": "doubao-seedream-5-0-pro",
+    "api_key_env": "VSA_RELAY_API_KEY"
+  },
+  "acceptance": {
+    "target_url": "",
+    "target_image": "",
+    "currency": "CNY",
+    "budget_amount": null,
+    "max_model_requests": 100,
+    "max_image_calls": 1,
+    "allow_remote_assets": null,
+    "live_test_authorized": false
+  }
+}

@@ -1,0 +1,44 @@
+{
+  "total_token_limit": 1000000,
+  "execution": "custom",
+  "platform_adapter": "visual_style_agent.frozen_platform:FrozenPlatform",
+  "platform_options": {
+    "reference_manifest": "verification/reference-set.json"
+  },
+  "learning_only": true,
+  "image_adapter": "disabled",
+  "allow_remote_assets": false,
+  "text_model": {
+    "model_id": "glm-5.3",
+    "provider_module": "services/pi-runner/providers/relay-chat.mjs",
+    "provider_options": {
+      "base_url": "https://relay-station.czyfwpla.cn/v1",
+      "max_tokens": 4096,
+      "stream": false,
+      "timeout_ms": 120000,
+      "thinking": {
+        "type": "enabled"
+      },
+      "reasoning_effort": "high",
+      "response_format": {
+        "type": "json_object"
+      }
+    }
+  },
+  "vision_model": {
+    "model_id": "qwen3.5-omni-plus",
+    "provider_module": "services/pi-runner/providers/relay-chat.mjs",
+    "provider_options": {
+      "max_tokens": 4096,
+      "timeout_ms": 120000
+    }
+  },
+  "limits": {
+    "image_calls": 0,
+    "model_requests": 60,
+    "stage_requests": 3,
+    "stage_tools": 4,
+    "timeout_seconds": 120
+  },
+  "learning_images": true
+}

@@ -1,0 +1,21 @@
+name: Offline regression
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    env:
+      VSA_RELAY_LIVE_ENABLED: '0'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m venv .venv
+      - run: .venv/bin/python -m pip install -r requirements.lock
+      - run: npm ci --prefix services/pi-runner
+      - run: .venv/bin/python -B .codex-local/tools/check.py
+      - run: node --test services/pi-runner/*test.mjs

@@ -1,0 +1,253 @@
+from __future__ import annotations
+
+import hmac
+import json
+import os
+import secrets
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from .domain import AgentError
+from .links import isolated_probe, start_link_workers
+from .service import Service, ServiceError
+from .storage import canonical
+
+
+def api_token(root: Path):
+    root.mkdir(parents=True,exist_ok=True)
+    path=root/"api-token"
+    try:
+        fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
+    except FileExistsError:
+        if path.is_symlink() or path.stat().st_mode & 0o077:raise AgentError("API token file must be a private regular file (mode 0600)")
+    else:
+        with os.fdopen(fd,"w") as stream:stream.write(secrets.token_urlsafe(32))
+    value=path.read_text().strip()
+    if len(value)<32:raise AgentError("API token is too short")
+    return value
+
+
+class APIServer(ThreadingHTTPServer):
+    daemon_threads=True
+    allow_reuse_address=True
+
+    def __init__(self, root: Path, host="127.0.0.1", port=8765, token: str | None=None, origins=(), validator=isolated_probe, with_worker=False):
+        if host!="127.0.0.1":raise AgentError("The local API only binds to 127.0.0.1")
+        self.root=root.resolve();self.token=token or api_token(self.root)
+        self.origins=set(origins)
+        if any(urlsplit(o).scheme not in {"http","https"} or not urlsplit(o).hostname or o=="*" for o in origins):
+            raise AgentError("Explicit HTTP frontend origins are required")
+        self.stop_workers=threading.Event()
+        self.link_threads=[]
+        self.production_thread=None
+        super().__init__((host,port),Handler)
+        self.link_threads=start_link_workers(self.root,self.stop_workers,validator)
+        if with_worker:
+            def produce():
+                from .worker import Worker
+                worker=Worker(self.root)
+                try:
+                    while not self.stop_workers.is_set():
+                        worker.once()
+                        self.stop_workers.wait(.5)
+                finally:worker.close()
+            self.production_thread=threading.Thread(target=produce,name='vsa-production',daemon=True)
+            self.production_thread.start()
+
+    def server_close(self):
+        self.stop_workers.set()
+        super().server_close()
+        for thread in self.link_threads:thread.join(timeout=.2)
+        if self.production_thread:self.production_thread.join(timeout=1)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version="HTTP/1.1"
+
+    def setup(self):
+        super().setup();self.connection.settimeout(10)
+
+    def log_message(self,*args):pass
+
+    def _origin(self):
+        origin=self.headers.get("Origin")
+        own={f"http://127.0.0.1:{self.server.server_port}",f"http://localhost:{self.server.server_port}"}
+        if origin and origin not in own | self.server.origins:raise ServiceError(403,"Origin is not allowed")
+        host=self.headers.get("Host","")
+        if host not in {f"127.0.0.1:{self.server.server_port}",f"localhost:{self.server.server_port}"}:
+            raise ServiceError(403,"Host is not allowed")
+
+    def _auth(self):
+        self._origin()
+        auth=self.headers.get("Authorization","")
+        if not hmac.compare_digest(auth.encode(),("Bearer "+self.server.token).encode()):raise ServiceError(401,"Bearer authentication is required")
+
+    def _headers(self,status,content_type,length=None,extra=None):
+        self.send_response(status)
+        self.send_header("Content-Type",content_type)
+        self.send_header("Cache-Control","no-store")
+        self.send_header("X-Content-Type-Options","nosniff")
+        for key,value in (extra or {}).items():self.send_header(key,value)
+        origin=self.headers.get("Origin")
+        if origin and origin in self.server.origins:
+            self.send_header("Access-Control-Allow-Origin",origin);self.send_header("Vary","Origin")
+        if length is not None:self.send_header("Content-Length",str(length))
+        else:self.send_header("Connection","close");self.close_connection=True
+        if length is not None and self.close_connection:self.send_header("Connection","close")
+        self.end_headers()
+
+    def _json(self,status,value):
+        if status>=400:self.close_connection=True
+        data=canonical(value).encode()
+        self._headers(status,"application/json; charset=utf-8",len(data));self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        try:
+            self._origin()
+            self.send_response(204)
+            if self.headers.get("Origin"):self.send_header("Access-Control-Allow-Origin",self.headers["Origin"])
+            self.send_header("Access-Control-Allow-Methods","GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers","Authorization, Content-Type, Idempotency-Key, If-Match, Last-Event-ID")
+            self.send_header("Content-Length","0");self.end_headers()
+        except ServiceError as error:self._json(error.status,{"error":str(error)})
+
+    def _get(self,service,path,query):
+        parts=path.strip("/").split("/")
+        if path=="/v1/workbench" or path.startswith("/v1/workbench/"):
+            from .workbench_data import WorkbenchView
+            view=WorkbenchView(service)
+            if path=="/v1/workbench":return 200,view.overview()
+            if path=="/v1/workbench/skills":return 200,{"skills":view.skills()}
+            if len(parts)==4 and parts[2]=="runs":
+                return 200,view.detail(parts[3],query.get("images")==["1"])
+            if len(parts)==5 and parts[2]=="skills":return 200,view.skill_text(parts[3],parts[4])
+            if len(parts)==5 and parts[2]=="captures":
+                data=view.capture_image(parts[3],parts[4]).read_bytes()
+                self._headers(200,"image/png",len(data));self.wfile.write(data);return None
+        if path=="/v1/health":return 200,{"status":"ok","production_worker":"running" if self.server.production_thread and self.server.production_thread.is_alive() else "independent","link_worker":"running"}
+        if path=='/v1/production-capabilities':
+            return 200,{'reference_image':True,'composite':True,'deterministic_labels':True,'masked_edit':False,'try_on':False,
+                        'notes':['Reference image generation does not guarantee garment pixels or model pose.','Local composition requires a source-sized user mask; complex scenes require a clean background.','Font metrics, colors and shape must be known before rendering.']}
+        if path=="/v1/jobs":return 200,{"runs":[service.run(r[0]) for r in service.store.db.execute("SELECT id FROM runs ORDER BY created_at")],"standalone_jobs":service.standalone_jobs()}
+        if path=="/v1/schema":
+            from .domain import BatchItem,BatchSubmission,NodeSnapshot,LinkVerdict
+            return 200,{"schema_version":1,"batch":BatchSubmission.model_json_schema(),"item":BatchItem.model_json_schema(),"node":NodeSnapshot.model_json_schema(),"validation":LinkVerdict.model_json_schema()}
+        if path=="/v1/workflow":
+            from .progress import workflow_definition
+            return 200,workflow_definition({"reference_count":int(query.get("reference_count",[5])[0])},query.get("reuse")==["1"])
+        if path=="/v1/snapshot":return 200,service.snapshot()
+        if len(parts)==3 and parts[1]=='standalone':return 200,service.standalone_detail(parts[2])
+        if path=="/v1/tasks":return 200,{"tasks":service.tasks(),"cursor":service.cursor()}
+        if path=="/v1/pending":return 200,{"pending":service.pending(),"cursor":service.cursor()}
+        if path=="/v1/batches":return 200,{"batches":[service.batch(r[0]) for r in service.store.db.execute("SELECT id FROM batches ORDER BY created_at")],"cursor":service.cursor()}
+        if path=="/v1/runs":return 200,{"runs":[service.run(r[0]) for r in service.store.db.execute("SELECT id FROM runs ORDER BY created_at")],"cursor":service.cursor()}
+        if path=="/v1/resources":return 200,{"resources":[dict(r) | {"version":service.store.version("resource",r["resource"])} for r in service.store.db.execute("SELECT resource,reason FROM resource_pauses")],
+            "leases":[dict(r) for r in service.store.db.execute("SELECT resource,run_id,expires_at FROM leases")]}
+        if len(parts)==4 and parts[1]=="budgets":
+            return 200,{"budget":service.scheduler.budget(parts[2],parts[3]),"version":service.store.version("budget",parts[2]+"/"+parts[3])}
+        if path=="/v1/events":
+            after=int(query.get("after",[self.headers.get("Last-Event-ID","0")])[0])
+            if "text/event-stream" in self.headers.get("Accept","") or query.get("stream")==["1"]:
+                service.events(after,1)
+                self._headers(200,"text/event-stream; charset=utf-8")
+                self.wfile.write(b": connected\n\n");self.wfile.flush()
+                while not self.server.stop_workers.is_set():
+                    page=service.events(after,100,query.get("run_id",[None])[0])
+                    for event in page["events"]:
+                        frame=f"id: {event['id']}\nevent: {event['event']}\ndata: {canonical(event)}\n\n".encode()
+                        self.wfile.write(frame)
+                    after=page["next_cursor"]
+                    if not page["events"]:self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    if not page["has_more"]:self.server.stop_workers.wait(.2)
+                return None
+            return 200,service.events(after,int(query.get("limit",[100])[0]),query.get("run_id",[None])[0])
+        if len(parts)==3 and parts[1]=="tasks":
+            task=next((t for t in service.tasks() if t["id"]==parts[2]),None)
+            if not task:raise ServiceError(404,"Unknown task")
+            return 200,task
+        if len(parts)==3 and parts[1]=="batches":return 200,service.batch(parts[2])
+        if len(parts)==3 and parts[1]=="runs":return 200,service.run(parts[2])
+        if len(parts)==4 and parts[1]=='runs' and parts[3]=='delivery':
+            from .delivery import delivery_summary
+            return 200,delivery_summary(service.store,parts[2])
+        if len(parts)==4 and parts[1]=="runs" and parts[3]=="nodes":
+            run=service.run(parts[2]);return 200,{"run_id":parts[2],"version":run["version"],"nodes":run["nodes"],"progress":run["progress"]}
+        if len(parts)==4 and parts[1]=='runs' and parts[3]=='learning-inputs':return 200,service.learning_inputs(parts[2])
+        if len(parts)==4 and parts[1]=='runs' and parts[3]=='presentation':return 200,service.presentation(parts[2])
+        if len(parts)==5 and parts[1]=="runs" and parts[3]=="reviews":return 200,service.review(parts[2],parts[4])
+        if len(parts)==5 and parts[1]=='runs' and parts[3]=='learning-reviews':
+            row=service.store.get(parts[2],'learning_reviews',parts[4])
+            if not row:raise ServiceError(404,'Unknown learning review')
+            return 200,row
+        if len(parts)==5 and parts[1]=="runs" and parts[3]=="stages":
+            row=service.store.db.execute("SELECT key,task,status,result FROM stages WHERE job=? AND key=?",(parts[2],parts[4])).fetchone()
+            if not row:raise ServiceError(404,"Unknown stage")
+            return 200,{"id":row["key"],"task":row["task"],"status":row["status"],"result":json.loads(row["result"]) if row["result"] else None}
+        if len(parts)==4 and parts[1]=="runs" and parts[3]=="events":
+            return 200,service.events(int(query.get("after",[0])[0]),int(query.get("limit",[100])[0]),parts[2])
+        if len(parts)==5 and parts[1]=="runs" and parts[3]=="artifacts":
+            file=service.artifact(parts[2],parts[4]);data=file.read_bytes()
+            kind='application/zip' if file.suffix in {'.skill','.zip'} else 'image/jpeg' if file.suffix in {'.jpg','.jpeg'} else 'image/png'
+            self._headers(200,kind,len(data));self.wfile.write(data);return None
+        if len(parts)==3 and parts[1]=="assets":
+            data=service.asset_path(parts[2]).read_bytes()
+            self._headers(200,"image/png",len(data));self.wfile.write(data);return None
+        if len(parts)==3 and parts[1]=="items":
+            row=service.store.db.execute("SELECT batch_id FROM batch_items WHERE id=?",(parts[2],)).fetchone()
+            if not row:raise ServiceError(404,"Unknown item")
+            return 200,next(i for i in service.batch(row[0])["items"] if i["id"]==parts[2])
+        raise ServiceError(404,"Unknown endpoint")
+
+    def _handle(self,write=False):
+        service=None
+        try:
+            url=urlsplit(self.path);path=unquote(url.path)
+            static={'/':'business.html','/operator':'index.html',
+                    '/ui/business.js':'business.js','/ui/business.css':'business.css',
+                    '/ui/app.js':'app.js','/ui/style.css':'style.css'}
+            if not write and path in static:
+                self._origin()
+                data=(Path(__file__).parent/'workbench'/static[path]).read_bytes()
+                mime='text/html' if not path.startswith('/ui/') else 'text/javascript' if path.endswith('.js') else 'text/css'
+                self._headers(200,mime+'; charset=utf-8',len(data),{
+                    'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+                    'Referrer-Policy':'no-referrer'})
+                self.wfile.write(data);return
+            self._auth()
+            service=Service(self.server.root)
+            if not path.startswith("/v1/"):raise ServiceError(404,"Unknown endpoint")
+            if write:
+                if self.headers.get("Transfer-Encoding"):raise ServiceError(400,"Chunked request bodies are not supported")
+                if self.headers.get("Content-Type","").split(";")[0]!="application/json":raise ServiceError(415,"Use application/json")
+                size=int(self.headers.get("Content-Length","0"))
+                if size<0 or size>8_000_000:raise ServiceError(413,"Request body is too large")
+                self.connection.settimeout(5)
+                body=json.loads(self.rfile.read(size))
+                version=self.headers.get("If-Match")
+                expected=int(version.strip('"')) if version is not None else None
+                result=service.write(path,body,self.headers.get("Idempotency-Key",""),expected)
+            else:
+                stream=path=="/v1/events" and ("text/event-stream" in self.headers.get("Accept","") or parse_qs(url.query).get("stream")==["1"])
+                consistent=path!="/v1/snapshot" and not stream
+                if consistent:service.store.db.execute("BEGIN")
+                try:
+                    result=self._get(service,path,parse_qs(url.query))
+                    if consistent:service.store.db.commit()
+                except BaseException:
+                    if consistent:service.store.db.rollback()
+                    raise
+            if result is not None:self._json(*result)
+        except (BrokenPipeError,ConnectionResetError):pass
+        except ServiceError as error:self._json(error.status,{"error":str(error)})
+        except (AgentError,ValueError,KeyError,TypeError,OSError) as error:
+            self._json(400,{"error":str(error) if not isinstance(error,KeyError) else "Missing required field"})
+        except Exception:
+            self._json(500,{"error":"Internal service error"})
+        finally:
+            if service:service.close()
+
+    def do_GET(self):self._handle()
+    def do_POST(self):self._handle(True)

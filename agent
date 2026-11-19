@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+AGENT_PROJECT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export PYTHONPATH="$AGENT_PROJECT_DIR/src${PYTHONPATH:+:$PYTHONPATH}"
+exec "$AGENT_PROJECT_DIR/.venv/bin/python" -m visual_style_agent --project "$AGENT_PROJECT_DIR" "$@"

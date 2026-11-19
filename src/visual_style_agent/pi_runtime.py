@@ -1,0 +1,758 @@
+from __future__ import annotations
+
+import json
+import base64
+from io import BytesIO
+import os
+import selectors
+import subprocess
+import time
+from uuid import uuid4
+from pathlib import Path
+
+from PIL import Image
+
+from .domain import AgentConfig, AgentError, NeedsInput, TASK_SCHEMAS
+from .storage import Store, canonical, digest, file_hash
+
+
+class PiRuntime:
+    """The ONLY model entry point; even mock stages run through the real pi loop."""
+    def __init__(self, store: Store, job: str, config: AgentConfig, project: Path, tools):
+        self.store, self.job, self.config = store, job, config
+        self.project, self.tools = project, tools
+        self.process = None
+        self.buffer = b""
+        self.selector = None
+        self.stderr = None
+
+    def start(self):
+        if self.process:
+            return
+        runner = (self.project / self.config.pi_runner).resolve()
+        if not runner.is_file():
+            raise AgentError("pi runner is missing; run setup first")
+        log = self.tools.directory / "pi-stderr.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        self.stderr = log.open("ab")
+        self.process = subprocess.Popen(["node", str(runner)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=self.stderr, bufsize=0, cwd=self.project)
+        self.selector = selectors.DefaultSelector()
+        self.selector.register(self.process.stdout, selectors.EVENT_READ)
+        ready=self.read(time.monotonic()+15)
+        if ready.get("type") != "ready" or ready.get("protocol_version") != 1:
+            raise AgentError("pi protocol handshake failed")
+        self.store.event(self.job, "runtime", "pi_ready", ready)
+
+    def send(self, message):
+        self.process.stdin.write((canonical(message)+"\n").encode())
+        self.process.stdin.flush()
+
+    def read(self, deadline):
+        while b"\n" not in self.buffer:
+            self.store.check_cancel(self.job)
+            remaining = deadline-time.monotonic()
+            if remaining <= 0:
+                raise NeedsInput("stage_timeout", "pi stage deadline exceeded")
+            if not self.selector.select(min(remaining,.2)):
+                continue
+            chunk = os.read(self.process.stdout.fileno(), 65536)
+            if not chunk:
+                raise NeedsInput("pi_process_exit", "pi subprocess exited; inspect pi-stderr.log")
+            self.buffer += chunk
+            if len(self.buffer) > 8_000_000:
+                raise AgentError("Oversized pi protocol record")
+        line,self.buffer=self.buffer.split(b"\n",1)
+        return json.loads(line)
+
+    def image_inputs(self, task: str, payload: dict):
+        if task=='evaluate_set':
+            from .image_sets import overview,registered_plan
+            plan=registered_plan(self.store,self.job,payload['plan_sha256'])
+            request=self.store.job(self.job)['request']
+            target={'path':request['target'],'sha256':request['target_hash']}
+            if digest(overview(self.store,self.job,plan,target))!=digest(payload):raise AgentError('Set overview differs from frozen tool outputs')
+            path=Path(payload['sheet']['path'])
+            if file_hash(path)!=payload['sheet']['sha256']:raise AgentError('Set overview pixels changed')
+            return ([{'type':'image','data':base64.b64encode(path.read_bytes()).decode(),'mimeType':'image/jpeg'}],
+                [{'role':'image_set_overview','preview_sha256':payload['sheet']['sha256'],'bindings':payload['image_bindings']}])
+        if self.config.learning_optimization and task=='observe_palette':
+            from .learning_optimization import authorize_relook
+            authorize_relook(self.store,self.job,self.config,digest(payload),payload)
+        if task in {'observe_collection','observe_palette'}:
+            if payload.get('source_previews'):
+                frames={r['asset_id']:r for r in payload['frames']}
+                ids=[r['asset_id'] for r in payload['source_previews']]
+                if len(ids)!=len(set(ids)) or set(ids)!=set(frames):raise AgentError('Collection image bindings differ')
+                images=[];resources=[]
+                for asset in payload['source_previews']:
+                    path=Path(asset['path'])
+                    if file_hash(path)!=asset['sha256'] or asset['source_sha256']!=frames[asset['asset_id']]['source_sha256']:
+                        raise AgentError('Collection source preview changed or belongs to another image')
+                    images.append({'type':'image','data':base64.b64encode(path.read_bytes()).decode(),'mimeType':'image/jpeg'})
+                    resources.append({'role':'collection_source','asset_id':asset['asset_id'],
+                        'source_sha256':asset['source_sha256'],'preview_sha256':asset['sha256']})
+                from .collection_design import verify_detail_view
+                for view in payload.get('source_crops',[]):
+                    if view['asset_id'] not in frames:raise AgentError('Foreign collection detail view')
+                    verify_detail_view(view,frames[view['asset_id']])
+                    images.append({'type':'image','data':base64.b64encode(Path(view['path']).read_bytes()).decode(),'mimeType':'image/jpeg'})
+                    resources.append({'role':'collection_source_detail','asset_id':view['asset_id'],'crop':view['crop'],
+                        'source_sha256':view['source_sha256'],'preview_sha256':view['sha256']})
+                reference=payload.get('product_reference')
+                if reference and reference['asset_id'] not in ids:
+                    path=Path(reference['path'])
+                    if file_hash(path)!=reference['sha256']:raise AgentError('Collection identity reference changed')
+                    images.insert(0,{'type':'image','data':base64.b64encode(path.read_bytes()).decode(),'mimeType':'image/jpeg'})
+                    resources.insert(0,{'role':'product_identity_reference','asset_id':reference['asset_id'],
+                        'source_sha256':reference['source_sha256'],'preview_sha256':reference['sha256']})
+                return images,resources
+            asset=payload['contact_sheet'];path=Path(asset['path'])
+            if file_hash(path)!=asset['sha256']:raise AgentError('Collection contact sheet changed')
+            with Image.open(path) as source:source.verify()
+            return ([{'type':'image','data':base64.b64encode(path.read_bytes()).decode(),'mimeType':'image/jpeg'}],
+                [{'role':'collection_contact_sheet','preview_sha256':asset['sha256'],
+                    'snapshot_sha256':payload['snapshot_sha256'],
+                    'frames':[{'asset_id':r['asset_id'],'tile':r['tile']} for r in payload['frames']]}])
+        if task=='evaluate' and payload.get('quality_contract'):
+            from .quality import contract, view_bytes, comparison_bytes
+            frozen=contract(payload.get('target_asset'),payload['outputs'],payload.get('target_analysis',{}).get('preserve'),payload.get('plan',{}).get('presentation'))
+            if frozen!=payload['quality_contract']:raise AgentError('Quality image contract changed')
+            images=[];resources=[]
+            if frozen['has_target']:
+                for right in (v for v in frozen['views'] if v['role']=='output'):
+                    left=next(v for v in frozen['views'] if v['role']=='target' and v['view']==right['view'])
+                    encoded,preview_hash=comparison_bytes(payload['target_asset'],payload['outputs'][right['output_index']],left,right)
+                    images.append({'type':'image','data':base64.b64encode(encoded).decode(),'mimeType':'image/jpeg'})
+                    resources.append({'role':'comparison','view':right['view'],'output_index':right['output_index'],
+                        'left_target_asset_id':left['asset_id'],'right_output_asset_id':right['asset_id'],
+                        'target_source_sha256':left['source_sha256'],'output_source_sha256':right['source_sha256'],
+                        'preview_sha256':preview_hash})
+                return images,resources
+            for view in frozen['views']:
+                asset=payload['target_asset'] if view['role']=='target' else payload['outputs'][view['output_index']]
+                encoded,preview_hash=view_bytes(asset,view)
+                images.append({'type':'image','data':base64.b64encode(encoded).decode(),'mimeType':'image/jpeg'})
+                resources.append(view | {'preview_sha256':preview_hash})
+            return images,resources
+        assets=[]
+        if task=='evaluate_style':
+            assets.append(payload['reference_asset']|{'role':'style_reference'})
+            assets.extend(asset|{'role':'output'} for asset in payload['outputs'])
+        if task=="observe":
+            product=payload["product"]
+            if self.config.learning_images:
+                from .learning_inputs import prepare_inputs
+                selection,root=prepare_inputs(self.store,self.job,product)
+                for row in selection['images']:
+                    full=selection.get('view_version')==2
+                    assets.append({'path':str(root/row['full_preview' if full else 'preview']),
+                        'sha256':row['full_preview_sha256' if full else 'preview_sha256'],
+                        **{k:row[k] for k in ['asset_id','product_id','role','source_sha256','crop']},
+                        'selected':True,'view':'full' if full else 'detail','source_size':row.get('source_size'),
+                        'crop':[0,0,*row['source_size']] if full else row['crop']})
+                if selection.get('view_version')==2:
+                    assets.extend({'path':str(root/row['preview']),'sha256':row['preview_sha256'],
+                        **{k:row[k] for k in ['asset_id','product_id','role','source_sha256','crop']},
+                        'selected':True,'view':'detail','source_size':row['source_size']} for row in selection['images']
+                        if row['crop']!=[0,0,*row['source_size']])
+            else:assets.append({"path":product["asset"],"sha256":product["sha256"],"role":"observation"})
+        if task in {"analyze_target","plan","evaluate"}:
+            if payload.get("target_asset"):
+                assets.append(payload["target_asset"] | {"role":"target"})
+            if task in {"plan","evaluate"}:
+                references=payload['loaded']['reference_images']
+                if task=='plan' and not payload.get('controlled_selection'):references=references[:self.config.planning_reference_count]
+                assets.extend(asset | {"role":"reference"} for asset in references)
+            if task=="plan" and payload.get("repair_context"):
+                assets.extend(asset | {"role":"previous_output"} for asset in payload["repair_context"]["outputs"])
+            if task=="evaluate":
+                assets.extend(asset | {"role":"output"} for asset in payload["outputs"])
+        images=[];resources=[]
+        for asset in assets:
+            path=Path(asset["path"])
+            if file_hash(path)!=asset["sha256"]:
+                raise AgentError("Visual input hash mismatch")
+            if asset.get('selected'):encoded=path.read_bytes()
+            else:
+                with Image.open(path) as source:
+                    image=source.convert("RGB");image.thumbnail((1024,1024))
+                    data=BytesIO();image.save(data,format="JPEG",quality=85)
+                encoded=data.getvalue()
+            images.append({"type":"image","data":base64.b64encode(encoded).decode(),"mimeType":"image/jpeg"})
+            resources.append({"role":asset["role"],"source_sha256":asset.get('source_sha256',asset['sha256']),"preview_sha256":asset['sha256'] if asset.get('selected') else digest(images[-1])} | ({k:asset[k] for k in ['asset_id','product_id','crop','view','source_size']} if asset.get('selected') else {}))
+        return images,resources
+
+    def run(self, key: str, task: str, payload: dict) -> dict:
+        profile=self.profile(task)
+        policy=self.store.get(self.job,'model_execution_recovery','current')
+        previous=self.store.db.execute('SELECT status FROM stages WHERE job=? AND key=?',(self.job,key)).fetchone()
+        # Completed stages retain their original identities and cached evidence.
+        # A recovery uses a new durable stage identity, never overwrites an
+        # uncertain original request, and keeps the original run/ledger caps.
+        if previous and previous['status']=='succeeded':policy=None
+        elif policy:
+            for revision in range(policy['revision'],0,-1):
+                saved=self.store.db.execute('SELECT status FROM stages WHERE job=? AND key=?',(self.job,f'{key}-execution-{revision}')).fetchone()
+                if saved and saved['status']=='succeeded':
+                    policy=self.store.get(self.job,'model_execution_recovery',str(revision)) or (policy if policy['revision']==revision else None)
+                    if not policy:raise AgentError('Completed recovery stage lost its frozen policy')
+                    break
+        actual_key=f"{key}-execution-{policy['revision']}" if policy else key
+        with self.store.node(self.job,actual_key,"model",payload,task=task,model_id=profile.model_id) as node:
+            try:
+                if self.config.learning_optimization:
+                    from .learning_optimization import run,assert_training_isolation
+                    if task not in {'evaluate','evaluate_style','evaluate_set','generate','plan','plan_set','analyze_target'}:assert_training_isolation(self.config,payload)
+                    result=run(self,actual_key,task,payload)
+                else:result=self._run(actual_key,task,payload,execution_policy=policy)
+            except BaseException:
+                from .model_audit import mark_unknown
+                mark_unknown(self.store,self.job,actual_key)
+                raise
+            node.result=result
+            return result
+
+    def profile(self,task):
+        if self.config.text_model:
+            if self.config.learning_optimization and task=='organize_collection':return self.config.text_model
+            return self.config.vision_model if task in {"observe","observe_collection","observe_palette","organize_collection","analyze_target","plan","evaluate","evaluate_style","evaluate_set"} else self.config.text_model
+        return self.config
+
+    def _paid_collection_response(self,key,payload,input_hash,model,task='observe_collection'):
+        stage=self.store.db.execute('SELECT input_hash FROM stages WHERE job=? AND key=?',(self.job,key)).fetchone()
+        call=self.store.db.execute('SELECT * FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(self.job,key)).fetchone()
+        saved=self.store.get(self.job,'provider_responses',call['id']) if call else None
+        if not (stage and stage['input_hash']==input_hash and call and call['status']=='settled' and call['receipt']
+            and saved and saved['stage']==key and saved['model']==model and saved['stop_reason']=='stop'):return None
+        if task in {'observe_collection','observe_palette'}:
+            evidence=payload.get('source_previews') or [payload['contact_sheet']]
+            evidence=evidence+payload.get('source_crops',[])
+            if payload.get('product_reference'):evidence=evidence+[payload['product_reference']]
+            if any(file_hash(Path(a['path']))!=a['sha256'] for a in evidence):raise AgentError('Paid collection evidence changed')
+            from .collection_design import verify_detail_view
+            for view in payload.get('source_crops',[]):verify_detail_view(view,next(f for f in payload['frames'] if f['asset_id']==view['asset_id']))
+        try:previous_result=json.loads(saved['text'])
+        except ValueError:return None
+        if task=='evaluate' and self.config.learning_optimization:
+            from .learning_optimization import local_repair
+            previous_result,repairs,_=local_repair(task,previous_result,payload)
+            if repairs:self.store.put(self.job,'paid_response_normalizations',call['id'],{'response_sha256':digest(saved),'repairs':repairs})
+        try:result=self.validate_result(task,previous_result,payload)
+        except (AgentError,ValueError) as error:
+            pending=self.store.get(self.job,'model_validation_feedback',key)
+            if task=='evaluate' and self.config.image_set_version and pending and pending['status']=='pending' and pending['input_hash']==input_hash and pending['feedback']['error']!=str(error)[:1000]:
+                from .model_audit import record
+                record(self.store,self.job,'model_validation_feedback_history',digest(pending),pending)
+                feedback=pending['feedback']|{'error':str(error)[:1000]}
+                self.store.put(self.job,'model_validation_feedback',key,pending|{'feedback':feedback})
+                self.store.event(self.job,key,'paid_quality_validation_refreshed',{'call_id':call['id'],'error':str(error)[:1000]})
+            if task=='evaluate_style' and not self.store.get(self.job,'model_validation_feedback',key):
+                feedback={'error':str(error)[:1000],'previous_result':previous_result}
+                self.store.put(self.job,'model_validation_feedback',key,{'input_hash':input_hash,'status':'pending','feedback':feedback})
+                self.store.event(self.job,key,'model_validation_retry',{'error':str(error)[:1000],'recovered_paid_response':call['id']})
+            return None
+        if result['is_mock']!=(self.config.execution=='mock'):raise AgentError('Collection response provenance mismatch')
+        self.store.stage_done(self.job,key,result)
+        self.store.event(self.job,key,'collection_paid_response_recovered',{'call_id':call['id'],'response_hash':digest(saved),'input_hash':input_hash})
+        return result
+
+    def validate_result(self,task,result,payload):
+        result=TASK_SCHEMAS[task].model_validate(result).model_dump()
+        if task=='plan_set':
+            from .image_sets import validate_plan
+            from .skills import load_skill
+            artifact=self.store.get(self.job,'skill_artifacts',payload['skill_hash'])
+            if not artifact:raise AgentError('Set plan uses an unregistered fixed skill')
+            return validate_plan(result,load_skill(artifact),payload.get('occurrence_ids'))
+        if task=='evaluate_set':
+            from .image_sets import validate_group
+            return validate_group(result,payload)
+        if task=='patch_style':
+            from .learning_quality import apply_patch
+            apply_patch(payload['style'],result,[{'id':i} for i in payload['style']['support_products']],payload['feedback_items'])
+            return result
+        if task=='refine_style':
+            from .learning_refinement import apply_delta,normalize_delta_evidence
+            summaries={d['product_id']:d for d in payload.get('collections',[])}
+            designs=[d for d in self.store.records(self.job,'collection_designs') if d['product']['id'] in summaries
+                and summaries[d['product']['id']]=={'product_id':d['product']['id'],'counts':d['counts'],
+                    'variants':d.get('variants',[]),'variant_relationships':d.get('variant_relationships')}]
+            raw_hash=digest(result)
+            result,aliases=normalize_delta_evidence(result,payload['observations'],designs)
+            apply_delta(payload['style'],result,[{'id':o['product_id']} for o in payload['observations']])
+            if aliases:self.store.put(self.job,'learning_evidence_aliases',raw_hash,{'response_sha256':raw_hash,
+                'aliases':aliases,'normalized_sha256':digest(result)})
+            return result
+        if task=='observe_palette':
+            from .collection_design import validate_palette
+            return validate_palette(result,payload)
+        if task in {'observe_collection','observe_palette'}:
+            from .collection_design import conservative_sharing,validate_collection_observation
+            return validate_collection_observation(conservative_sharing(result,payload),payload)
+        if task=='organize_collection':
+            from .collection_design import conservative_structure,validate_collection_structure
+            return validate_collection_structure(conservative_structure(result,payload['design']),payload['design'])
+        if result.get('presentation') is None:result.pop('presentation',None)
+        if task=='observe':
+            from .validation import validate_observation
+            if payload.get('presentation_contract') and result.get('presentation') is None:
+                raise AgentError('Observation must include garment occupancy, model placement and label layout for every preview')
+            return validate_observation(result,payload['product'],payload.get('visual_inputs'))
+        if task=='plan':
+            if payload.get('presentation_contract'):
+                from .presentation import validate_plan
+                result['presentation']=validate_plan(result.get('presentation'),payload['loaded']['presentation'],payload['presentation_contract']['label_content'])
+                if payload.get('controlled_selection') and result['presentation']!=payload['controlled_selection']['presentation']:
+                    raise AgentError('Planner changed the user-frozen presentation')
+            elif result.get('presentation') is not None:
+                raise AgentError('Legacy package cannot claim a measured presentation template')
+            elif result.get('presentation') is None:result.pop('presentation',None)
+        if task in {'initialize','revise','synthesize'}:
+            from .skills import validate_style
+            ids=set(payload['style']['support_products']) if 'style' in payload else {payload['observation']['product_id']}
+            if task=='revise':ids.add(payload['comparison']['product_id'])
+            return validate_style(result,[{'id':ident} for ident in ids])
+        if task=='evaluate' and payload.get('quality_contract'):
+            from .validation import validate_evaluation
+            value=validate_evaluation(result,payload['plan'],payload['quality_contract'],allow_planned_crops=bool(self.config.image_set_version),brief=payload.get('brief',''))
+            if self.config.image_set_version:
+                from .quality import planned_crop_scope,planned_layout_scope
+                crop=planned_crop_scope(payload['plan'],payload['quality_contract'],payload.get('brief',''))
+                layout_scope=planned_layout_scope(payload['plan'],payload['quality_contract'])
+                if crop:
+                    from .model_audit import record
+                    record(self.store,self.job,'quality_scope_receipts',digest(payload),{'scope':crop,'evaluation_sha256':digest(value),'passed':value['passed']})
+                if layout_scope:
+                    from .model_audit import record
+                    record(self.store,self.job,'quality_layout_scope_receipts',digest({'payload':payload,'scope_version':2}),{'scope':layout_scope,'evaluation_sha256':digest(value),'passed':value['passed']})
+            return value
+        if task=='evaluate_style':
+            dimensions=[r['dimension'] for r in result['findings']]
+            if len(dimensions)!=len(set(dimensions)) or set(dimensions)!=set(payload['style_card']['weights']):raise AgentError('Style observations must cover exactly the frozen scorecard: expected '+', '.join(payload['style_card']['weights'])+'; received '+', '.join(dimensions))
+            if any(r['status']=='mismatch' and not r['repair'].strip() for r in result['findings']):raise AgentError('Style mismatch requires a repair')
+        if task=='author' and payload.get('compilation_contract'):
+            ids={t['asset_id'] for t in payload['templates']};rules={r['id'] for r in payload['style']['rules']}
+            recipes=result['recipes'];names=[r.get('id') for r in recipes]
+            if not recipes or len(names)!=len(set(names)) or any(not name for name in names):raise AgentError('Author recipes need unique IDs')
+            for recipe in recipes:
+                required={'name','substyle','image_role','rule_ids','source_asset_id','applicability','exclusions','fixed_relationships','variables','prompt'}
+                if not required<=set(recipe) or any(not recipe[k] for k in required) or recipe['source_asset_id'] not in ids or not set(recipe['rule_ids'])<=rules:
+                    raise AgentError('Author recipe must bind a real template, known rules and complete reusable fields')
+        return result
+
+    def _run(self, key: str, task: str, payload: dict, validation_feedback: dict | None=None,execution_policy=None) -> dict:
+        self.store.check_cancel(self.job)
+        if self.config.learning_only and task in {"analyze_target","plan","plan_set","generate","evaluate","evaluate_style","evaluate_set"}:raise AgentError("Learning-only forbids production stages")
+        original_profile=self.profile(task);profile=original_profile
+        compact=task=='refine_style' or task in {'synthesize','author'} and (bool(self.config.learning_optimization) or self.config.learning_compilation_version==1 or bool(execution_policy and execution_policy['revision']==3))
+        timeout=self.config.limits.timeout_seconds
+        if execution_policy:
+            if execution_policy.get('version')!=1 or execution_policy.get('revision') not in {1,2,3}:raise AgentError('Unsupported model execution recovery')
+            timeout=execution_policy['timeout_seconds']
+            if type(timeout) is not int or not self.config.limits.timeout_seconds<=timeout<=600:raise AgentError('Invalid recovery deadline')
+            options=dict(profile.provider_options)
+            options.update(stream=True,timeout_ms=(timeout-5)*1000)
+            if self.config.text_model and original_profile is self.config.text_model:
+                options['max_tokens']=min(options.get('max_tokens',4096),4096 if task in {'choose','compare'} else 16384 if execution_policy['revision']>=2 else 12288)
+                if (task in {'choose','compare'} or execution_policy['revision']>=2) and profile.model_id=='glm-5.3':options['reasoning_effort']='low'
+            profile=profile.model_copy(update={'provider_options':options})
+        if compact:
+            options=dict(profile.provider_options)
+            options.update(stream=True,timeout_ms=(timeout-5)*1000,max_tokens=min(options.get('max_tokens',4096),16384))
+            if profile.model_id=='glm-5.3':options['reasoning_effort']='low'
+            profile=profile.model_copy(update={'provider_options':options})
+        stage_settings=None
+        if self.config.learning_optimization:
+            from .learning_optimization import settings
+            stage_settings=settings(self.config,task)
+            options=dict(profile.provider_options);options['max_tokens']=stage_settings.max_tokens
+            if profile.model_id=='glm-5.3' and stage_settings.reasoning_effort:options['reasoning_effort']=stage_settings.reasoning_effort
+            profile=profile.model_copy(update={'provider_options':options})
+        if stage_settings and stage_settings.structured_output=='json_schema':
+            from .learning_optimization import response_schema
+            options=dict(profile.provider_options);options['response_format']={'type':'json_schema','json_schema':{'name':task,'schema':response_schema(task)}}
+            profile=profile.model_copy(update={'provider_options':options})
+        from .model_budget import ModelLedger
+        ledger=ModelLedger(self.store)
+        schema = TASK_SCHEMAS[task]
+        if task=='observe' and self.config.learning_images:
+            from .learning_inputs import prepare_inputs
+            selection,_=prepare_inputs(self.store,self.job,payload['product'])
+            payload=payload | {'visual_inputs':selection,'focus':payload.get('focus','design_presentation')}
+            if self.store.job(self.job)['config'].get('presentation_learning_version'):
+                version=2 if selection.get('view_version')==2 else 1
+                payload=payload | {'presentation_contract':{'version':version,'coordinates':
+                    'full source normalized 0..1; detail crops are auxiliary only' if version==2 else 'selected preview normalized 0..1; not full source image'}}
+        if task=='plan' and payload.get('loaded',{}).get('presentation'):
+            labels=[r['text'] for r in payload['controlled_selection']['presentation']['labels']] if payload.get('controlled_selection') else self.config.label_content
+            payload=payload | {'presentation_contract':{'version':1,'label_content':labels}}
+        identity={"task":task,"payload":payload,"model":profile.model_id,
+                  "provider":profile.provider_module,"execution":self.config.execution,"workflow_version":4}
+        if execution_policy:identity['execution_recovery']=digest(execution_policy)
+        if self.config.learning_optimization:
+            from .learning_optimization import response_schema
+            identity['learning_optimization']=digest(self.config.learning_optimization.model_dump(exclude={'budgets','unknown_settlement','forecast'}))
+            identity['production_schema']=digest(response_schema(task))
+            identity['production_prompt']=file_hash(self.project/'services/pi-runner/stage-contract.mjs')
+        model_payload=payload
+        if compact:
+            from .learning_compilation import compilation_context
+            model_payload=payload if payload.get('compilation_contract') else compilation_context(self.store,self.job,task,payload)
+            identity['learning_compilation_context']=digest(model_payload)
+            identity['response_protocol']=2
+        if task in {'plan','evaluate'} and 'learning_evidence' in payload.get('loaded',{}):
+            # Production needs the accepted rules and actual images, not a second
+            # copy of every historical learning/repair observation and comparison.
+            model_payload=payload | {'loaded':{k:v for k,v in payload['loaded'].items() if k!='learning_evidence'}}
+            identity['context_projection']='accepted_skill_without_learning_history_v1'
+        if payload.get('quality_contract'):identity['quality_contract_version']=payload['quality_contract']['version']
+        if task=='evaluate' and payload.get('quality_contract'):
+            # Prior model observations/plans are hypotheses, not pixel evidence.
+            # In the real regression, a stale "two buttons" fact primed QA to
+            # repeat it even though the generated image showed three.
+            rules=payload['loaded']['style']['rules']
+            model_payload=model_payload | {
+                'target_analysis':{'preserve':payload.get('target_analysis',{}).get('preserve',[]),
+                                   'uncertain':payload.get('target_analysis',{}).get('uncertain',[])},
+                'loaded':{'sha256':payload['loaded']['sha256'],
+                          'style':{'rules':[r for r in rules if r['id'] in payload['plan']['rule_ids']]}},
+                'plan':{k:payload['plan'][k] for k in ('width','height','count','rule_ids','presentation') if k in payload['plan']}}
+            identity['quality_context']='independent_pixels_v1'
+            if self.config.image_set_version:
+                first=self.store.db.execute('SELECT id FROM model_calls WHERE job=? AND stage=? ORDER BY rowid LIMIT 1',(self.job,key)).fetchone()
+                prior=self.store.get(self.job,'model_request_inputs',first['id']) if first else None
+                if not first or (prior or {}).get('payload',{}).get('target_product_policy',{}).get('version')==1:
+                    from .quality import product_evaluation_context
+                    model_payload=product_evaluation_context(model_payload,self.config.label_content)
+                    identity['quality_context']='independent_target_product_v2';identity['quality_approved_labels']=self.config.label_content
+        if profile.provider_module and task in {'plan','evaluate','evaluate_style'}:identity['tool_policy']='self_contained_production_v1'
+        if payload.get('controlled_selection') or payload.get('controlled_selection_hash'):identity['tool_policy']='controlled_self_contained_v1'
+        if task=='observe' and payload.get('presentation_contract',{}).get('version')==2:
+            identity['tool_policy']='full_frame_observation_self_contained_v2'
+        if task=='plan':identity['planning_reference_count']=self.config.planning_reference_count
+        if profile.provider_options:identity["provider_options"]=profile.provider_options
+        if self.config.text_model:identity["model_role"]="vision" if original_profile is self.config.vision_model else "text"
+        if task=='observe_collection':
+            # Recover the initial fully paid response only under its exact original
+            # identity. Unsafe sharing claims become uncertainties, not accepted facts.
+            recovered=self._paid_collection_response(key,payload,digest(identity),profile.model_id,task)
+            if recovered is not None:return recovered
+            bound=1024 if payload.get('source_previews') and len(payload['source_previews'])==1 else 4096
+            options=dict(profile.provider_options);options['max_tokens']=min(options.get('max_tokens',4096),bound)
+            profile=profile.model_copy(update={'provider_options':options})
+            identity['provider_options']=options;identity['collection_context_projection']=3 if payload.get('product_reference') else 2 if payload.get('source_previews') else 1
+            model_payload={k:payload[k] for k in ('snapshot_sha256','product_id')}|{
+                'frames':[{k:r[k] for k in ('asset_id','source_role','tile')} for r in payload['frames']]}
+            if payload.get('source_previews'):
+                model_payload['frames']=[{k:r[k] for k in ('asset_id','source_role')} for r in payload['frames']]
+                model_payload['image_binding']='Each image resource independently names its source asset_id; never infer IDs by counting contact-sheet tiles.'
+            if payload.get('product_reference'):
+                model_payload['product_reference_asset_id']=payload['product_reference']['asset_id']
+                model_payload['product_identity']=payload['product_identity']
+        # Palette tasks retain their original full payload (including cohort and
+        # quality_focus) so paid responses keep the same frozen input identity.
+        if task=='organize_collection':
+            cap=8192 if payload.get('design',{}).get('palette') else 4096
+            options=dict(profile.provider_options);options['max_tokens']=min(options.get('max_tokens',4096),cap)
+            profile=profile.model_copy(update={'provider_options':options})
+            identity['provider_options']=options;identity['collection_structure_projection']=3 if payload.get('design',{}).get('palette') else 2
+            design=payload['design']
+            model_payload={'design_sha256':design['sha256'],'colors':list(design['color_appearances']),
+                'sequence':[{k:r[k] for k in ('occurrence_id','asset_id','source_role')} for r in design['sequence']],
+                'frames':[{k:f[k] for k in ('asset_id','role','colors','scene','evidence','is_color_card','product_scope') if k in f} for f in design['frames']]}
+            if design.get('palette'):model_payload['confirmed_palette']=design['palette']['variants']
+        validation_payload=model_payload if model_payload.get('compilation_contract') else payload
+        input_hash=digest(identity)
+        if task in {'organize_collection','refine_style'}:
+            recovered=self._paid_collection_response(key,validation_payload,input_hash,profile.model_id,task)
+            if recovered is not None:return recovered
+        image_reservation=self.config.model_budget.per_image_input_tokens if self.config.model_budget and (self.config.execution=='custom' or self.config.image_set_version) else None
+        if task in {'observe_collection','observe_palette'}:
+            recovered=self._paid_collection_response(key,payload,input_hash,profile.model_id,task)
+            if recovered is not None:return recovered
+            if image_reservation is not None:
+                # The existing allowance is for a 1024x1024 preview. Bound this
+                # smaller contact sheet by its actual pixels; keep ledger caps,
+                # the 25% input safety margin and all unknown reservations.
+                evidence=payload.get('source_previews') or [payload['contact_sheet']]
+                evidence=evidence+payload.get('source_crops',[])
+                if payload.get('product_reference'):evidence=evidence+[payload['product_reference']]
+                pixels=0
+                for asset in evidence:
+                    with Image.open(asset['path']) as source:pixels=max(pixels,source.width*source.height)
+                image_reservation=min(image_reservation,max(2048,(image_reservation*pixels+1024**2-1)//1024**2))
+                identity['collection_image_reservation']={'version':1,'pixels':pixels,'tokens':image_reservation}
+                input_hash=digest(identity)
+                recovered=self._paid_collection_response(key,payload,input_hash,profile.model_id,task)
+                if recovered is not None:return recovered
+        pending=self.store.get(self.job,'model_validation_feedback',key)
+        if task=='evaluate' and self.config.image_set_version and payload.get('quality_contract'):
+            from .quality import planned_crop_scope,planned_layout_scope
+            layout_scope=planned_layout_scope(payload['plan'],payload['quality_contract'])
+            if layout_scope or planned_crop_scope(payload['plan'],payload['quality_contract'],payload.get('brief','')):
+                recovered=self._paid_collection_response(key,validation_payload,input_hash,profile.model_id,task)
+                pending=self.store.get(self.job,'model_validation_feedback',key)
+                if recovered is not None:
+                    if pending and pending['status']=='pending':
+                        from .model_audit import record
+                        record(self.store,self.job,'model_validation_feedback_history',digest(pending),pending)
+                        self.store.put(self.job,'model_validation_feedback',key,pending|{'status':'resolved','resolution':'frozen_planned_layout_evidence_v1' if layout_scope else 'frozen_crop_applicability_v1'})
+                    return recovered
+        if task=='evaluate' and self.store.get(self.job,'stage_missing_check_policies','eval'):
+            frozen=self.store.db.execute('SELECT input_hash FROM stages WHERE job=? AND key=?',(self.job,key)).fetchone()
+            if frozen and frozen['input_hash']==input_hash:
+                from .learning_optimization import grant_known_missing_checks
+                if grant_known_missing_checks(self.store,self.job,task,key):
+                    pending=self.store.get(self.job,'model_validation_feedback',key);validation_feedback=pending['feedback']
+        if validation_feedback is None and pending and pending['input_hash']==input_hash and pending['status']=='pending':
+            validation_feedback=pending['feedback']
+        cached=self.store.cached_stage(self.job,key,input_hash)
+        if cached is not None:
+            result=self.validate_result(task,cached,validation_payload)
+            if task=="generate":
+                self.tools.confirm_generated(key,payload,result)
+            return result
+        if self.config.learning_optimization:
+            # A crash after receipt persistence must not pay for the same answer
+            # again. A recorded truncation resumes the smaller-block strategy.
+            latest=self.store.db.execute('SELECT id,status FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(self.job,key)).fetchone()
+            saved_response=self.store.get(self.job,'provider_responses',latest['id']) if latest else None
+            if latest and latest['status']=='settled' and saved_response and saved_response['stop_reason']=='length':
+                raise NeedsInput('model_output_truncated','stage_output_truncated')
+            if validation_feedback is None:
+                recovered=self._paid_collection_response(key,validation_payload,input_hash,profile.model_id,task)
+                if recovered is not None:return recovered
+                pending=self.store.get(self.job,'model_validation_feedback',key)
+                if task=='evaluate_style' and pending and pending['input_hash']==input_hash and pending['status']=='pending':validation_feedback=pending['feedback']
+        # A fully received, paid response can survive an accounting pause.
+        # cached_stage above has already verified the original input hash.
+        calls=self.store.db.execute('SELECT * FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC',(self.job,key)).fetchall()
+        if calls and self.store.get(self.job,'model_overrun_reviews',calls[0]['id']):
+            call=calls[0];review=self.store.get(self.job,'model_overrun_reviews',call['id'])
+            saved=self.store.get(self.job,'provider_responses',call['id'])
+            stage=self.store.db.execute('SELECT input_hash FROM stages WHERE job=? AND key=?',(self.job,key)).fetchone()
+            if not stage or stage['input_hash']!=input_hash or call['status']!='settled' or digest(json.loads(call['receipt']))!=review['receipt_hash'] or digest(json.loads(call['reservation']))!=review['reservation_hash'] or not saved or saved['stage']!=key or saved['model']!=profile.model_id or saved['stop_reason']!='stop' or validation_feedback is not None:
+                raise AgentError('Paid response is not safely recoverable')
+            result=self.validate_result(task,json.loads(saved['text']),validation_payload)
+            if task=='compare':
+                from .validation import validate_comparison
+                result=validate_comparison(result,{'id':payload['observation']['product_id']},payload['style'])
+            if result['is_mock']!=(self.config.execution=='mock'):raise AgentError('Model result provenance mismatch')
+            self.store.stage_done(self.job,key,result)
+            self.store.put(self.job,'model_response_recoveries',call['id'],{'stage':key,'input_hash':input_hash,'response_hash':digest(saved),'receipt_hash':review['receipt_hash']})
+            self.store.event(self.job,key,'stage_succeeded',{'task':task,'recovered_paid_response':call['id'],'is_mock':result['is_mock'],'image_resources':[]})
+            return result
+        images,resources=self.image_inputs(task,payload)
+        observation_key=None
+        if self.config.learning_optimization:
+            from .learning_optimization import observation_cache_key
+            observation_key=observation_cache_key(self.config,task,payload,profile)
+            saved=self.store.get(self.job,'content_observations',observation_key) if observation_key else None
+            if saved:
+                if digest(saved['result'])!=saved['result_sha256']:raise AgentError('Content observation cache changed')
+                result=json.loads(canonical(saved['result']))
+                result['frames'][0]['asset_id']=payload['frames'][0]['asset_id']
+                result=self.validate_result(task,result,validation_payload)
+                self.store.stage_started(self.job,key,input_hash,task);self.store.stage_done(self.job,key,result)
+                self.store.event(self.job,key,'content_observation_cache_hit',{'cache_key':observation_key})
+                return result
+        if self.config.learning_optimization:
+            from .learning_optimization import response_schema
+            wire_schema=response_schema(task)
+        else:wire_schema=schema.model_json_schema()
+        role="vision" if self.config.text_model and original_profile is self.config.vision_model else "text" if self.config.text_model else None
+        if role=="text" and images:raise AgentError("Text Agent cannot receive image inputs")
+        if images and profile.model_location=="remote" and not self.config.allow_remote_assets:raise NeedsInput("asset_policy","Remote visual inputs require explicit authorization")
+        if self.config.execution=='custom' and os.environ.get('VSA_RELAY_LIVE_ENABLED')=='1' and profile.provider_module and Path(profile.provider_module).resolve()==(self.project/'services/pi-runner/providers/relay-chat.mjs').resolve() and not self.config.model_budget:
+            raise NeedsInput('model_budget_unknown','Live Relay calls require explicit token limits, currency, prices and monetary ceilings')
+        self.start()
+        self.store.stage_started(self.job,key,input_hash,task)
+        output_cap=profile.provider_options.get('max_tokens',4096)
+        if self.config.model_budget and self.config.model_budget.per_request_output_tokens is not None:
+            if self.config.model_budget.per_request_output_tokens<output_cap:raise NeedsInput('model_budget_exceeded','Requested output exceeds its reservation ceiling')
+            if not self.config.learning_optimization:output_cap=self.config.model_budget.per_request_output_tokens
+        if task in {'observe_collection','observe_palette','organize_collection'}:output_cap=min(output_cap,profile.provider_options.get('max_tokens',4096))
+        self.send({"type":"start","protocol_version":1,"stage_run_id":key,"task":task,"payload":model_payload,
+                   "budget_namespace":uuid4().hex if self.config.model_budget else None,
+                   "learning_optimization":bool(self.config.learning_optimization),
+                   "capture_token_context":bool(self.config.learning_optimization and self.config.learning_optimization.unknown_settlement),
+                   "max_output_tokens":output_cap,
+                   "images":images,"image_resources":resources,"response_schema":wire_schema,
+                   'image_token_reservation':image_reservation,
+                   "validation_feedback":validation_feedback,
+                   "provider_module":profile.provider_module,"model_id":profile.model_id,
+                   "provider_options":profile.provider_options,"allow_remote_assets":self.config.allow_remote_assets,"learning_only":self.config.learning_only,"model_role":role,
+                   "max_model_requests":self.config.limits.stage_requests,
+                   "max_tool_calls":self.config.limits.stage_tools,
+                   "timeout_seconds":timeout})
+        deadline=time.monotonic()+timeout+5
+        denied=None
+        while True:
+            self.store.check_cancel(self.job)
+            record=self.read(deadline)
+            if record.get("stage_run_id") != key:
+                raise AgentError("pi result/event stage identity mismatch")
+            kind=record["type"]
+            if kind in {"reserve","tool_request"}:
+                try:
+                    if kind=="reserve":
+                        category=record["kind"]
+                        if category not in {"model_requests","tool_calls"}:
+                            raise AgentError("Invalid budget category")
+                        stage_limit=self.config.limits.stage_requests if category=="model_requests" else self.config.limits.stage_tools
+                        if category=='model_requests' and self.config.model_budget:
+                            call=record.get('call_id')
+                            if not isinstance(call,str) or len(call)>100:raise AgentError('Invalid model call identity')
+                            measurement=None
+                            if self.config.learning_optimization and self.config.learning_optimization.unknown_settlement:
+                                from .model_maintenance import measure_input
+                                if not isinstance(record.get('actual_context'),dict):raise AgentError('Model request token context is missing')
+                                measurement=measure_input(self.config,profile.model_id,record['actual_context'],len(images))
+                            previous_call=self.store.db.execute('SELECT id FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(self.job,key)).fetchone()
+                            attempt=len(self.store.db.execute('SELECT id FROM model_calls WHERE job=? AND stage=?',(self.job,key)).fetchall())+1
+                            if task=='generate':attempt=1  # A tool continuation is not a validator retry.
+                            if self.config.learning_optimization:
+                                from .learning_optimization import check_stage_budget
+                                estimate=record.get('input_estimate')
+                                bounded=min(self.config.model_budget.per_request_input_tokens,estimate+max(4096,(estimate+3)//4))
+                                check_stage_budget(self.store,self.job,self.config,task,key,bounded,record.get('output_cap'),attempt=attempt)
+                            ledger.reserve(self.job,call,key,profile.model_id,record.get('input_estimate'),record.get('output_cap'),self.config.model_budget,self.config.limits,context_mode=bool(self.config.learning_optimization) or bool(execution_policy) or compact or task in {'observe_collection','observe_palette','organize_collection'})
+                            from .model_audit import annotate
+                            from .learning_optimization import category as budget_category
+                            resolutions=[]
+                            for im in images:
+                                with Image.open(BytesIO(base64.b64decode(im['data']))) as source:resolutions.append(list(source.size))
+                            annotate(self.store,self.job,call,stage=budget_category(task,key),budget_stage=budget_category(task,key),sub_stage=key,
+                                task=task,attempt=attempt,parent_call_id=previous_call['id'] if previous_call else None,
+                                idempotency_key=digest({'job':self.job,'key':key,'input_hash':input_hash,'attempt':attempt}),
+                                prompt_version=file_hash(self.project/'services/pi-runner/stage-contract.mjs'),schema_version=digest(wire_schema),
+                                asset_ids=[ident for r in resources for ident in (
+                                    [r['asset_id']] if r.get('asset_id') else
+                                    [r['left_target_asset_id'],r['right_output_asset_id']] if r.get('left_target_asset_id') else
+                                    [f['asset_id'] for f in r['frames']] if r.get('frames') else
+                                    [r.get('source_sha256') or r.get('preview_sha256') or digest(r)])],image_count=len(images),
+                                image_resolution=resolutions,re_look_reason=payload.get('re_look_reason'),
+                                max_tokens=profile.provider_options.get('max_tokens',4096),reasoning_effort=profile.provider_options.get('reasoning_effort'))
+                            if measurement:annotate(self.store,self.job,call,input_measurement=measurement)
+                            self.store.put(self.job,'model_request_inputs',call,{'payload':model_payload,'image_resources':resources,
+                                'response_schema':wire_schema,'input_hash':input_hash,**({'actual_context':record['actual_context']} if 'actual_context' in record else {})})
+                        else:self.store.consume(self.job,category,getattr(self.config.limits,category),key,stage_limit)
+                        self.store.event(self.job,key,"budget_grant",{"kind":category})
+                        result={"granted":True}
+                    elif task=="generate" and record.get("tool")=="image.generate":
+                        if not payload.get("loaded_hash"):
+                            raise AgentError("Image tool needs a loaded skill receipt")
+                        result=self.tools.generate(key,payload)
+                    else:
+                        raise AgentError("Unregistered tool or invalid stage permission")
+                    self.send({"type":"reply","id":record["id"],"ok":True,"result":result})
+                except (AgentError, ValueError) as error:
+                    denied=error
+                    if isinstance(error,NeedsInput) and (error.reason=="image_pending" or self.config.image_adapter=="visual_style_agent.relay_images:RelayImages"):
+                        self.send({"type":"cancel"})
+                        raise error
+                    self.send({"type":"reply","id":record["id"],"ok":False,"error":str(error)})
+            elif kind=="event":
+                event=record["event"]
+                if event['type']=='message_end' and event.get('message',{}).get('role')=='assistant' and event.get('model_call_id'):
+                    self.store.put(self.job,'provider_responses',event['model_call_id'],{
+                        'stage':key,'model':profile.model_id,'stop_reason':event['message'].get('stopReason'),
+                        'diagnostics':event['message'].get('relay_diagnostics'),
+                        'text':'\n'.join(part['text'] for part in event['message'].get('content',[]) if part.get('type')=='text')})
+                    from .model_audit import annotate
+                    annotate(self.store,self.job,event['model_call_id'],finish_reason=event['message'].get('stopReason'),
+                        latency_ms=round((time.monotonic()-(deadline-timeout-5))*1000))
+                receipt=event.get("message",{}).get("relay_usage") if event["type"]=="message_end" else None
+                if self.config.model_budget and event['type']=='message_end' and event.get('message',{}).get('role')=='assistant' and event.get('model_call_id'):
+                    ledger.settle(self.job,event['model_call_id'],receipt or {})
+                    if self.config.learning_optimization:
+                        from .learning_forecast import check_burn
+                        from .learning_optimization import category as budget_category
+                        check_burn(self.store,self.job,self.config,budget_category(task,key))
+                    if self.config.learning_optimization and receipt and receipt.get('completion_tokens',0)>profile.provider_options.get('max_tokens',4096)*0.9:
+                        self.store.event(self.job,key,'model_output_near_limit',{'call_id':event['model_call_id'],'completion_tokens':receipt['completion_tokens']})
+                if receipt is not None:
+                    from .relay import validated_usage
+                    receipt=validated_usage(receipt)
+                    usage_key=f"{key}:{self.store.counters(self.job)['model_requests']}"
+                    self.store.put(self.job,"provider_usage",usage_key,receipt | {"stage_run_id":key})
+                    self.store.event(self.job,key,"provider_usage",receipt)
+                self.store.event(self.job,key,"pi_event",{"event":event["type"],"tool":event.get("toolName"),
+                    "stop_reason":event.get("message",{}).get("stopReason")})
+            elif kind=="result":
+                if denied:
+                    raise denied
+                if record["status"]!="succeeded":
+                    error=record.get("error","pi stage failed")
+                    if self.config.learning_optimization:
+                        for row in self.store.db.execute('SELECT id FROM model_calls WHERE job=? AND stage=?',(self.job,key)):
+                            from .model_audit import annotate
+                            annotate(self.store,self.job,row['id'],error_class='L3',validation_result=error)
+                    if error in {'stage_empty_response','stage_invalid_json'} and task in {'synthesize','author','refine_style'} and model_payload.get('compilation_contract') and validation_feedback is None:
+                        feedback={'error':error+'; return a concise complete JSON object, not reasoning or commentary','previous_result':None}
+                        self.store.put(self.job,'model_validation_feedback',key,{'input_hash':input_hash,'status':'pending','feedback':feedback})
+                        self.store.event(self.job,key,'model_validation_retry',{'error':error})
+                        return self._run(key,task,payload,feedback,execution_policy=execution_policy)
+                    raise NeedsInput("budget_exceeded" if "budget_exceeded" in error else "model_error",error)
+                try:
+                    if self.config.learning_optimization:
+                        from .learning_optimization import local_repair,narrow_payload
+                        repaired,repairs,failed=local_repair(task,record['result'],payload)
+                        if repairs:self.store.put(self.job,'model_local_repairs',key,{'repaired':True,'repairs':repairs,'error_class':'L1'})
+                        if failed and validation_feedback is None and payload.get('source_previews'):
+                            partial=narrow_payload(payload,failed)
+                            partial['optimization_chunk']='repair'
+                            replacement=self.run(key+'-repair-'+digest(failed)[:12],task,partial)
+                            repaired['frames']+=replacement['frames']
+                        record['result']=repaired
+                    result=self.validate_result(task,record['result'],validation_payload)
+                except (AgentError,ValueError) as error:
+                    for call_row in self.store.db.execute('SELECT id FROM model_calls WHERE job=? AND stage=?',(self.job,key)):
+                        from .model_audit import annotate
+                        annotate(self.store,self.job,call_row['id'],validation_result='failed',error_class='L2',validation_error=str(error)[:1000])
+                    # One bounded correction with explicit validator feedback. The
+                    # original result and bill remain; all new calls need grants.
+                    quality=task=='evaluate_style' or task=='evaluate' and bool(payload.get('quality_contract'))
+                    if task not in {'observe','observe_collection','observe_palette','organize_collection','initialize','revise','synthesize','refine_style','patch_style','plan','plan_set','evaluate_set'} and not (task=='author' and model_payload.get('compilation_contract')) and not quality or (task=='observe' and not self.config.learning_images):raise
+                    feedback={'error':str(error)[:1000],'previous_result':record['result']}
+                    self.store.put(self.job,'model_validation_feedback',key,{'input_hash':input_hash,'status':'pending','feedback':feedback})
+                    if validation_feedback is not None:
+                        if quality:raise NeedsInput('quality_evidence','Quality evidence is invalid after one bounded correction; inspect the saved image and receipts') from error
+                        raise
+                    self.store.event(self.job,key,'model_validation_retry',{'error':str(error)[:1000]})
+                    return self._run(key,task,payload,feedback,execution_policy=execution_policy)
+                if task=='compare':
+                    from .validation import validate_comparison
+                    result=validate_comparison(result,{'id':payload['observation']['product_id']},payload['style'])
+                if result["is_mock"] != (self.config.execution=="mock"):
+                    raise AgentError("Model result provenance mismatch")
+                if task=="generate":
+                    self.tools.confirm_generated(key,payload,result)
+                self.store.stage_done(self.job,key,result)
+                if observation_key:
+                    self.store.put(self.job,'content_observations',observation_key,{'result':result,'result_sha256':digest(result)})
+                for call_row in self.store.db.execute('SELECT id FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(self.job,key)):
+                    from .model_audit import annotate
+                    annotate(self.store,self.job,call_row['id'],validation_result='passed')
+                if validation_feedback is not None:
+                    self.store.put(self.job,'model_validation_feedback',key,{'input_hash':input_hash,'status':'resolved','feedback':validation_feedback})
+                self.store.event(self.job,key,"stage_succeeded",{"task":task,"usage":record["usage"],
+                    "is_mock":result["is_mock"],"image_resources":resources})
+                return result
+            else:
+                raise AgentError("Unknown pi protocol record")
+
+    def close(self):
+        if self.process:
+            try:
+                self.send({"type":"cancel"})
+                self.process.stdin.close()
+                self.process.wait(timeout=3)
+            except (BrokenPipeError, subprocess.TimeoutExpired):
+                self.process.kill()
+                self.process.wait()
+            self.process.stdout.close()
+            self.selector.close()
+            self.stderr.close()
+            self.process=None

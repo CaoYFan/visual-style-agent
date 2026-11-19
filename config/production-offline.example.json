@@ -1,0 +1,16 @@
+{
+  "total_token_limit": 1000000,
+  "execution": "mock",
+  "require_learning_review": true,
+  "learning_only": false,
+  "width": 640,
+  "height": 640,
+  "output_count": 1,
+  "max_auto_repairs": 0,
+  "limits": {
+    "image_calls": 1,
+    "model_requests": 100,
+    "stage_requests": 4,
+    "stage_tools": 4
+  }
+}

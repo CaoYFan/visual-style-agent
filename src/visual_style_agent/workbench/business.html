@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#edf2f0">
+  <title>视觉风格工作台</title>
+  <link rel="stylesheet" href="/ui/business.css">
+  <script src="/ui/business.js" defer></script>
+</head>
+<body>
+<header class="app-header">
+  <div class="frame">
+    <a class="brand" href="/" data-route><span class="mark" aria-hidden="true"><span class="mark-route"></span></span>视觉风格工作台</a>
+    <nav class="nav" id="nav" aria-label="工作台导航" hidden>
+      <a href="/" data-route id="overview-link">任务总览</a>
+      <a href="/?tab=skills" data-route id="skills-link">全部 Skill <span class="nav-count" id="skill-count" hidden></span></a>
+    </nav>
+    <div class="local" id="local" hidden><span class="dot" aria-hidden="true"></span><span id="connection">本机服务在线</span><button type="button" id="disconnect">断开连接</button></div>
+  </div>
+</header>
+<main class="frame page">
+  <section class="login section" id="login" aria-labelledby="login-title">
+    <h1 id="login-title">连接工作台</h1>
+    <form id="connect-form">
+      <label for="token">本机访问凭据</label>
+      <div class="login-fields"><input type="password" id="token" required autocomplete="off"><button class="primary" type="submit">连接工作台</button></div>
+      <p>访问凭据保存在启动输出指向的 <code>api-token</code> 文件中。</p>
+      <p id="login-error" role="alert" hidden></p>
+    </form>
+  </section>
+  <p class="notice" id="notice" role="status" hidden></p>
+  <section class="view" id="overview" hidden>
+    <header class="page-title"><h1>任务总览</h1></header>
+    <div id="workflow"></div>
+    <section class="section" aria-labelledby="queue-title" id="queue-section">
+      <div class="section-head">
+        <div class="section-title"><h2 id="queue-title">任务队列</h2><p id="queue-count"></p></div>
+        <div class="queue-summary" id="queue-summary" aria-label="队列状态统计"></div>
+      </div>
+      <div id="queue"></div>
+    </section>
+    <section class="section" id="pending-section" aria-labelledby="pending-title" hidden>
+      <div class="section-head"><div class="section-title"><h2 id="pending-title">待处理事项</h2></div></div>
+      <ul class="pending-list" id="pending"></ul>
+    </section>
+  </section>
+  <section class="view" id="skills" hidden>
+    <header class="library-head">
+      <div class="library-title"><h1>全部 Skill</h1><span id="library-count" class="nav-count"></span></div>
+      <div class="library-tools">
+        <select id="skill-brand" aria-label="按品牌筛选"><option value="">全部品牌</option></select>
+        <input id="skill-search" type="search" placeholder="搜索 Skill 或来源任务" aria-label="搜索 Skill 或来源任务">
+      </div>
+    </header>
+    <div id="library"></div>
+  </section>
+</main>
+<dialog id="detail-dialog" aria-labelledby="detail-title">
+  <header class="dialog-head"><h2 id="detail-title"></h2><button type="button" data-close>关闭</button></header>
+  <div class="dialog-content" id="detail-content"></div>
+</dialog>
+<dialog id="image-dialog" aria-labelledby="image-title">
+  <header class="dialog-head"><h2 id="image-title">图片预览</h2><button type="button" data-close>关闭</button></header>
+  <div class="dialog-content" id="image-content"></div>
+</dialog>
+<div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

@@ -1,0 +1,249 @@
+{
+  "execution": "custom",
+  "platform_adapter": "visual_style_agent.frozen_platform:FrozenPlatform",
+  "image_adapter": "disabled",
+  "platform_options": {
+    "reference_manifest": "verification/reference-set.json"
+  },
+  "image_options": {},
+  "provider_module": null,
+  "provider_options": {},
+  "model_id": "mock-style-v1",
+  "model_location": "local",
+  "allow_remote_assets": false,
+  "reference_count": 5,
+  "max_learning_products": 6,
+  "candidate_limit": 20,
+  "output_count": 1,
+  "collection_design_version": 2,
+  "learning_refinement_version": 1,
+  "width": 640,
+  "height": 640,
+  "max_auto_repairs": 2,
+  "limits": {
+    "model_requests": 400,
+    "tool_calls": 120,
+    "image_calls": 0,
+    "stage_requests": 3,
+    "stage_tools": 4,
+    "timeout_seconds": 120
+  },
+  "pi_runner": "services/pi-runner/runner.mjs",
+  "notification": "local",
+  "text_model": {
+    "model_id": "glm-5.3",
+    "provider_module": "services/pi-runner/providers/relay-chat.mjs",
+    "provider_options": {
+      "base_url": "https://relay-station.czyfwpla.cn/v1",
+      "max_tokens": 4096,
+      "stream": false,
+      "timeout_ms": 120000,
+      "thinking": {
+        "type": "enabled"
+      },
+      "reasoning_effort": "high",
+      "response_format": {
+        "type": "json_object"
+      }
+    },
+    "model_location": "remote"
+  },
+  "vision_model": {
+    "model_id": "qwen3.5-omni-plus",
+    "provider_module": "services/pi-runner/providers/relay-chat.mjs",
+    "provider_options": {
+      "max_tokens": 4096,
+      "timeout_ms": 120000
+    },
+    "model_location": "remote"
+  },
+  "learning_only": true,
+  "learning_images": true,
+  "learning_compilation_version": null,
+  "presentation_learning_version": 2,
+  "label_content": [],
+  "learning_selection": "spread",
+  "learning_selection_version": 3,
+  "learning_selections": {},
+  "learning_selection_reviews": {},
+  "model_budget": {
+    "currency": "credit",
+    "prices": {
+      "glm-5.3": {
+        "input_per_million": "0.5",
+        "output_per_million": "3"
+      },
+      "qwen3.5-omni-plus": {
+        "input_per_million": "0.5",
+        "output_per_million": "3"
+      }
+    },
+    "per_request_input_tokens": 131072,
+    "per_image_input_tokens": 65536,
+    "per_request_output_tokens": 8192,
+    "run": {
+      "input_tokens": 1000000,
+      "output_tokens": 1000000,
+      "amount": "10"
+    },
+    "task": {
+      "input_tokens": 1000000,
+      "output_tokens": 1000000,
+      "amount": "10"
+    },
+    "batch": {
+      "input_tokens": 1000000,
+      "output_tokens": 1000000,
+      "amount": "10"
+    }
+  },
+  "total_token_limit": 1000000,
+  "planning_reference_count": 1,
+  "image_budget": null,
+  "require_learning_review": false,
+  "controlled_production": false,
+  "label_font": null,
+  "max_local_repairs": 2,
+  "learning_optimization": {
+    "version": 1,
+    "stages": {
+      "observe_collection": {
+        "max_tokens": 2048,
+        "reasoning_effort": "low",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      },
+      "observe_palette": {
+        "max_tokens": 4096,
+        "reasoning_effort": "low",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      },
+      "organize_collection": {
+        "max_tokens": 6144,
+        "reasoning_effort": "low",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      },
+      "observe": {
+        "max_tokens": 6144,
+        "reasoning_effort": "low",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      },
+      "initialize": {
+        "max_tokens": 4096,
+        "reasoning_effort": "low",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      },
+      "choose": {
+        "max_tokens": 1024,
+        "reasoning_effort": "low",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      },
+      "compare": {
+        "max_tokens": 2048,
+        "reasoning_effort": "low",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      },
+      "revise": {
+        "max_tokens": 6144,
+        "reasoning_effort": "low",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      },
+      "synthesize": {
+        "max_tokens": 6144,
+        "reasoning_effort": "high",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      },
+      "refine_style": {
+        "max_tokens": 6144,
+        "reasoning_effort": "low",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      },
+      "patch_style": {
+        "max_tokens": 4096,
+        "reasoning_effort": "low",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      },
+      "author": {
+        "max_tokens": 6144,
+        "reasoning_effort": "low",
+        "max_retries": 1,
+        "max_retry_cost": "0.5",
+        "structured_output": "off"
+      }
+    },
+    "budgets": {
+      "collection_analysis": {
+        "tokens": 650000,
+        "requests": 320,
+        "amount": "5"
+      },
+      "distill": {
+        "tokens": 250000,
+        "requests": 60,
+        "amount": "3"
+      },
+      "revise": {
+        "tokens": 100000,
+        "requests": 10,
+        "amount": "1"
+      },
+      "eval": {
+        "tokens": 100000,
+        "requests": 10,
+        "amount": "1"
+      },
+      "render": {
+        "tokens": 0,
+        "requests": 0,
+        "amount": "0"
+      }
+    },
+    "batch_size": 1,
+    "re_look_ratio": 0.1,
+    "min_rules_per_dimension": 2,
+    "max_dimension_share": 0.5,
+    "dimensions": [
+      "layout",
+      "lighting",
+      "outfit",
+      "product",
+      "detail"
+    ],
+    "unknown_ttl_seconds": 86400,
+    "require_evaluation": true,
+    "eval_product_ids": [],
+    "eval_source_hashes": [],
+    "unknown_settlement": {
+      "input_fallback": "reservation_bound",
+      "token_counters": {}
+    },
+    "forecast": {
+      "workload": {},
+      "unit_estimates": {},
+      "retry_factor": 1.2,
+      "minimum_samples": 3,
+      "eval_image_amount": "0"
+    }
+  }
+}

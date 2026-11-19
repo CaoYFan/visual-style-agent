@@ -1,0 +1,470 @@
+from __future__ import annotations
+
+import base64
+import json
+import re
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from .domain import AggregateBudget, AgentConfig, AgentError
+from .links import Ingress
+from .intake import freeze_image
+from .progress import nodes, workflow_definition
+from .review import validate_decision
+from .relay_images import operation_view
+from .skills import load_skill
+from .scheduler import Scheduler
+from .storage import canonical, digest, file_hash
+
+
+class ServiceError(AgentError):
+    def __init__(self, status: int, message: str):super().__init__(message);self.status=status
+
+
+class Service:
+    """The JSON/CLI application boundary; writes only enqueue durable work."""
+    def __init__(self, root: Path):
+        self.scheduler=Scheduler(root);self.store=self.scheduler.store;self.ingress=Ingress(self.store)
+
+    def close(self):self.scheduler.close()
+
+    def cursor(self):return self.store.db.execute("SELECT COALESCE(MAX(id),0) FROM change_events").fetchone()[0]
+
+    def versioned(self, kind, value):return value | {"version":self.store.version(kind,value["id"])}
+
+    def batch(self, ident):
+        try:result=self.scheduler.batch(ident)
+        except AgentError as error:raise ServiceError(404,str(error)) from error
+        for item in result["items"]:
+            item["version"]=self.store.version("item",item["id"])
+            check=self.store.db.execute("SELECT * FROM link_checks WHERE item_id=?",(item["id"],)).fetchone()
+            item["validation"]=(dict(check) | {"result":json.loads(check["result"]) if check["result"] else None}) if check else None
+            if item["validation"]:
+                for key in ("owner","token"):item["validation"].pop(key,None)
+        result["processing_settled"]=result["processing_settled"] and not any(i["status"]=="validating" for i in result["items"])
+        return self.versioned("batch",result)
+
+    def run(self, ident):
+        try:row=self.scheduler.run(ident)
+        except AgentError as error:raise ServiceError(404,str(error)) from error
+        result={k:v for k,v in row.items() if k not in {"config","owner","token","command"}}
+        result["config"]={k:row["config"][k] for k in ("execution","model_id","reference_count","output_count","width","height","limits")}
+        result["command_pending"]=bool(row["command"])
+        job=self.store.db.execute("SELECT status,reason FROM jobs WHERE id=?",(ident,)).fetchone()
+        result["execution_state"]=dict(job) if job else None
+        result["waiting"]=self.store.get(ident,"waiting","current") if job and job["status"] in {"waiting_input","waiting_confirmation"} else None
+        result["reviews"]=[self.review(ident,r["id"]) for r in self.store.records(ident,"reviews")]
+        result["artifacts"]=self.artifacts(ident)
+        result["provider_usage"]=self.store.records(ident,"provider_usage")
+        from .model_budget import ModelLedger
+        result['model_budget']=ModelLedger(self.store).snapshot(ident)
+        result['learning_reviews']=sorted(self.store.records(ident,'learning_reviews'),key=lambda r:r['snapshot']['artifact']['revision'])
+        result['accepted_learning']=self.store.records(ident,'accepted_learning')
+        result['codex_skill_exports']=self.store.records(ident,'codex_skill_exports')
+        if row['config'].get('production_workflow_version')==2:
+            result['production_start']={'mode':'A' if row['config']['learning_only'] else 'B','products':row['config']['reference_count']+1,
+                'total_tokens':row['config']['total_token_limit'],'max_redo_rounds':row['config']['max_redo_rounds']}
+            if row['reason']=='production_start':
+                from .codex_skill import store_skill_name
+                result['store_skill_name_preview']=row['config'].get('store_skill_name')
+                seed=self.store.db.execute("""SELECT c.result,i.data FROM batch_items i JOIN link_checks c ON c.item_id=i.id
+                    WHERE i.run_id=? AND c.status='valid' ORDER BY i.position LIMIT 1""",(ident,)).fetchone()
+                if seed and not result['store_skill_name_preview']:
+                    observed=json.loads(seed['result']);item=json.loads(seed['data'])
+                    display=observed.get('shop_name') or (item['brand'].get('name') if row['config']['execution']=='mock' else None)
+                    if display:result['store_skill_name_preview']=store_skill_name(display,observed.get('shop_url'))
+            review_id=(result['waiting'] or {}).get('review_id')
+            review=self.store.get(ident,'image_set_reviews',review_id) if review_id else None
+            if review:
+                result['image_set_review']={'id':review['id'],'hash':review['hash'],'revision':review['snapshot']['revision'],
+                    'passed':review['snapshot']['report']['complete'],'skill':review['snapshot']['store_skill']['summary'],'slots':[]}
+                report=review['snapshot']['report']
+                outputs={output['slot_id']:output for output in report['ordered_outputs']}
+                for slot in report['plan']['slots']:
+                    output=outputs.get(slot['id']);result['image_set_review']['slots'].append({
+                        'id':slot['id'],'position':slot['position'],'title':slot['title'],'rule':slot['brief'],
+                        'blocked_reason':slot['blocked_reason'],'image_sha256':output['sha256'] if output else None,
+                        'checks':[check for check in report['evaluation']['checks'] if check['slot_id']==slot['id']],
+                        'issues':[issue['reason'] for issue in report['overview']['issues'] if issue['slot_id']==slot['id']]})
+            result['image_set_deliveries']=self.store.records(ident,'image_set_deliveries')
+            accepted={asset['source_artifact_sha256']:asset for asset in self.store.records(ident,'accepted_store_skill_exports')}
+            result['store_skill_exports']=[accepted.get(asset['source_artifact_sha256'],asset) for asset in self.store.records(ident,'store_skill_exports')]
+        result['production_selection']=self.store.get(ident,'production_selection','current')
+        result['style_acceptance']=self.store.records(ident,'style_acceptance')
+        result["external_operations"]=[operation_view(op) for op in self.store.records(ident,"image_operations")]
+        reuse=bool((row["snapshot"] or {}).get("skill_artifact"))
+        result["workflow"]=workflow_definition(row["config"],reuse)
+        result["nodes"]=nodes(self.store,ident,row["config"] | {"reuse_skill":reuse})
+        result["progress"]={"reference_rounds":len(self.store.rounds(ident)),"reference_target":0 if reuse else row["config"]["reference_count"],"learning_source":"archive" if reuse else "job",
+            "archived_reference_count":(row["snapshot"].get("skill_artifact") or {}).get("reference_count") if reuse else None,
+            "nodes_by_status":{status:sum(n["status"]==status for n in result["nodes"]) for status in {n["status"] for n in result["nodes"]}}}
+        return self.versioned("run",result)
+
+    def tasks(self):
+        result=[]
+        for task in self.scheduler.tasks():
+            task["identities"]=[dict(r) for r in self.store.db.execute("SELECT namespace,kind,value FROM brand_keys WHERE brand_id=?",(task["brand_id"],))]
+            states=[r["status"] for r in task["runs"]]
+            task["status"]=next((s for s in ("running","cancelling","queued","waiting_input","waiting_confirmation","failed") if s in states),states[-1] if states else "created")
+            task["runs"]=[self.versioned("run",r) for r in task["runs"]]
+            result.append(self.versioned("task",task))
+        return result
+
+    def pending(self):
+        result=[]
+        for row in self.store.db.execute("SELECT id,status,reason FROM runs WHERE status IN ('waiting_input','waiting_confirmation','failed','queued') ORDER BY created_at"):
+            item=dict(row);run=self.scheduler.run(row["id"])
+            actions=[]
+            if row["status"]=="waiting_confirmation":actions=["approve","changes","reject"]
+            elif row["status"]=="failed":actions=["inspect_error","new_run"]
+            elif row["status"]=="queued":
+                paused=[r for r in self.scheduler.resources(run) if self.store.db.execute("SELECT 1 FROM resource_pauses WHERE resource=?",(r,)).fetchone()]
+                if not paused:continue
+                item["resources"]=paused
+                restricted=any(self.store.db.execute("SELECT reason FROM resource_pauses WHERE resource=?",(r,)).fetchone()[0]=="platform_restricted" for r in paused)
+                actions=[] if restricted else ["unblock_resource"]
+            else:
+                reason=row["reason"]
+                actions={"target_input":["provide_target"],"target_selection":["provide_target"],"design_brief":["provide_brief"],
+                    "target_is_learning_sample":["replace_target"],"needs_evidence":["provide_references"],"needs_revision":["provide_feedback"],
+                    "budget_exceeded":["increase_budget","resume"],"uncertain_external":["reconcile"],
+                    "image_auth":["configure_credentials","reconcile"],"image_timeout":["reconcile","cancel"],"image_failed":["inspect_error","reconcile","cancel"],
+                    "provider_disabled":["configure_provider"],"asset_policy":["confirm_asset_policy"],"platform_configuration":["configure_platform","new_run"],
+                    "learning_review":["inspect_learning_package","approve_learning","request_learning_changes","reject_learning","cancel"],
+                    'model_budget_unknown':['reconcile_model_usage','cancel'],'model_budget_exceeded':['increase_model_budget','cancel'],
+                    'quality_evidence':['inspect_quality_evidence','resume','cancel'],
+                    'production_selection':['choose_template','choose_strategy','cancel'],
+                    'target_mask':['upload_mask','cancel'],'clean_background':['upload_background','cancel'],
+                    'label_font':['configure_font','cancel'],'label_design':['inspect_label_design','new_run','cancel'],
+                    'label_overflow':['shorten_label','cancel'],'provider_capability':['choose_supported_strategy','cancel'],
+                    "platform_restricted":["inspect_platform_restriction","cancel"],
+                    "platform_budget":["wait_for_platform_budget","resume","cancel"],"login":["resolve_login","unblock_resource","resume"]}.get(reason,["resume","cancel"])
+            result.append({"kind":"run","run_id":row["id"],"task_id":run["task_id"],"status":row["status"],"reason":row["reason"],
+                           "actions":actions,"version":self.store.version("run",row["id"]),**({"resources":item["resources"]} if "resources" in item else {})})
+        for row in self.store.db.execute("SELECT id,batch_id,status,reason FROM batch_items WHERE status IN ('received','validating','needs_identity','invalid') ORDER BY batch_id,position"):
+            check=self.store.db.execute("SELECT status FROM link_checks WHERE item_id=?",(row["id"],)).fetchone()
+            actions=["provide_reference"] if row["status"]=="received" else [] if row["status"]=="validating" else ["identify"] if not check or check[0]=="valid" else ["retry_validation","replace_link"]
+            if row["reason"]=="platform_restricted":actions=[]
+            result.append({"kind":"item","item_id":row["id"],"batch_id":row["batch_id"],"status":row["status"],"reason":row["reason"],
+                           "actions":actions,"version":self.store.version("item",row["id"])})
+        for row in self.store.db.execute("SELECT job,key,data FROM records WHERE kind='outbox' AND json_extract(data,'$.status')='failed'"):
+            result.append({"kind":"notification","run_id":row["job"],"notification_id":row["key"],"actions":["retry_notification"],
+                           "version":self.store.version("run",row["job"])})
+        return result
+
+    def snapshot(self):
+        # The cursor is read first in a single SQLite snapshot, so reconnect cannot miss a concurrent change.
+        self.store.db.execute("BEGIN")
+        try:
+            cursor=self.cursor()
+            result={"cursor":cursor,"tasks":self.tasks(),"runs":[self.run(r[0]) for r in self.store.db.execute("SELECT id FROM runs ORDER BY created_at")],
+                    "batches":[self.batch(r[0]) for r in self.store.db.execute("SELECT id FROM batches ORDER BY created_at")],"pending":self.pending(),"standalone_jobs":self.standalone_jobs()}
+            self.store.db.commit();return result
+        except BaseException:self.store.db.rollback();raise
+
+    def standalone_jobs(self):
+        result=[]
+        for row in self.store.db.execute("SELECT j.* FROM jobs j LEFT JOIN runs r ON r.id=j.id WHERE r.id IS NULL ORDER BY j.id"):
+            config=json.loads(row["config"])
+            products=self.store.records(row['id'],'products')
+            result.append({"id":row["id"],"status":row["status"],"reason":row["reason"],"is_mock":config.get("execution")=="mock",
+                'name':(products[0]['brand']+' 参考任务') if products else '独立执行',
+                "nodes":nodes(self.store,row["id"],config),"provider_usage":self.store.records(row["id"],"provider_usage"),
+                "actions":["use_standalone_cli"],"version":self.store.version("job",row["id"])})
+        return result
+
+    def standalone_detail(self,ident):
+        if not self.store.db.execute('SELECT 1 FROM jobs WHERE id=?',(ident,)).fetchone() or self.store.db.execute('SELECT 1 FROM runs WHERE id=?',(ident,)).fetchone():
+            raise ServiceError(404,'Unknown standalone job')
+        from .engine import Agent
+        agent=Agent(self.store.root)
+        try:summary=agent.summary(ident)
+        finally:agent.close()
+        row=self.store.job(ident)
+        return summary | {'id':ident,'read_only':True,'nodes':nodes(self.store,ident,row['config']),
+            'artifacts':self.artifacts(ident),'reviews':[summary['review']] if summary.get('review') else [],
+            'version':self.store.version('job',ident)}
+
+    def learning_inputs(self,ident):
+        if not self.store.db.execute('SELECT 1 FROM jobs WHERE id=?',(ident,)).fetchone():raise ServiceError(404,'Unknown job')
+        items=[]
+        for receipt in self.store.records(ident,'visual_inputs'):
+            rows=[{k:r[k] for k in ('asset_id','role','source_order','source_sha256','preview_sha256','crop')} |
+                  {'preview_url':f"/v1/runs/{ident}/artifacts/{r['preview_sha256']}"} |
+                  ({'source_size':r['source_size'],'full_preview_sha256':r['full_preview_sha256'],
+                    'full_preview_url':f"/v1/runs/{ident}/artifacts/{r['full_preview_sha256']}"} if 'full_preview' in r else {}) for r in receipt['images']]
+            items.append({'product_id':receipt['product_id'],'coverage':receipt.get('coverage'),
+                          'selection_policy':receipt.get('selection_policy','legacy_frozen'),
+                          'selection_version':receipt.get('selection_version',1),'images':rows,
+                          **({'selection_review':receipt['selection_review']} if receipt.get('selection_review') else {})})
+        return {'items':items,'selected_images':sum(len(r['images']) for r in items),
+                'whole_album_analyzed':False}
+
+    def presentation(self,ident):
+        if not self.store.db.execute('SELECT 1 FROM jobs WHERE id=?',(ident,)).fetchone():raise ServiceError(404,'Unknown job')
+        reviews=self.store.records(ident,'learning_reviews')
+        artifacts=self.store.records(ident,'skill_artifacts')
+        artifact=max(reviews,key=lambda r:r['snapshot']['artifact']['revision'])['snapshot']['artifact'] if reviews else max(artifacts,key=lambda r:r['revision']) if artifacts else None
+        loaded=load_skill(artifact) if artifact else {}
+        layout=loaded.get('presentation')
+        overlays={r['asset_id']:f"/v1/runs/{ident}/artifacts/{r['sha256']}" for r in loaded.get('presentation_previews',[])}
+        frames={r['asset_id']:r['full_preview_sha256'] for p in loaded.get('learning_evidence',{}).get('visual_inputs',{}).values() for r in p['images'] if 'full_preview' in r}
+        return {'available':bool(layout),'skill_hash':artifact['sha256'] if artifact else None,
+                'is_mock':loaded.get('is_mock'),'whole_album_analyzed':False,'effectiveness_validated':False,
+                'version':layout['version'] if layout else None,'groups':layout.get('groups',[]) if layout else [],
+                'templates':[t|{'overlay_url':overlays.get(t['asset_id']),'full_preview_url':f"/v1/runs/{ident}/artifacts/{frames[t['asset_id']]}" if t['asset_id'] in frames else None} for t in layout['templates']] if layout else []}
+
+    def events(self, after: int=0, limit: int=100, run_id: str | None=None):
+        if after<0 or limit<1 or limit>1000 or after>self.cursor():raise ServiceError(400,"Invalid event cursor or limit")
+        rows=list(self.store.db.execute("SELECT * FROM change_events WHERE id>? ORDER BY id LIMIT ?",(after,limit)))
+        events=[]
+        for row in rows:
+            if run_id and row["run_id"]!=run_id:continue
+            event=dict(row);event["data"]=json.loads(event["data"]);events.append(event)
+        cursor=rows[-1]["id"] if rows else after
+        return {"events":events,"next_cursor":cursor,"has_more":self.cursor()>cursor}
+
+    def review(self, job, ident):
+        row=self.store.get(job,"reviews",ident)
+        if not row:raise ServiceError(404,"Unknown review")
+        return {"id":row["id"],"hash":row["hash"],"status":row["status"],"run_id":job,
+                "run_version":self.store.version("run",job),"bundle":row["bundle"],"notification":self.store.get(job,"outbox",ident)}
+
+    def artifacts(self, job):
+        result={}
+        for operation in self.store.records(job,'image_operations'):
+            if operation['status']=='succeeded':
+                for output in operation['result']['outputs']:result[output['sha256']]=output | {'kind':'image'}
+        for run in self.store.records(job,"generation_runs"):
+            for output in run["outputs"]:result[output["sha256"]]=output | {"kind":"image"}
+        selection=self.store.get(job,'production_selection','current')
+        if selection:result.setdefault(selection['reference']['sha256'],selection['reference']|{'kind':'selected_reference'})
+        for artifact in self.store.records(job,"skill_artifacts"):
+            result[artifact["sha256"]]={"path":artifact["archive"],"sha256":artifact["sha256"],"kind":"skill"}
+        for artifact in self.store.records(job,'codex_skill_exports'):
+            result[artifact['sha256']]={'path':artifact['archive'],'sha256':artifact['sha256'],'kind':'codex_skill'}
+        for artifact in self.store.records(job,'store_skill_exports')+self.store.records(job,'accepted_store_skill_exports'):
+            result[artifact['sha256']]={'path':artifact['archive'],'sha256':artifact['sha256'],'kind':'store_skill'}
+        for delivery in self.store.records(job,'deliveries'):
+            result[delivery['sha256']]={'path':delivery['archive'],'sha256':delivery['sha256'],'kind':'delivery'}
+        for delivery in self.store.records(job,'image_set_deliveries'):
+            result[delivery['sha256']]={'path':delivery['path'],'sha256':delivery['sha256'],'kind':'image_set_delivery'}
+        request=self.store.db.execute("SELECT request FROM jobs WHERE id=?",(job,)).fetchone()
+        if request:
+            request=json.loads(request[0])
+            if request.get("target"):result.setdefault(request["target_hash"],{"path":request["target"],"sha256":request["target_hash"],"kind":"target"})
+        for product in self.store.records(job,"products"):
+            asset=result.setdefault(product["sha256"],{"path":product["asset"],"sha256":product["sha256"],"kind":"reference"})
+            asset.setdefault("product_ids",[]).append(product["id"])
+        for receipt in self.store.records(job,'visual_inputs'):
+            for row in receipt['images']:
+                path=self.store.root/'jobs'/job/'learning-inputs'/receipt['product_id']/row['preview']
+                result.setdefault(row['preview_sha256'],{'path':str(path),'sha256':row['preview_sha256'],'kind':'learning_preview','product_ids':[receipt['product_id']]})
+                if 'full_preview' in row:
+                    path=self.store.root/'jobs'/job/'learning-inputs'/receipt['product_id']/row['full_preview']
+                    result.setdefault(row['full_preview_sha256'],{'path':str(path),'sha256':row['full_preview_sha256'],'kind':'learning_full','product_ids':[receipt['product_id']]})
+        for row in self.store.records(job,'presentation_previews'):
+            result.setdefault(row['sha256'],row|{'kind':'presentation_overlay'})
+        for row in self.store.records(job,'production_previews'):
+            result.setdefault(row['sha256'],row|{'kind':'production_overlay'})
+        return [{"id":key,"kind":value["kind"],"sha256":key,"product_ids":value.get("product_ids",[]),"url":f"/v1/runs/{job}/artifacts/{key}"} for key,value in result.items()]
+
+    def artifact(self, job, ident):
+        if not any(a["id"]==ident for a in self.artifacts(job)):raise ServiceError(404,"Unknown artifact")
+        candidates=[]
+        for operation in self.store.records(job,'image_operations'):
+            if operation['status']=='succeeded':candidates.extend(o['path'] for o in operation['result']['outputs'] if o['sha256']==ident)
+        for receipt in self.store.records(job,'visual_inputs'):
+            for row in receipt['images']:
+                if row['preview_sha256']==ident:candidates.append(str(self.store.root/'jobs'/job/'learning-inputs'/receipt['product_id']/row['preview']))
+                if row.get('full_preview_sha256')==ident:candidates.append(str(self.store.root/'jobs'/job/'learning-inputs'/receipt['product_id']/row['full_preview']))
+        candidates.extend(r['path'] for r in self.store.records(job,'presentation_previews') if r['sha256']==ident)
+        candidates.extend(r['path'] for r in self.store.records(job,'production_previews') if r['sha256']==ident)
+        selection=self.store.get(job,'production_selection','current')
+        if selection and selection['reference']['sha256']==ident:candidates.insert(0,selection['reference']['path'])
+        for run in self.store.records(job,"generation_runs"):candidates.extend(o["path"] for o in run["outputs"] if o["sha256"]==ident)
+        candidates.extend(a["archive"] for a in self.store.records(job,"skill_artifacts") if a["sha256"]==ident)
+        candidates.extend(a['archive'] for a in self.store.records(job,'codex_skill_exports') if a['sha256']==ident)
+        candidates.extend(a['archive'] for a in self.store.records(job,'store_skill_exports') if a['sha256']==ident)
+        candidates.extend(a['archive'] for a in self.store.records(job,'accepted_store_skill_exports') if a['sha256']==ident)
+        candidates.extend(a['archive'] for a in self.store.records(job,'deliveries') if a['sha256']==ident)
+        candidates.extend(a['path'] for a in self.store.records(job,'image_set_deliveries') if a['sha256']==ident)
+        candidates.extend(p["asset"] for p in self.store.records(job,"products") if p["sha256"]==ident)
+        request=self.store.job(job)["request"]
+        if request.get("target_hash")==ident:candidates.append(request["target"])
+        path=Path(candidates[0]).resolve()
+        if not any(path.is_relative_to(base) for base in (self.store.root/"jobs"/job,self.store.root/"intake"/"assets")) or file_hash(path)!=ident:
+            raise ServiceError(409,"Artifact changed after it was registered")
+        return path
+
+    def asset_path(self, ident):
+        if not re.fullmatch(r"[0-9a-f]{64}",ident):raise ServiceError(400,"Invalid asset ID")
+        path=self.store.root/"intake"/"assets"/(ident+".png")
+        if not path.resolve().is_relative_to(self.store.root/"intake"/"assets"):raise ServiceError(400,"Asset escaped its directory")
+        if not path.is_file():raise ServiceError(404,"Unknown asset")
+        if file_hash(path)!=ident:raise ServiceError(409,"Frozen asset changed")
+        return path
+
+    def _dispatch(self, path: str, body: dict, key: str):
+        parts=path.strip("/").split("/")
+        if path=="/v1/batches":
+            request=json.loads(canonical(body))
+            for item in request.get("items",[]):
+                if isinstance(item,dict) and item.get("kind")=="image":item["value"]=str(self.asset_path(item["value"]))
+            ident=self.ingress.submit(request,"batch-"+digest(key)[:24])
+            return 202,self.batch(ident)
+        if path=='/v1/productions':
+            from .production import production_request,production_config
+            target=str(self.asset_path(body['target_asset'])) if body.get('target_asset') else None
+            request=production_request(body['url'],production_config(body['config']),brief=body.get('brief',''),target=target,product_info=body.get('product_info'))
+            ident=self.ingress.submit(request,'production-'+digest(key)[:24])
+            return 202,self.batch(ident)
+        if path=="/v1/assets":
+            try:data=base64.b64decode(body["data"],validate=True)
+            except (ValueError,KeyError):raise ServiceError(400,"Expected base64 image data")
+            if len(data)>5_000_000:raise ServiceError(413,"Image is too large")
+            with tempfile.NamedTemporaryFile() as temp:
+                temp.write(data);temp.flush();path=Path(freeze_image(self.store.root,temp.name))
+            return 201,{"id":path.stem,"url":"/v1/assets/"+path.stem}
+        if path=="/v1/generations":
+            source=self.scheduler.run(body["source_run_id"])
+            artifact=self.store.get(source["id"],"skill_artifacts",body["skill_hash"])
+            if not artifact:raise ServiceError(404,"Skill is not registered in the source run")
+            loaded=load_skill(artifact)
+            if not loaded["learning_evidence"]:raise ServiceError(400,"Legacy skill needs complete learning evidence before reuse")
+            artifact=artifact | {"reference_count":len(loaded["learning_evidence"]["rounds"])}
+            config=AgentConfig.model_validate(body.get("config",source["config"]))
+            if source['config'].get('controlled_production') and not config.controlled_production:
+                raise ServiceError(400,'A controlled round cannot bypass its budget and review policy')
+            from .model_budget import ModelLedger
+            parent=source['id'] if source['config'].get('controlled_production') else None
+            ModelLedger(self.store).validate_parent(parent,config)
+            if loaded["is_mock"]!=(config.execution=="mock"):raise ServiceError(400,"Skill and execution provenance do not match")
+            ident="run-"+uuid.uuid4().hex[:20];batch="batch-"+uuid.uuid4().hex[:20]
+            snapshot={"scope":source["snapshot"]["scope"],"items":[],"skill_artifact":artifact}
+            if parent:snapshot['budget_parent']=parent
+            if body.get("target_asset"):snapshot["target"]=str(self.asset_path(body["target_asset"]))
+            mode=body.get("mode","product_art")
+            if mode not in {"product_art","concept_design"}:raise ServiceError(400,"Unsupported generation mode")
+            self.store.db.execute("INSERT INTO batches VALUES(?,?,?,?)",(batch,digest(body),canonical(body),time.time()))
+            self.scheduler.intake.budget("batch",batch,AggregateBudget.model_validate(body.get("budget",{})).model_dump())
+            self.store.db.execute("""INSERT INTO runs(id,task_id,scope_id,batch_id,config,mode,brief,status,created_at,snapshot)
+                VALUES(?,?,?,?,?,?,?,'queued',?,?)""",(ident,source["task_id"],source["scope_id"],batch,canonical(config.model_dump()),mode,body.get("brief",""),time.time(),canonical(snapshot)))
+            return 202,{"batch_id":batch,"run":self.run(ident)}
+        if len(parts)>=4 and parts[1]=="runs":
+            ident=parts[2];action=parts[3]
+            if action=="cancel":result=self.scheduler.cancel(ident)
+            elif action=='production-start':result=self.scheduler.enqueue(ident,'production_start')
+            elif action=='delivery':
+                from .delivery import export_delivery
+                return 201,export_delivery(self.store,ident)
+            elif action=="priority":self.scheduler.priority(ident,body["priority"]);result=self.scheduler.run(ident)
+            elif action=="inputs":
+                payload=dict(body);payload.pop("expected_version",None)
+                if "target_asset" in payload:payload["target"]=str(self.asset_path(payload.pop("target_asset")))
+                if payload.get("target") and not Path(payload["target"]).resolve().is_relative_to(self.store.root/"intake"/"assets"):
+                    raise ServiceError(400,"Upload a target asset before submitting it")
+                if 'production' in payload:
+                    production=dict(payload['production'])
+                    for name in ('mask','background'):
+                        if name+'_asset' in production:production[name]=str(self.asset_path(production.pop(name+'_asset')))
+                        if production.get(name) and not Path(production[name]).resolve().is_relative_to(self.store.root/'intake'/'assets'):
+                            raise ServiceError(400,'Upload production assets before selecting them')
+                    payload['production']=production
+                result=self.scheduler.enqueue(ident,"input",payload)
+            elif action in {"resume","references","reconcile","budget"}:
+                payload={k:v for k,v in body.items() if k!="expected_version"}
+                result=self.scheduler.enqueue(ident,action if action!="resume" else "resume",payload)
+            elif action=='model-budget':
+                result=self.scheduler.enqueue(ident,'model_budget',{k:v for k,v in body.items() if k!='expected_version'})
+            elif action=='refine-learning':
+                from .learning_refinement import validate_start
+                payload={k:v for k,v in body.items() if k!='expected_version'}
+                validate_start(self.store,ident,**payload)
+                result=self.scheduler.enqueue(ident,'refine_learning',payload)
+            elif action=='image-set-reviews' and len(parts)==6 and parts[5]=='decision':
+                result=self.scheduler.enqueue(ident,'image_set_decision',{'review_id':parts[4],'decision':{k:v for k,v in body.items() if k!='expected_version'}})
+            elif action=='learning-reviews' and len(parts)==6 and parts[5]=='decision':
+                from .learning_review import validate_learning_decision
+                review_id=parts[4];row=self.store.get(ident,'learning_reviews',review_id)
+                if not row:raise ServiceError(404,'Unknown learning review')
+                decision={k:v for k,v in body.items() if k!='expected_version'}
+                if row['status']!='pending' or row['hash']!=decision.get('hash'):raise ServiceError(409,'Learning review is stale or its hash does not match')
+                validate_learning_decision(row,decision)
+                result=self.scheduler.enqueue(ident,'learning_decision',{'review_id':review_id,'decision':decision})
+            elif action=="reviews" and len(parts)==6 and parts[5]=="decision":
+                review_id=parts[4];row=self.store.get(ident,"reviews",review_id)
+                if not row:raise ServiceError(404,"Unknown review")
+                decision={k:v for k,v in body.items() if k!="expected_version"}
+                if row["status"]!="pending" or decision.get("hash")!=row["hash"]:raise ServiceError(409,"Review is stale or its hash does not match")
+                validate_decision(row,decision)
+                waiting=self.store.get(ident,"waiting","current",{})
+                if waiting.get("review_id")!=review_id:raise ServiceError(409,"Review was superseded")
+                result=self.scheduler.enqueue(ident,"decision",{"review_id":review_id,"decision":decision})
+            elif action=="notifications" and len(parts)==6 and parts[5]=="retry":
+                if not self.store.get(ident,"outbox",parts[4]):raise ServiceError(404,"Unknown notification")
+                result=self.scheduler.enqueue(ident,"notify",{"review_id":parts[4]})
+            else:raise ServiceError(404,"Unknown run action")
+            return 202,{"run":self.run(result["id"])}
+        if len(parts)==4 and parts[1]=="items":
+            ident=parts[2]
+            if parts[3]=="identify":result=self.ingress.identify(ident,{k:v for k,v in body.items() if k!="expected_version"})
+            elif parts[3]=="retry-validation":self.ingress.retry(ident);result={"id":ident,"status":"validating"}
+            elif parts[3]=="replace-link":self.ingress.replace(ident,{k:v for k,v in body.items() if k!="expected_version"});result={"id":ident,"status":"validating"}
+            else:raise ServiceError(404,"Unknown item action")
+            return 202,result
+        if len(parts)==4 and parts[1]=="tasks" and parts[3]=="aliases":
+            self.scheduler.intake.alias(parts[2],body["alias"],body.get("namespace","user"));return 200,{"id":parts[2]}
+        if len(parts)==4 and parts[1]=="budgets":
+            self.scheduler.increase_budget(parts[2],parts[3],body["limits"]);return 200,self.scheduler.budget(parts[2],parts[3])
+        if path=="/v1/resources/unblock":self.scheduler.unblock(body["resource"]);return 200,{"resource":body["resource"]}
+        raise ServiceError(404,"Unknown endpoint")
+
+    def write(self, path: str, body: dict, key: str, expected: int | None=None):
+        if not path.startswith("/v1/"):raise ServiceError(404,"Unknown endpoint")
+        if not key or len(key)>128:raise ServiceError(400,"Idempotency-Key is required (max 128 characters)")
+        if not isinstance(body,dict):raise ServiceError(400,"Expected a JSON object")
+        allowed=None
+        if path=="/v1/assets":allowed={"data"}
+        elif path=='/v1/productions':allowed={'url','config','brief','target_asset','product_info'}
+        elif path=="/v1/generations":allowed={"source_run_id","skill_hash","mode","brief","target_asset","config","budget"}
+        elif path=="/v1/resources/unblock":allowed={"resource"}
+        pieces=path.strip("/").split("/")
+        if len(pieces)>=4:
+            if pieces[1]=="runs":
+                allowed={"cancel":set(),'delivery':set(),'production-start':set(),'image-set-reviews':{'action','hash','slots','feedback'},"priority":{"priority"},"inputs":{"target","target_asset","brief","feedback","production"},"resume":set(),
+                    "references":{"candidates","retry_unavailable"},"reconcile":{"stage","manual","note","retry_failed","retry_unknown","recover_submission"},
+                    "budget":{"model_requests","tool_calls","image_calls","stage_requests","stage_tools","timeout_seconds"},
+                    'model-budget':{'scope','limits','call_id','receipt','allow_unknown_call','note'},'learning-reviews':{'action','hash','feedback','refresh_observations'},
+                    "reviews":{"action","hash","scope","feedback","change_scope","output_ids","assessment"},"notifications":set()}.get(pieces[3])
+            elif pieces[1]=="items":
+                allowed={"identify":{"brand","category","product_id","series","substyle"},"retry-validation":set(),
+                    "replace-link":{"value","brand","category","product_id","series","substyle"}}.get(pieces[3])
+            elif pieces[1]=="tasks":allowed={"alias","namespace"}
+            elif pieces[1]=="budgets":allowed={"limits"}
+        if allowed is not None and set(body)-allowed-{"expected_version"}:raise ServiceError(400,"Unknown request fields")
+        fingerprint=digest({"path":path,"body":body})
+        parts=path.strip("/").split("/")
+        with self.store.transaction():
+            prior=self.store.db.execute("SELECT * FROM api_requests WHERE key=?",(key,)).fetchone()
+            if prior:
+                if prior["request_hash"]!=fingerprint:raise ServiceError(409,"Idempotency key reused with different input")
+                return prior["status_code"],json.loads(prior["response"])
+            if len(parts)>=4 and parts[1] in {"runs","items","tasks"}:
+                kind={"runs":"run","items":"item","tasks":"task"}[parts[1]]
+                table={"run":"runs","item":"batch_items","task":"brand_tasks"}[kind]
+                if not self.store.db.execute(f"SELECT 1 FROM {table} WHERE id=?",(parts[2],)).fetchone():raise ServiceError(404,"Unknown entity")
+                version=expected if expected is not None else body.get("expected_version")
+                if type(version) is not int:raise ServiceError(428,"If-Match or expected_version is required")
+                if version!=self.store.version(kind,parts[2]):raise ServiceError(409,"State changed; reload before writing")
+            if (len(parts)==4 and parts[1]=="budgets") or path=="/v1/resources/unblock":
+                kind="budget" if parts[1]=="budgets" else "resource"
+                ident=parts[2]+"/"+parts[3] if kind=="budget" else body["resource"]
+                version=expected if expected is not None else body.get("expected_version")
+                if type(version) is not int:raise ServiceError(428,"An expected version is required")
+                if version!=self.store.version(kind,ident):raise ServiceError(409,"State changed; reload before writing")
+            status,response=self._dispatch(path,body,key)
+            self.store.db.execute("INSERT INTO api_requests VALUES(?,?,?,?,?)",(key,fingerprint,status,canonical(response),time.time()))
+            return status,response

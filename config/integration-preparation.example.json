@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "platform": {
+    "name": "",
+    "site_url": "",
+    "brand": "",
+    "category": "",
+    "access_mode": "",
+    "product_urls": [],
+    "account_id": "",
+    "credential_env": ""
+  },
+  "vision": {
+    "service": "",
+    "api_docs_url": "",
+    "base_url": "",
+    "api_type": "",
+    "model_id": "",
+    "api_key_env": "VSA_VISION_API_KEY"
+  },
+  "images": {
+    "service": "",
+    "api_docs_url": "",
+    "base_url": "",
+    "api_type": "",
+    "model_id": "",
+    "api_key_env": "VSA_IMAGE_API_KEY"
+  },
+  "acceptance": {
+    "target_url": "",
+    "target_image": "",
+    "currency": "CNY",
+    "budget_amount": null,
+    "max_model_requests": 100,
+    "max_image_calls": 1,
+    "allow_remote_assets": null,
+    "live_test_authorized": false
+  }
+}

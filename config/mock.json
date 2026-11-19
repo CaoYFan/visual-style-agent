@@ -1,0 +1,20 @@
+{
+  "execution": "mock",
+  "platform_adapter": "mock",
+  "image_adapter": "mock",
+  "model_id": "mock-style-v1",
+  "reference_count": 5,
+  "max_learning_products": 6,
+  "output_count": 1,
+  "width": 640,
+  "height": 640,
+  "notification": "local",
+  "limits": {
+    "model_requests": 180,
+    "tool_calls": 120,
+    "image_calls": 8,
+    "stage_requests": 8,
+    "stage_tools": 6,
+    "timeout_seconds": 30
+  }
+}
