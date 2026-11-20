@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import tempfile
 import time
 import uuid
 from pathlib import Path
 
-from .domain import AggregateBudget, AgentConfig, AgentError
-from .links import Ingress
+from .domain import AggregateBudget, AgentConfig, AgentError, PLATFORM_ACCESS_PAUSES, PLATFORM_ACCOUNT_PAUSES
+from .links import Ingress, requeue_collection_links
 from .intake import freeze_image
 from .progress import nodes, workflow_definition
 from .review import validate_decision
@@ -17,6 +18,7 @@ from .relay_images import operation_view
 from .skills import load_skill
 from .scheduler import Scheduler
 from .storage import canonical, digest, file_hash
+from .collection_recovery import collection_hold
 
 
 class ServiceError(AgentError):
@@ -52,9 +54,11 @@ class Service:
         result={k:v for k,v in row.items() if k not in {"config","owner","token","command"}}
         result["config"]={k:row["config"][k] for k in ("execution","model_id","reference_count","output_count","width","height","limits")}
         result["command_pending"]=bool(row["command"])
+        result['collection_recovery_actions']=self.scheduler.collection_recovery_actions(row)
+        result['collection_result']=self.store.get(ident,'reference_sets','complete') if self.store.get(ident,'collection_recovery','import') else None
         job=self.store.db.execute("SELECT status,reason FROM jobs WHERE id=?",(ident,)).fetchone()
         result["execution_state"]=dict(job) if job else None
-        result["waiting"]=self.store.get(ident,"waiting","current") if job and job["status"] in {"waiting_input","waiting_confirmation"} else None
+        result["waiting"]=self.store.get(ident,"waiting","current") if row["status"] in {"waiting_input","waiting_confirmation"} else None
         result["reviews"]=[self.review(ident,r["id"]) for r in self.store.records(ident,"reviews")]
         result["artifacts"]=self.artifacts(ident)
         result["provider_usage"]=self.store.records(ident,"provider_usage")
@@ -117,13 +121,22 @@ class Service:
         for row in self.store.db.execute("SELECT id,status,reason FROM runs WHERE status IN ('waiting_input','waiting_confirmation','failed','queued') ORDER BY created_at"):
             item=dict(row);run=self.scheduler.run(row["id"])
             actions=[]
-            if row["status"]=="waiting_confirmation":actions=["approve","changes","reject"]
+            recovery=self.scheduler.collection_recovery_actions(run)
+            if recovery is not None:actions=recovery+['cancel']
+            elif row["status"]=="waiting_confirmation":actions=["approve","changes","reject"]
             elif row["status"]=="failed":actions=["inspect_error","new_run"]
             elif row["status"]=="queued":
-                paused=[r for r in self.scheduler.resources(run) if self.store.db.execute("SELECT 1 FROM resource_pauses WHERE resource=?",(r,)).fetchone()]
+                resources=self.scheduler.resources(run)
+                held=[key for key in resources if collection_hold(self.store,key) not in {None,row['id']}]
+                paused=[r for r in resources if self.store.db.execute("SELECT 1 FROM resource_pauses WHERE resource=?",(r,)).fetchone()]
+                if held:
+                    item['resources']=sorted(set(held+paused))
+                    result.append({'kind':'run','run_id':row['id'],'task_id':run['task_id'],'status':row['status'],
+                        'reason':'collection_recovery_pending','actions':[],'resources':item['resources'],'version':self.store.version('run',row['id'])})
+                    continue
                 if not paused:continue
                 item["resources"]=paused
-                restricted=any(self.store.db.execute("SELECT reason FROM resource_pauses WHERE resource=?",(r,)).fetchone()[0]=="platform_restricted" for r in paused)
+                restricted=any(self.store.db.execute("SELECT reason FROM resource_pauses WHERE resource=?",(r,)).fetchone()[0] in PLATFORM_ACCESS_PAUSES for r in paused)
                 actions=[] if restricted else ["unblock_resource"]
             else:
                 reason=row["reason"]
@@ -140,13 +153,14 @@ class Service:
                     'label_font':['configure_font','cancel'],'label_design':['inspect_label_design','new_run','cancel'],
                     'label_overflow':['shorten_label','cancel'],'provider_capability':['choose_supported_strategy','cancel'],
                     "platform_restricted":["inspect_platform_restriction","cancel"],
+                    "platform_detail_missing":["inspect_platform_restriction","cancel"],
                     "platform_budget":["wait_for_platform_budget","resume","cancel"],"login":["resolve_login","unblock_resource","resume"]}.get(reason,["resume","cancel"])
             result.append({"kind":"run","run_id":row["id"],"task_id":run["task_id"],"status":row["status"],"reason":row["reason"],
                            "actions":actions,"version":self.store.version("run",row["id"]),**({"resources":item["resources"]} if "resources" in item else {})})
         for row in self.store.db.execute("SELECT id,batch_id,status,reason FROM batch_items WHERE status IN ('received','validating','needs_identity','invalid') ORDER BY batch_id,position"):
             check=self.store.db.execute("SELECT status FROM link_checks WHERE item_id=?",(row["id"],)).fetchone()
             actions=["provide_reference"] if row["status"]=="received" else [] if row["status"]=="validating" else ["identify"] if not check or check[0]=="valid" else ["retry_validation","replace_link"]
-            if row["reason"]=="platform_restricted":actions=[]
+            if row["reason"] in PLATFORM_ACCESS_PAUSES:actions=[]
             result.append({"kind":"item","item_id":row["id"],"batch_id":row["batch_id"],"status":row["status"],"reason":row["reason"],
                            "actions":actions,"version":self.store.version("item",row["id"])})
         for row in self.store.db.execute("SELECT job,key,data FROM records WHERE kind='outbox' AND json_extract(data,'$.status')='failed'"):
@@ -307,8 +321,70 @@ class Service:
         if file_hash(path)!=ident:raise ServiceError(409,"Frozen asset changed")
         return path
 
+    def collection_item(self, ident):
+        row = self.store.db.execute('''SELECT i.id, i.data, i.status, i.reason, b.request, i.run_id, i.evidence, i.batch_id FROM batch_items i
+            JOIN batches b ON b.id=i.batch_id WHERE i.id=?''', (ident,)).fetchone()
+        config = json.loads(row['request'])['config'] if row else {}
+        if not config.get('collection_only') or row['status'] not in {'needs_identity','invalid','grouped'}:
+            raise ServiceError(404, '找不到待校验的采集任务。')
+        run = self.scheduler.run(row['run_id']) if row['status']=='grouped' else None
+        if run and run['status'] not in {'waiting_input','failed'}:
+            raise ServiceError(409, '该采集任务当前无需恢复。')
+        return row, run, config['platform_options']
+
+    def retry_collection_item(self, row, run, options):
+        resource='account:'+options['account_id']
+        if not self.scheduler.collection_session_recovered(resource,options):
+            raise ServiceError(409, '请先在专用浏览器完成天猫登录或商品验证。')
+        if run:
+            action = 'restart' if run['reason']=='collection_checkpoint' else 'retry'
+            self.scheduler.recover_collection(run['id'], action)
+            requeue_collection_links(self.store,options['account_id'])
+            return {'status':'queued'}
+        if row['reason'] in PLATFORM_ACCOUNT_PAUSES:
+            self.scheduler.unblock(resource)
+            if row['id'] in requeue_collection_links(self.store,options['account_id']):return {'status':'validating'}
+        self.ingress.retry(row['id'])
+        return {'status':'validating'}
+
     def _dispatch(self, path: str, body: dict, key: str):
         parts=path.strip("/").split("/")
+        if path == '/v1/workbench/collections':
+            from .domain import BrowserPacing
+            from .production import TMALL_REFERENCE_COUNT, TMALL_REFERENCE_OPTIONS
+            from .tmall import product_link
+            url = body.get('url')
+            try:
+                link = product_link(url.strip()) if isinstance(url, str) and len(url) <= 8192 else None
+            except (AgentError, ValueError):
+                link = None
+            if not link:raise ServiceError(400, '请输入带有效商品 ID 的天猫商品详情页链接。')
+            if os.environ.get('VSA_TMALL_LIVE_ENABLED') != '1':raise ServiceError(503, '本机服务尚未启用真实天猫采集。')
+            account = os.environ.get('VSA_TMALL_ACCOUNT', 'tmall-main')
+            profile = Path(os.environ.get('VSA_TMALL_PROFILE', '.browser-profiles/tmall-main')).resolve()
+            options = TMALL_REFERENCE_OPTIONS | {'account_id':account, 'profile_directory':str(profile),
+                'session_directory':str(self.store.root/'platform-sessions'), 'source_mode':'browser',
+                'discovery_scope':'brand_category', 'collection_dataset_version':1, 'pacing':BrowserPacing().model_dump()}
+            config = {'execution':'custom', 'collection_only':True, 'collect_full_reference_set':True,
+                'platform_adapter':'visual_style_agent.tmall:TmallPlatform', 'image_adapter':'disabled',
+                'reference_count':TMALL_REFERENCE_COUNT, 'platform_options':options, 'limits':{'image_calls':0}}
+            ident = self.ingress.submit({'items':[link['canonical_url']], 'config':config}, 'collection-'+digest(key)[:24])
+            return 202, self.batch(ident)
+        if len(parts) == 5 and parts[:3] == ['v1','workbench','items'] and parts[4] in {'verify','retry'}:
+            from .workbench_verification import start, status
+            row, run, options = self.collection_item(parts[3])
+            current = status(self.store, options)
+            if current and current['status']=='running':return 202, current
+            resource='account:'+options['account_id']
+            if parts[4]=='retry' or self.scheduler.collection_session_recovered(resource,options):
+                return 202, self.retry_collection_item(row, run, options)
+            reason = run['reason'] if run else row['reason']
+            risk = self.scheduler.account_risk(resource, options)
+            if risk.get('status')=='paused':reason=risk.get('reason')
+            if reason not in {'login','captcha'}:
+                raise ServiceError(409, '该链接当前无需天猫登录验证。')
+            url = risk.get('verification_url') if risk.get('status')=='paused' else None
+            return 202, start(self.store, options, row['id'], url or json.loads(row['data'])['value'])
         if path=="/v1/batches":
             request=json.loads(canonical(body))
             for item in request.get("items",[]):
@@ -356,6 +432,7 @@ class Service:
         if len(parts)>=4 and parts[1]=="runs":
             ident=parts[2];action=parts[3]
             if action=="cancel":result=self.scheduler.cancel(ident)
+            elif action=='collection-recovery':result=self.scheduler.recover_collection(ident,body.get('action'))
             elif action=='production-start':result=self.scheduler.enqueue(ident,'production_start')
             elif action=='delivery':
                 from .delivery import export_delivery
@@ -428,13 +505,15 @@ class Service:
         if not isinstance(body,dict):raise ServiceError(400,"Expected a JSON object")
         allowed=None
         if path=="/v1/assets":allowed={"data"}
+        elif path=='/v1/workbench/collections':allowed={'url'}
+        elif path.startswith('/v1/workbench/items/'):allowed=set()
         elif path=='/v1/productions':allowed={'url','config','brief','target_asset','product_info'}
         elif path=="/v1/generations":allowed={"source_run_id","skill_hash","mode","brief","target_asset","config","budget"}
         elif path=="/v1/resources/unblock":allowed={"resource"}
         pieces=path.strip("/").split("/")
         if len(pieces)>=4:
             if pieces[1]=="runs":
-                allowed={"cancel":set(),'delivery':set(),'production-start':set(),'image-set-reviews':{'action','hash','slots','feedback'},"priority":{"priority"},"inputs":{"target","target_asset","brief","feedback","production"},"resume":set(),
+                allowed={"cancel":set(),'collection-recovery':{'action'},'delivery':set(),'production-start':set(),'image-set-reviews':{'action','hash','slots','feedback'},"priority":{"priority"},"inputs":{"target","target_asset","brief","feedback","production"},"resume":set(),
                     "references":{"candidates","retry_unavailable"},"reconcile":{"stage","manual","note","retry_failed","retry_unknown","recover_submission"},
                     "budget":{"model_requests","tool_calls","image_calls","stage_requests","stage_tools","timeout_seconds"},
                     'model-budget':{'scope','limits','call_id','receipt','allow_unknown_call','note'},'learning-reviews':{'action','hash','feedback','refresh_observations'},

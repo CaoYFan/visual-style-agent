@@ -42,29 +42,17 @@ def test_v2_workbench_pending_start_and_accepted_skill_download(tmp_path):
             writes=[]
             business.on('request',lambda request:writes.append(request.url) if request.method=='POST' else None)
             business.goto(origin)
-            business.locator('#token').fill(TOKEN)
-            business.get_by_role('button',name='连接工作台').click()
             expect(business.get_by_role('heading',name='任务总览')).to_be_visible()
-            expect(business.get_by_role('button',name='＋ 新建任务')).to_have_count(0)
-            expect(business.locator('#workflow .route li')).to_have_count(4)
+            expect(business.locator('#token')).to_have_count(0)
+            expect(business.locator('#queue')).not_to_contain_text('Alpha')
             business.get_by_role('link',name='全部 Skill').click()
             expect(business.locator('#overview')).to_be_hidden()
-            expect(business.locator('.cover-card')).to_have_count(1)
-            expect(business.locator('.cover-card img')).to_have_attribute('src',re.compile(r'^blob:'))
-            business.locator('.cover-card img').evaluate('img => img.decode()')
-            expect(business.locator('.cover-card .state')).to_have_text('已审核')
-            business.get_by_role('button',name='查看 Skill').click()
-            expect(business.locator('.skill-text')).to_contain_text('通用视觉语言')
-            with business.expect_download() as verified_download:
-                business.locator('#detail-dialog').get_by_role('button',name='下载 Skill').click()
-            assert verified_download.value.suggested_filename=='alpha-meigong.skill'
-            assert verified_download.value.path().read_bytes()==pending.value.path().read_bytes()
-            business.keyboard.press('Escape')
+            expect(business.locator('.cover-card')).to_have_count(0)
             business.set_viewport_size({'width':390,'height':844})
+            business.get_by_role('link',name='全部生成的效果图').click()
+            expect(business.get_by_role('heading',name='生成效果图',exact=True)).to_be_visible()
             assert business.evaluate('document.documentElement.scrollWidth <= innerWidth')
-            business.locator('.cover-source a').click()
-            expect(business.locator('#workflow')).to_contain_text('Alpha')
-            assert not writes
+            assert writes == [origin+'v1/workbench/session']
             assert not errors
             browser.close()
     finally:server.shutdown();server.server_close();thread.join()
@@ -82,6 +70,120 @@ def test_static_shell_has_no_credentials_and_all_data_stays_authenticated(server
     assert call(server,'GET','/v1/snapshot',auth=False)[0]==401
     assert call(server,'GET','/',auth=False,headers={'Host':'attacker.example'})[0]==403
     assert call(server,'GET','/ui/../.env')[0]==404
+
+
+def test_business_overview_submits_collection_without_models(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from visual_style_agent import browser_session, workbench_verification
+    from visual_style_agent.domain import NeedsInput
+    from visual_style_agent.storage import file_hash, write_json
+    from visual_style_agent.tmall import TmallPlatform
+
+    monkeypatch.setenv('VSA_TMALL_LIVE_ENABLED', '1')
+    monkeypatch.setenv('VSA_RELAY_LIVE_ENABLED', '0')
+    seed='https://detail.tmall.com/item.htm?id=1234567890'
+    authenticated=False
+    monkeypatch.setattr(browser_session,'session_status',lambda options:{'verification_required':not authenticated})
+    attempts=[]
+    checks=[]
+    release_first=threading.Event()
+    active_session=SimpleNamespace(check_risk=lambda:None,open=False)
+
+    def verify(options, url, timeout, *, on_verified):
+        nonlocal authenticated
+        assert url == seed and options['collection_auth_check']
+        attempts.append(url)
+        if len(attempts)==1:
+            assert release_first.wait(8)
+            raise NeedsInput('platform_verification_evidence','Fixture product details are absent')
+        authenticated=True
+        active_session.open=True
+        try:return on_verified(active_session,{'id':'1234567890','source_url':seed,'brand':'实采验证','category':'鞋履'})
+        finally:active_session.open=False
+
+    monkeypatch.setattr(workbench_verification,'login',verify)
+
+    def validate(url):
+        assert url == seed
+        checks.append(url)
+        if not authenticated:return {'status':'needs_input','reason':'login','identity':{}}
+        return {'status':'valid','reason':'tmall_product_evidence','identity':{
+            'brand':{'namespace':'tmall','name':'实采验证'},'category':'鞋履','product_id':'1234567890'}}
+
+    def collect(platform, *, session=None):
+        assert session is active_session and session.open
+        assert platform.options['seed_url'] == seed
+        assert platform.options['discovery_count'] == 5
+        directory=platform.directory
+        directory.mkdir(parents=True)
+        products=[]
+        for index in range(6):
+            number=str(1234567890+index)
+            image=directory/(number+'.png')
+            Image.new('RGB',(24,24),(index*20,30,40)).save(image)
+            sha=file_hash(image)
+            source='https://detail.tmall.com/item.htm?id='+number
+            products.append({'id':number if index else 'seed','brand':'实采验证','category':'鞋履','series':'unspecified',
+                'source_url':source,'sha256':sha,'asset':str(image),'is_mock':False})
+            write_json(image.with_suffix('.source.json'),{'asset_sha256':sha,'source_url':source,'title':'实采商品',
+                'gallery':[{'path':str(image),'sha256':sha,'role':'main'}]})
+        receipt={'products':products}
+        write_json(directory/'reference-set.json',receipt)
+        return receipt
+
+    monkeypatch.setattr(TmallPlatform,'collect_reference_set',collect)
+    server=APIServer(tmp_path/'data',port=0,token=TOKEN,validator=validate,with_worker=True)
+    thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.05},daemon=True)
+    thread.start()
+    try:
+        with sync_playwright() as playwright:
+            browser=playwright.chromium.launch(channel='chrome',headless=True)
+            page=browser.new_page(viewport={'width':390,'height':844})
+            origin=f'http://127.0.0.1:{server.server_port}'
+            page.goto(origin)
+            link=page.get_by_label('商品链接',exact=True)
+            submit_button=page.get_by_role('button',name='加入采集队列')
+            expect(submit_button).to_be_visible()
+            expect(page.locator('#token, input[type=file]')).to_have_count(0)
+            assert page.evaluate("fetch('/v1/snapshot').then(r => r.status)") == 401
+            assert call(server,'POST','/v1/workbench/session',auth=False,headers={'Origin':'https://outside.invalid'})[0]==403
+
+            link.fill('mock://catalog/QueueTest/footwear/seed')
+            submit_button.click()
+            expect(page.locator('#collection-error')).to_contain_text('天猫商品详情页链接')
+            assert call(server,'GET','/v1/batches')[1]['batches']==[]
+            link.fill(seed+'&ali_refid=fixture')
+            with page.expect_response(lambda response:response.url==origin+'/v1/workbench/collections') as accepted:
+                submit_button.click()
+            assert accepted.value.status == 202
+            expect(link).to_have_value('')
+            open_verification=page.get_by_role('button',name='打开天猫验证')
+            expect(open_verification).to_be_visible(timeout=10000)
+            expect(page.get_by_role('button',name='重新校验')).to_have_count(0)
+            open_verification.click()
+            expect(page.locator('#collection-pending')).to_contain_text('人工验证进行中')
+            expect(open_verification).to_have_count(0)
+            item=accepted.value.json()['items'][0]['id']
+            status,result,_=call(server,'POST',f'/v1/workbench/items/{item}/verify',{},key='repeat-verification')
+            assert status==202 and result['status']=='running' and len(attempts)==1
+            release_first.set()
+            expect(page.locator('#collection-pending')).to_contain_text('商品页证据不足',timeout=10000)
+            open_verification.click()
+            expect(page.locator('#queue')).to_contain_text('实采验证 鞋履',timeout=12000)
+            expect(page.locator('#queue .state')).to_have_text('已完成',timeout=12000)
+            assert checks==[seed]
+            expect(page.locator('#workflow .route li')).to_have_count(2)
+            run=call(server,'GET','/v1/runs')[1]['runs'][0]
+            assert run['status']=='completed' and run['model_budget']['calls']==[]
+            assert not run['provider_usage'] and len(run['artifacts'])==6
+            assert all(artifact['kind']=='reference' for artifact in run['artifacts'])
+            page.get_by_role('link',name='全部生成的效果图').click()
+            page.get_by_role('button',name='查看实采验证采集原图').click()
+            expect(page.locator('.gallery img').first).to_have_attribute('src',re.compile(r'^blob:'))
+            assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+            browser.close()
+    finally:
+        server.shutdown();server.server_close();thread.join()
 
 
 def test_batch_production_ui_contract_creates_two_brand_runs(server):

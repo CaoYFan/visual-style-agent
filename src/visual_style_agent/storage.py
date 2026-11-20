@@ -142,6 +142,7 @@ class Store:
           CREATE TABLE IF NOT EXISTS leases(resource TEXT PRIMARY KEY, owner TEXT NOT NULL, run_id TEXT NOT NULL,
             token INTEGER NOT NULL, expires_at REAL NOT NULL);
           CREATE TABLE IF NOT EXISTS resource_pauses(resource TEXT PRIMARY KEY, reason TEXT NOT NULL);
+          CREATE TABLE IF NOT EXISTS collection_holds(resource TEXT PRIMARY KEY, run_id TEXT UNIQUE NOT NULL);
           CREATE TABLE IF NOT EXISTS budget_accounts(scope TEXT, id TEXT, kind TEXT, ceiling INTEGER NOT NULL,
             used INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(scope,id,kind));
           CREATE TABLE IF NOT EXISTS model_budget_accounts(scope TEXT,id TEXT,kind TEXT,currency TEXT NOT NULL,
@@ -263,6 +264,19 @@ class Store:
             self.db.execute("INSERT OR IGNORE INTO migrations VALUES(4)")
             self.db.execute("INSERT OR IGNORE INTO migrations VALUES(5)")
             self.db.execute("INSERT OR IGNORE INTO migrations VALUES(6)")
+            if not self.db.execute("SELECT 1 FROM migrations WHERE version=7").fetchone():
+                self.db.execute("""INSERT OR IGNORE INTO collection_holds
+                    SELECT 'account:' || json_extract(config,'$.platform_options.account_id'), id FROM runs
+                    WHERE status IN ('waiting_input','failed') AND reason IN ('platform_restricted','platform_detail_missing','login',
+                        'needs_evidence','platform_timeout','platform_connection','product_unavailable','collection_checkpoint')
+                    AND json_extract(config,'$.platform_adapter')='visual_style_agent.tmall:TmallPlatform'
+                    AND json_extract(config,'$.collect_full_reference_set')=1
+                    AND length(json_extract(config,'$.platform_options.account_id'))>0
+                    AND COALESCE(json_extract(config,'$.platform_options.source_mode'),'browser')='browser'
+                    AND json_extract(config,'$.platform_options.capture_manifest') IS NULL
+                    AND NOT EXISTS (SELECT 1 FROM records WHERE job=runs.id AND kind='reference_sets' AND key='complete')
+                    ORDER BY created_at,id""")
+                self.db.execute("INSERT INTO migrations VALUES(7)")
 
     @contextmanager
     def transaction(self):

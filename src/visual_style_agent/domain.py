@@ -7,6 +7,10 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
 
 
+PLATFORM_ACCESS_PAUSES = frozenset({'platform_restricted', 'platform_detail_missing'})
+PLATFORM_ACCOUNT_PAUSES = PLATFORM_ACCESS_PAUSES | {'login', 'captcha'}
+
+
 class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -171,15 +175,25 @@ class LearningOptimization(StrictModel):
 
 
 class BrowserPacing(StrictModel):
-    navigation_seconds: float = Field(default=20,ge=20,le=900,allow_inf_nan=False)
+    # 普通换页间隔每次在 [navigation_min_seconds, navigation_seconds] 内均匀随机抽取；降速阶段仍固定。
+    navigation_min_seconds: float = Field(default=45,ge=45,le=900,allow_inf_nan=False)
+    navigation_seconds: float = Field(default=60,ge=45,le=900,allow_inf_nan=False)
+    batch_rest_seconds: float = Field(default=180,ge=180,le=900,allow_inf_nan=False)
     navigation_per_ten_minutes: int = Field(default=30,ge=1,le=30)
     navigation_per_hour: int = Field(default=60,ge=1,le=60)
-    cdn_seconds: float = Field(default=1,ge=1,le=60,allow_inf_nan=False)
+    cdn_min_seconds: float = Field(default=1.5,ge=1,le=60,allow_inf_nan=False)
+    cdn_seconds: float = Field(default=4,ge=1,le=60,allow_inf_nan=False)
     cdn_per_ten_minutes: int = Field(default=360,ge=1,le=360)
     cdn_concurrency: int = Field(default=2,ge=1,le=2)
     slow_navigation_seconds: float = Field(default=60,ge=60,le=900,allow_inf_nan=False)
     verification_timeout_seconds: int = Field(default=300,ge=30,le=900)
     verification_cooldown_seconds: int = Field(default=120,ge=120,le=300)
+
+    @model_validator(mode='after')
+    def ordered(self):
+        if self.navigation_min_seconds>self.navigation_seconds:raise ValueError('navigation_min_seconds must not exceed navigation_seconds')
+        if self.cdn_min_seconds>self.cdn_seconds:raise ValueError('cdn_min_seconds must not exceed cdn_seconds')
+        return self
 
 
 class AgentConfig(StrictModel):
@@ -196,6 +210,7 @@ class AgentConfig(StrictModel):
     reference_count: int = Field(default=5, ge=1, le=20)
     max_learning_products: int = Field(default=6, ge=2, le=21)
     collect_full_reference_set: bool = False
+    collection_only: bool = Field(default=False, exclude_if=lambda value: not value)
     image_set_version: Literal[1] | None = None
     production_workflow_version: Literal[2] | None = None
     max_redo_rounds: int = Field(default=2,ge=0,le=2)
@@ -233,6 +248,13 @@ class AgentConfig(StrictModel):
 
     @model_validator(mode="after")
     def consistent(self):
+        if self.collection_only and (
+            self.execution != 'custom' or self.platform_adapter != 'visual_style_agent.tmall:TmallPlatform'
+            or not self.collect_full_reference_set or self.production_workflow_version is not None
+            or self.image_adapter != 'disabled' or self.limits.image_calls != 0
+            or self.provider_module or self.text_model or self.vision_model or self.model_budget or self.image_budget
+        ):
+            raise ValueError('Collection-only requires the Tmall collector with model and image services disabled')
         if self.learning_selection=='reviewed':
             if not self.learning_images or self.presentation_learning_version!=2 or self.learning_selection_version!=4 or not self.learning_selection_reviews:
                 raise ValueError('Reviewed selection requires full-frame learning, version 4 and visual review evidence')
@@ -255,9 +277,9 @@ class AgentConfig(StrictModel):
             raise ValueError('Controlled production requires one output and a total token ceiling')
         if self.controlled_production and (not self.learning_images or self.presentation_learning_version!=2):
             raise ValueError('Controlled production requires full-frame learning version 2')
-        if not self.learning_only and self.limits.image_calls==0:raise ValueError("Zero image budget requires learning-only")
+        if not (self.learning_only or self.collection_only) and self.limits.image_calls==0:raise ValueError("Zero image budget requires learning-only or collection-only")
         if self.execution=="custom" and self.learning_only and self.image_adapter!="disabled":raise ValueError("Learning-only requires the disabled image adapter")
-        if self.execution == "custom" and not self.provider_module and not self.text_model:
+        if self.execution == "custom" and not self.collection_only and not self.provider_module and not self.text_model:
             raise ValueError("custom execution requires an explicit provider_module")
         if self.execution == "mock" and (self.platform_adapter != "mock" or self.image_adapter != "mock"):
             raise ValueError("mock execution cannot call custom external adapters")

@@ -4,7 +4,9 @@ import re
 import hashlib
 import json
 import os
-from contextlib import ExitStack,contextmanager
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack,contextmanager,nullcontext
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urljoin
@@ -35,13 +37,9 @@ def page_matches(requested: dict, final_url: str, identity: dict):
                 identity.get("product_id")==requested["product_id"] and identity.get("brand") and identity.get("category"))
 
 
-def product_page(url,html):
-    from .links import PageMetadata
+def matched_product_jsonld(url,scripts,*,strict_url=False):
     link=product_link(url)
     if not link:raise ProductUnavailable("Not a supported Tmall product URL")
-    page=PageMetadata();page.feed(html)
-    if any(word in " ".join(page.titles).casefold() for word in ("登录","验证码","安全验证","captcha","sign in")):
-        raise NeedsInput("login","Tmall login or verification requires user action")
     def products(value):
         if isinstance(value,list):
             for child in value:yield from products(child)
@@ -49,8 +47,7 @@ def product_page(url,html):
             kinds=value.get("@type",[])
             if "Product" in ([kinds] if isinstance(kinds,str) else kinds):yield value
             if "@graph" in value:yield from products(value["@graph"])
-    found=[]
-    for script in page.scripts:
+    for script in scripts:
         try:values=list(products(json.loads(script)))
         except (ValueError,TypeError,RecursionError):continue
         for value in values:
@@ -60,17 +57,30 @@ def product_page(url,html):
                 try:claimed=product_link(urljoin(url,value["url"]))
                 except (AgentError,ValueError):pass
             if declared is not None and str(declared)!=link["product_id"]:continue
+            if strict_url and value.get("url") is not None and not claimed:continue
             if claimed and claimed["product_id"]!=link["product_id"]:continue
             if declared is None and not claimed:continue
-            brand=value.get("brand");brand=brand.get("name") if isinstance(brand,dict) else brand
-            category=value.get("category");category=category.get("name") if isinstance(category,dict) else category
-            image=value.get("image")
-            if isinstance(image,list):image=image[0] if image else None
-            if isinstance(image,dict):image=image.get("contentUrl") or image.get("url")
-            if not all(isinstance(v,str) and v.strip() for v in (brand,category,image)):continue
-            from .http_assets import https_url
-            image=https_url(urljoin(url,image))
-            found.append({"id":link["product_id"],"brand":brand.strip(),"category":category.strip(),"image_url":image,"source_url":link["canonical_url"]})
+            yield value
+
+
+def product_page(url,html):
+    from .links import PageMetadata
+    link=product_link(url)
+    if not link:raise ProductUnavailable("Not a supported Tmall product URL")
+    page=PageMetadata();page.feed(html)
+    if any(word in " ".join(page.titles).casefold() for word in ("登录","验证码","安全验证","captcha","sign in")):
+        raise NeedsInput("login","Tmall login or verification requires user action")
+    found=[]
+    for value in matched_product_jsonld(url,page.scripts):
+        brand=value.get("brand");brand=brand.get("name") if isinstance(brand,dict) else brand
+        category=value.get("category");category=category.get("name") if isinstance(category,dict) else category
+        image=value.get("image")
+        if isinstance(image,list):image=image[0] if image else None
+        if isinstance(image,dict):image=image.get("contentUrl") or image.get("url")
+        if not all(isinstance(v,str) and v.strip() for v in (brand,category,image)):continue
+        from .http_assets import https_url
+        image=https_url(urljoin(url,image))
+        found.append({"id":link["product_id"],"brand":brand.strip(),"category":category.strip(),"image_url":image,"source_url":link["canonical_url"]})
     if not found:raise NeedsInput("needs_evidence","Tmall page has no matching product, brand, category and original image evidence")
     if any(p!=found[0] for p in found[1:]):raise NeedsInput("needs_evidence","Tmall product metadata is ambiguous")
     return found[0]
@@ -80,12 +90,55 @@ def product_page(url,html):
 MAX_IMAGES=120
 
 
+def normalize_product_image(original):
+    with Image.open(BytesIO(original)) as image:image.verify();kind=image.format
+    with Image.open(BytesIO(original)) as image:
+        output=BytesIO();image.convert('RGB').save(output,format='PNG');width,height=image.size
+    pixels=output.getvalue()
+    return pixels,kind,width,height,hashlib.sha256(pixels).hexdigest(),hashlib.sha256(original).hexdigest()
+
+
+def media_checkpoint_paths(directory,source,sha=None):
+    root=directory.resolve()
+    cache=root/'.media-cache'
+    receipt=cache/(hashlib.sha256(source.encode()).hexdigest()+'.json')
+    blob=cache/'originals'/sha if sha else None
+    if not receipt.resolve().is_relative_to(root) or blob and not blob.resolve().is_relative_to(root):
+        raise AgentError('Product media checkpoint escaped its dataset')
+    return receipt,blob
+
+
+def cached_original(directory,source):
+    try:
+        receipt,_=media_checkpoint_paths(directory,source)
+        sha=json.loads(receipt.read_bytes())['sha256']
+        if not isinstance(sha,str) or not re.fullmatch('[0-9a-f]{64}',sha):return None
+        _,blob=media_checkpoint_paths(directory,source,sha)
+        if blob.stat().st_size>25_000_000:return None
+        original=blob.read_bytes()
+        if hashlib.sha256(original).hexdigest()==sha:return original
+    except (OSError,ValueError,KeyError,TypeError):pass
+    return None
+
+
+def checkpoint_original(directory,source,original,sha,raw_path):
+    receipt,blob=media_checkpoint_paths(directory,source,sha)
+    if not blob.is_file() or file_hash(blob)!=sha:
+        if raw_path and not blob.exists():
+            blob.parent.mkdir(parents=True,exist_ok=True)
+            try:os.link(raw_path,blob)
+            except OSError:atomic_write(blob,original)
+        else:atomic_write(blob,original)
+    write_json(receipt,{'sha256':sha})
+
+
 class TmallPlatform:
     """Structured public pages or explicit local captures; credentials stay outside options."""
     def __init__(self,options,client=None):
         if options.get("source_mode","browser") not in {"public_http","browser"}:raise AgentError("Unknown Tmall source mode")
         if type(options.get("candidate_limit",20)) is not int or not 1<=options.get("candidate_limit",20)<=20:raise AgentError("Tmall candidate limit must be between one and twenty")
         if type(options.get("max_images",20)) is not int or not 1<=options.get("max_images",20)<=MAX_IMAGES:raise AgentError(f"Image limit must be between one and {MAX_IMAGES}")
+        if options.get('media_limit_policy') not in (None,'verified_cap'):raise AgentError('Unknown Tmall media limit policy')
         if type(options.get("automatic_discovery",True)) is not bool:raise AgentError("automatic_discovery must be boolean")
         self.options=options;self.directory=Path(options.get("asset_directory","."))
         self.client=client
@@ -140,9 +193,12 @@ class TmallPlatform:
         info=product_page(link["canonical_url"],data.decode("utf-8",errors="replace"))
         return info,data
 
-    def validate_url(self,url):
+    def validate_url(self,url,*,session=None):
         try:
-            info,_=self._page(url)
+            if session is None:info,_=self._page(url)
+            else:
+                from .tmall_browser import TmallBrowser
+                info,_=TmallBrowser(self.options).read(url,session=session,preserve_page=True)
             result={"status":"valid","reason":"tmall_product_evidence","final_url":info["source_url"],
                 "identity":{"brand":{"namespace":"tmall","name":info["brand"]},"category":info["category"],"product_id":info["id"]}}
             if info.get('shop') and info.get('shop_url'):
@@ -175,16 +231,22 @@ class TmallPlatform:
 
     def _save_product(self,product_id,info,page,download):
         limit=self.options.get("max_images",20)
+        capped=self.options.get('media_limit_policy')=='verified_cap'
+        dataset=self.options.get('collection_dataset_version')==1
         sources=info.get("images") or [{"url":info["image_url"],"role":"main"}]
         manifest=self.directory/(info["id"]+".source.json")
         old=json.loads(manifest.read_text()) if manifest.exists() else {}
         cache={row["source_url"]:row for row in old.get("gallery",[]) if old.get("product_id")==info["id"] and old.get("brand")==info["brand"] and old.get("category")==info["category"]}
-        gallery=[];missing=[];duplicates=[];hashes=set();total=0;cached=0
+        gallery=[];missing=[];duplicates=[];hashes=set();total=0;cached=0;cap_excluded=0
         occurrences=info.get('media_occurrences') or [
             {'source_order':i+1,'source_url':r['url'],'role':r['role'],'order_evidence':'capture_input'} for i,r in enumerate(sources)]
+        eligible=[entry for entry in sources if entry['role']!='notice'] if capped else sources[:limit]
+        missing_modules=info.get('missing_modules',[])
         capture_suffix=".capture.json" if self.capture is None and self.options.get("source_mode","browser")=="browser" else ".capture.html"
         atomic_write(self.directory/(info["id"]+capture_suffix),page)
         def checkpoint(status,pause_reason=None):
+            from .tmall_variants import archive
+
             primary=gallery[0] if gallery else {}
             write_json(manifest,{"source_url":info["source_url"],"product_id":info["id"],"brand":info["brand"],"category":info["category"],
                 "title":info.get("title"),"shop":info.get("shop"),"shop_url":info.get("shop_url"),"variant_id":info.get("variant_id"),"category_source":info.get("category_source"),"category_id":info.get("category_id"),
@@ -193,42 +255,94 @@ class TmallPlatform:
                 "source":"capture" if self.capture is not None else self.options.get("source_mode","browser"),
                 "adapter_version":"playwright-tmall-v1","gallery":gallery,"missing_media":missing,"duplicate_sources":duplicates,
                 "media_occurrences":occurrences,"occurrence_version":1,
-                "detected_media":len(sources),"truncated_media":max(0,len(sources)-limit),"missing_modules":info.get("missing_modules",[]),
+                "detected_media":len(sources),"truncated_media":0 if capped else max(0,len(sources)-limit),"missing_modules":missing_modules,
                 "cached_media":cached,"collection_status":status,"pause_reason":pause_reason,"media_scope":info.get("media_scope","full"),
                 "excluded_by_scope":info.get("excluded_by_scope",0),"unrequested_modules":info.get("unrequested_modules",[]),"transfer_stats":info.get("transfer_stats",{}),
-                "description_candidates":info.get("description_candidates",[]),"unresolved_detail_images":info.get("unresolved_detail_images",0)})
-        for index,entry in enumerate(sources[:limit]):
+                "description_candidates":info.get("description_candidates",[]),"unresolved_detail_images":info.get("unresolved_detail_images",0),
+                "unresolved_detail_evidence":info.get("unresolved_detail_evidence",[])}
+                | ({'image_cap':limit,'excluded_by_image_cap':cap_excluded,'excluded_platform_notices':len(sources)-len(eligible),
+                    'dom_image_limit_reached':'dom_image_limit' in info.get('missing_modules',[])} if capped else {})
+                | ({'collection_dataset_version':1,'variants':archive(info['variants'],gallery,duplicates)} if dataset else {}))
+        def record_error(index,entry,error):
+            if not gallery:raise ProductUnavailable("Primary product image could not be downloaded or verified") from error
+            missing.append({"index":index,"role":entry["role"],"reason":type(error).__name__})
+            checkpoint('partial')
+        def persist(index,entry,download_url,original,resolve):
             try:
-                previous=cache.get(entry["url"]);original=None
-                if previous:
-                    raw=Path(previous["original_path"]);normalized=Path(previous["path"])
-                    if all(p.resolve().is_relative_to(self.directory.resolve()) and p.is_file() for p in (raw,normalized)) and file_hash(raw)==previous["original_sha256"] and file_hash(normalized)==previous["sha256"]:
-                        original=raw.read_bytes();cached+=1
-                if original is None:original=download(entry["url"])
-                total+=len(original)
-                if len(original)>25_000_000 or total>100_000_000:raise AgentError("Product media exceeds download limits")
-                with Image.open(BytesIO(original)) as image:image.verify();kind=image.format
-                with Image.open(BytesIO(original)) as image:
-                    output=BytesIO();image.convert("RGB").save(output,format="PNG");width,height=image.size
-                sha=hashlib.sha256(output.getvalue()).hexdigest()
+                pixels,kind,width,height,sha,original_sha=resolve()
+                aliases=[{'source_url':row['url'],'role':row['role'],'sha256':sha} for row in entry.get('aliases',[])]
                 if sha in hashes:
-                    duplicates.append({"source_url":entry["url"],"role":entry["role"],"sha256":sha});continue
-                hashes.add(sha)
+                    if dataset:checkpoint_original(self.directory,download_url,original,original_sha,None)
+                    duplicates.extend([{"source_url":entry["url"],"role":entry["role"],"sha256":sha},*aliases])
+                    if dataset or aliases:checkpoint('partial')
+                    return
                 stem=info["id"] if not gallery else info["id"]+f"-{len(gallery)+1:02}"
-                path=self.directory/(stem+".png");atomic_write(path,output.getvalue())
+                path=self.directory/(stem+".png");atomic_write(path,pixels)
                 suffix={"PNG":"png","JPEG":"jpg","WEBP":"webp"}.get(kind,"image")
                 raw_path=self.directory/(stem+".original."+suffix);atomic_write(raw_path,original)
+                if dataset:checkpoint_original(self.directory,download_url,original,original_sha,raw_path)
+                hashes.add(sha)
+                duplicates.extend(aliases)
                 gallery.append({"path":str(path.resolve()),"sha256":sha,"original_path":str(raw_path.resolve()),
-                    "original_sha256":hashlib.sha256(original).hexdigest(),"width":width,"height":height,"role":entry["role"],"source_url":entry["url"]})
-            except NeedsInput as error:
-                checkpoint("paused",error.reason);raise
+                    "original_sha256":original_sha,"width":width,"height":height,"role":entry["role"],"source_url":entry["url"]}
+                    | ({'download_url':download_url} if 'download_url' in entry else {}))
             except (AgentError,OSError,ValueError) as error:
-                if not gallery:raise ProductUnavailable("Primary product image could not be downloaded or verified") from error
-                missing.append({"index":index,"role":entry["role"],"reason":type(error).__name__})
+                record_error(index,entry,error);return
             checkpoint("partial")
+        pending=deque()
+        visited=0
+        with (ThreadPoolExecutor(max_workers=2) if capped else nullcontext()) as workers:
+            for index,entry in enumerate(eligible):
+                while pending and (not gallery or len(pending)>=2 or len(gallery)+len(pending)>=limit):
+                    persist(*pending.popleft())
+                if capped and len(gallery)>=limit:break
+                visited+=1
+                try:
+                    source=entry['url']
+                    download_url=entry.get('download_url',source)
+                    previous=cache.get(source)
+                    original=cached_original(self.directory,download_url) if dataset else None
+                    if previous and original is None and previous.get('download_url')==source and download_url!=source:
+                        # A verified fallback from this interrupted product is already available.
+                        fallback_url=source
+                    else:fallback_url=download_url
+                    if previous and original is None and previous.get('download_url',source)==fallback_url:
+                        raw=Path(previous["original_path"]);normalized=Path(previous["path"])
+                        if all(p.resolve().is_relative_to(self.directory.resolve()) and p.is_file() for p in (raw,normalized)) and file_hash(raw)==previous["original_sha256"] and file_hash(normalized)==previous["sha256"]:
+                            original=raw.read_bytes()
+                            download_url=fallback_url
+                    if original is not None:cached+=1
+                    else:
+                        try:original=download(download_url)
+                        except ProductUnavailable:
+                            if download_url==source:raise
+                            download_url=source
+                            original=download(source)
+                    total+=len(original)
+                    if len(original)>25_000_000 or total>100_000_000:raise AgentError("Product media exceeds download limits")
+                except NeedsInput as error:
+                    while pending:persist(*pending.popleft())
+                    checkpoint("paused",error.reason);raise
+                except (AgentError,OSError,ValueError) as error:
+                    while pending:persist(*pending.popleft())
+                    record_error(index,entry,error);continue
+                if workers:pending.append((index,entry,download_url,original,workers.submit(normalize_product_image,original).result))
+                else:persist(index,entry,download_url,original,lambda:normalize_product_image(original))
+            while pending:persist(*pending.popleft())
         if not gallery:raise ProductUnavailable("No readable product image")
+        if capped:
+            from .tmall_browser import has_archived_detail, product_detail
+            omitted={row['url'] for entry in eligible[visited:] for row in (entry,*entry.get('aliases',[]))}
+            omitted.update(entry['url'] for entry in sources if entry['role']=='notice')
+            cap_excluded=len(eligible)-visited
+            occurrences=[row|{'source_order':number} for number,row in enumerate(
+                (row for row in occurrences if row['source_url'] not in omitted),1)]
+            has_detail=has_archived_detail(gallery,occurrences,duplicates) if dataset else any(product_detail(row) for row in gallery)
+            if len(gallery)==limit and has_detail:missing_modules=[module for module in missing_modules if module!='dom_image_limit']
+            if info.get('media_scope','full')=='full' and not has_detail:
+                missing_modules=list(dict.fromkeys([*missing_modules,'detail_images']))
         primary=gallery[0]
-        checkpoint("partial" if missing or len(sources)>limit or info.get("missing_modules") else "complete")
+        checkpoint("partial" if missing or (not capped and len(sources)>limit) or missing_modules else "complete")
         return Product(id=product_id,brand=info["brand"],category=info["category"],series=self.options.get("series","unspecified"),
             source_url=info["source_url"],asset=primary["path"],sha256=primary["sha256"],is_mock=bool((self.capture or {}).get("is_mock",False))).model_dump()
 
@@ -261,17 +375,27 @@ class TmallPlatform:
             if link and link["product_id"]==row["id"]:self.urls[row["id"]]=link["canonical_url"]
 
     @contextmanager
-    def measured_session(self):
+    def measured_session(self,session=None):
         from .browser_session import ChromiumSession
         from .collection_metrics import CollectionMetrics
 
         if self.capture is not None or self.options.get('source_mode','browser')!='browser':
             raise AgentError('Measured collection requires the browser collector')
-        session=ChromiumSession(self.options)
+        reused=session is not None
+        session=session if reused else ChromiumSession(self.options)
         with CollectionMetrics(self.directory,session.pacing.cdn_concurrency).attempt() as metrics:
+            metrics.configure_pacing(session.pacing.model_dump())
+            if not reused:
+                session.metrics=metrics
+                with session:yield session
+                return
+            # Verified seed navigation occurred during link intake, before these collection metrics.
+            metrics.data['reused_browser_session']=True
+            prior_options,prior_metrics=session.options,session.metrics
             session.metrics=metrics
-            with session:
-                yield session
+            session.options=prior_options | self.options
+            try:yield session
+            finally:session.options,session.metrics=prior_options,prior_metrics
 
     def collect_measured_seed(self):
         from .tmall_discovery import TmallDiscovery
@@ -283,9 +407,12 @@ class TmallPlatform:
                     raise NeedsInput('needs_evidence','Measured seed collection is incomplete or its pixels changed')
                 return product
 
-    def collect_reference_set(self):
+    def collect_reference_set(self,*,session=None):
         try:
             with single_task_lock(self.directory/".reference-set-lock",reentrant=False):
+                if session is not None:
+                    with self.measured_session(session) as active:
+                        return self._collect_reference_set(session=active)
                 if not self.options.get('shared_collection_session') or self.capture is not None or self.options.get('source_mode','browser')!='browser':
                     return self._collect_reference_set()
                 with ExitStack() as collection:
@@ -303,9 +430,12 @@ class TmallPlatform:
     def _collect_reference_set(self,*,session=None):
         from .tmall_discovery import TmallDiscovery,discovery_path
         session_arg={'session':session} if session is not None else {}
+        if self.options.get('require_resume_checkpoint'):self.validate_reference_resume()
         if self.options.get("reference_manifest"):return self._collect_frozen_reference_set(**session_arg)
         checker=TmallDiscovery(self.options)
         binding={k:self.options.get(k) for k in ('seed_url','account_id','media_scope','max_images','discovery_scope')}
+        if self.options.get('media_limit_policy'):binding['media_limit_policy']=self.options['media_limit_policy']
+        if checker.dataset:binding['collection_dataset_version']=1
         checkpoint=self.directory/'.reference-set-seed.json'
         state=json.loads(checkpoint.read_text()) if checkpoint.exists() else None
         if state and state['binding']!=binding:raise NeedsInput('needs_evidence','Frozen seed collection scope changed')
@@ -320,6 +450,31 @@ class TmallPlatform:
                     'source_url':link['canonical_url'],'asset':str(asset.resolve()),'sha256':proof.get('asset_sha256'),'is_mock':False}
                 if checker.valid_cached_product(candidate) and checker.frozen_seed_store(candidate):seed=candidate
             if not seed:seed=self.collect('seed',**session_arg)
+        source=self.verified_reference_seed(seed,checker,state)
+        if not state:write_json(checkpoint,{'binding':binding,'product':seed,'source_sha256':file_hash(source)})
+        def consume(ident,info,evidence,download):return self._save_product(ident,info,evidence,download)
+        references=checker.find(seed,consume,**session_arg)
+        products=[seed]+[row["product"] for row in references]
+        if not all(TmallDiscovery(self.options).valid_cached_product(product) for product in products):
+            raise NeedsInput("needs_evidence","Reference collection is partial; inspect the product source manifests")
+        result={"status":"collected","media_scope":self.options.get("media_scope","full"),"products":products,
+            "canonical_ids":[product_link(p["source_url"])["product_id"] for p in products],"distinct_primary_hashes":len({p["sha256"] for p in products}),
+            "discovery_manifest":str(discovery_path(self.options).resolve()),"model_calls":0,"image_generation_calls":0}
+        if checker.dataset:
+            result['collection_dataset_version']=1
+            result['product_archives']=[]
+            for product in products:
+                path=Path(product['asset']).with_suffix('.source.json')
+                proof=json.loads(path.read_bytes())
+                variants=proof['variants']
+                result['product_archives'].append({'product_id':proof['product_id'],'manifest':str(path),'sha256':file_hash(path),
+                    'sku_count':len(variants['skus']),'skc_count':len(variants['skcs']),
+                    'sku_with_images':sum(bool(row['images']) for row in variants['skus']),
+                    'skc_with_images':sum(bool(row['images']) for row in variants['skcs'])})
+        write_json(self.directory/"reference-set.json",result)
+        return result
+
+    def verified_reference_seed(self,seed,checker,state):
         source=Path(seed['asset']).with_suffix('.source.json')
         if not checker.valid_cached_product(seed):raise NeedsInput('needs_evidence','Seed collection is partial or its pixels changed')
         expected=product_link(self.options['seed_url'])
@@ -331,17 +486,41 @@ class TmallPlatform:
         if not capture.resolve().is_relative_to(self.directory.resolve()):raise AgentError('Seed capture escaped its dataset')
         if not capture.is_file() or file_hash(capture)!=proof['page_sha256']:raise NeedsInput('needs_evidence','Seed capture changed before collection resume')
         if state and state['source_sha256']!=file_hash(source):raise NeedsInput('needs_evidence','Frozen seed manifest changed')
-        if not state:write_json(checkpoint,{'binding':binding,'product':seed,'source_sha256':file_hash(source)})
-        def consume(ident,info,evidence,download):return self._save_product(ident,info,evidence,download)
-        references=checker.find(seed,consume,**session_arg)
-        products=[seed]+[row["product"] for row in references]
-        if not all(TmallDiscovery(self.options).valid_cached_product(product) for product in products):
-            raise NeedsInput("needs_evidence","Reference collection is partial; inspect the product source manifests")
-        result={"status":"collected","media_scope":self.options.get("media_scope","full"),"products":products,
-            "canonical_ids":[product_link(p["source_url"])["product_id"] for p in products],"distinct_primary_hashes":len({p["sha256"] for p in products}),
-            "discovery_manifest":str(discovery_path(self.options).resolve()),"model_calls":0,"image_generation_calls":0}
-        write_json(self.directory/"reference-set.json",result)
-        return result
+        return source
+
+    def validate_reference_resume(self):
+        from .collection_recovery import is_resume_checkpoint_error
+        from .tmall_discovery import TmallDiscovery
+        try:
+            if self.options.get('reference_manifest'):
+                raise AgentError('Fixed reference-manifest recovery requires a separate checkpoint')
+            checker=TmallDiscovery(self.options)
+            seed_path=self.directory/'.reference-set-seed.json'
+            catalog=checker.path.with_suffix('.catalog.json')
+            for path in (seed_path,checker.path,catalog):
+                if not path.resolve().is_relative_to(self.directory.resolve()):
+                    raise AgentError('A checkpoint escaped its dataset')
+            state=json.loads(seed_path.read_bytes())
+            binding={key:self.options.get(key) for key in ('seed_url','account_id','media_scope','max_images','discovery_scope')}
+            if self.options.get('media_limit_policy'):binding['media_limit_policy']=self.options['media_limit_policy']
+            if checker.dataset:binding['collection_dataset_version']=1
+            if state['binding']!=binding:raise AgentError('Frozen seed collection scope changed')
+            seed=state['product']
+            self.verified_reference_seed(seed,checker,state)
+            metrics=self.directory/'collection-metrics.json'
+            if metrics.is_file() and not checker.path.is_file() and not catalog.is_file():
+                if len(json.loads(metrics.read_bytes()).get('navigations',[]))>1:
+                    raise AgentError('Previously visited catalog has no remaining checkpoint')
+            if checker.path.is_file():
+                discovery=json.loads(checker.path.read_bytes())
+                if discovery['binding']!=checker.discovery_binding(seed):raise AgentError('Frozen discovery scope changed')
+                for row in discovery['verified']:
+                    if not checker.valid_cached_product(row.get('product')):raise AgentError('A verified candidate asset is missing or changed')
+            if catalog.is_file() and json.loads(catalog.read_bytes())['binding']!=checker.catalog_binding(seed):
+                raise AgentError('Frozen store catalog scope changed')
+        except (KeyError,TypeError,ValueError,OSError,AgentError) as error:
+            if not is_resume_checkpoint_error(error):raise
+            raise NeedsInput('collection_checkpoint',f'Checkpoint cannot be safely resumed ({error}); authorize a fresh collection or skip') from error
 
     def _collect_frozen_reference_set(self,*,session=None):
         from .tmall_discovery import TmallDiscovery,shop_origin

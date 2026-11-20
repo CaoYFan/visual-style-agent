@@ -230,14 +230,17 @@ h1 {font-size:29px;letter-spacing:-.045em;line-height:1.15;font-weight:790}
 button {border:1px solid #bfd1c9;border-radius:6px;padding:5px 9px;background:var(--paper);font-weight:650}
 button:active {transform:translateY(1px)}
 .primary {background:var(--petrol);color:#fff;border-color:var(--petrol)}
-.local button {padding:3px 7px;font-size:12px;margin-left:4px}
-.login {max-width:590px;width:100%;margin:5vh auto 0;padding:25px;overflow:visible}
-.login form {display:grid;gap:9px;margin-top:19px}
-.login label {font-weight:650}
-.login p {color:var(--muted);font-size:13px}
-.login-fields {display:flex;gap:7px}
-.login-fields input {min-width:0;flex:1;border:1px solid #bdd0c7;border-radius:6px;padding:6px 8px}
-#login-error {color:#8b4126}
+.collection-intake {overflow:visible}
+.collection-intake form {padding:0 19px 14px}
+.collection-intake fieldset {display:grid;gap:6px;min-inline-size:0;margin:0;padding:0;border:0}
+.collection-intake label {font-size:13px;font-weight:650}
+.collection-input-row {display:flex;gap:8px}
+.collection-input-row input {min-width:0;flex:1;border:1px solid #bdd0c7;border-radius:6px;padding:8px 10px}
+.collection-input-row button {min-height:40px;padding-inline:14px;white-space:nowrap}
+.collection-input-row button:disabled {opacity:.65;cursor:wait}
+.collection-feedback,#collection-error {font-size:13px;overflow-wrap:anywhere}
+.collection-feedback:not(:empty),#collection-error {margin-top:8px}
+#collection-error {color:#8b4126}
 .notice {border:1px solid #e3ce91;border-radius:6px;background:#fcf4db;color:#5e4712;padding:9px 12px}
 .empty {padding:18px 19px;color:var(--muted);font-size:14px}
 .flow.empty-flow .diagram {min-height:190px;display:grid;align-content:center;gap:10px}
@@ -257,6 +260,8 @@ button:active {transform:translateY(1px)}
 @keyframes phase-in {from {transform:scale(.86);opacity:.65} to {transform:scale(1);opacity:1}}
 @media(prefers-reduced-motion:reduce) {.route li.new-phase .route-symbol {animation:none}}
 .flow-reason {margin:12px 0 0;color:#e7f5ef;font-size:14px;overflow-wrap:anywhere}
+.flow-reason a {margin-inline-start:8px;color:#d9fff0;text-decoration:underline;text-underline-offset:2px}
+.capture-actions {margin-block:8px;color:var(--ink)}
 .collection-caption {color:#c6e1d8;font-size:12px}
 .collection-metrics .capture-number {display:block}
 .collection-metrics .capture-number small {font-size:16px;color:#c4e3d8;letter-spacing:normal}
@@ -280,8 +285,17 @@ button:active {transform:translateY(1px)}
 .queue-summary {flex-wrap:wrap}
 .state.failed {color:#7f3524;background:#fbe6de}
 .pending-list {list-style:none;padding:0 19px}
-.pending-list li {display:flex;gap:9px;align-items:baseline;padding:8px 0;border-top:1px solid #e3eae7;overflow-wrap:anywhere}
+.pending-list li {display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 0;border-top:1px solid #e3eae7;overflow-wrap:anywhere}
+.pending-list li div {flex:1 1 160px}
+.pending-list li strong {margin-inline-end:8px}
 .pending-list li span {color:var(--muted);font-size:13px}
+.verification-note {color:var(--muted);font-size:13px;margin-top:3px}
+.album-section + .album-section {margin-top:24px}
+.album-section > h2 {margin-bottom:10px;font-size:19px}
+.album-card > button {display:block;width:100%;height:100%;padding:0;border:0;border-radius:0;text-align:start}
+.album-card > button:focus-visible {outline-offset:-3px}
+.album-card .cover-copy {padding-bottom:14px}
+.album-total {color:var(--muted);font-size:13px;font-weight:500}
 .library-title .nav-count {border:1px solid #cddbd5;border-radius:4px;color:#315f51;white-space:nowrap}
 .library-tools select {max-width:42vw}
 .cover-card figure {position:relative}
@@ -320,8 +334,10 @@ dialog::backdrop {background:#102e29a6}
 .toast {position:fixed;bottom:15px;right:15px;max-width:min(360px,calc(100% - 30px));padding:8px 13px;border-radius:6px;background:var(--petrol);color:white}
 @media(max-width:590px) {
   .view {gap:13px}
+  .collection-intake form {padding-inline:9px}
+  .collection-input-row {display:grid;grid-template-columns:minmax(0,1fr)}
+  .collection-input-row input {min-height:40px;font-size:16px}
   .local {gap:4px}
-  .local button {font-size:11px;padding-inline:5px;margin-left:0}
   .route {grid-template-columns:repeat(3,minmax(0,1fr))}
   .route li:nth-child(3)::after {display:none}
   .queue-summary,.selected-task {display:none}
@@ -332,6 +348,7 @@ dialog::backdrop {background:#102e29a6}
   .task-outputs h3 {grid-column:1/-1}
 }
 .route.learning-route {grid-template-columns:repeat(4,minmax(0,1fr))}
+.route.collection-route {grid-template-columns:repeat(2,minmax(0,1fr))}
 .flow-reason + .collection-zone {margin-top:11px}
 @media(max-width:590px) {
   .route.learning-route {grid-template-columns:repeat(2,minmax(0,1fr))}

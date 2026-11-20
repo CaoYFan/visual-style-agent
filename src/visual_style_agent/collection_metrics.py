@@ -11,15 +11,17 @@ from .domain import NeedsInput
 
 
 M2_OUTSIDE_PROFILE = (
-    '3–15 秒三角分布、相邻间隔差与随机页内节奏',
+    '三角分布、相邻间隔差与随机页内节奏（换页间隔只做 45–60 秒均匀随机）',
     '拟人落点、鼠标轨迹、悬停/按压与分段滚轮',
     '随机验证冷却和恢复后的随机换页节奏',
     '链接预检、无界面采集或确认不了可见挑战的人工原地恢复',
 )
 
-# 与 BrowserPacing 的下限一致：正常换页至少 20 秒，降速阶段至少 60 秒；改小配置也不能通过判定。
-NAVIGATION_FLOOR = 20
+# 与 BrowserPacing 的方案 B 下限一致。历史证据沿用生成时的下限。
+NAVIGATION_FLOOR = 45
 SLOW_NAVIGATION_FLOOR = 60
+BATCH_NAVIGATION_LIMIT = 3
+BATCH_REST_FLOOR = 180
 # 实际间隔按记录时刻计算，允许时钟与写盘带来的少量误差。
 GAP_TOLERANCE = 0.5
 
@@ -27,7 +29,7 @@ GAP_TOLERANCE = 0.5
 def m2_report(collection, *, mock, scope='references'):
     if scope not in {'seed','references'}:
         raise ValueError('Unknown M2 evidence scope')
-    names=('shared_session','collection_time','batch_rest_removed','click_evidence','cdn_concurrency',
+    names=('shared_session','collection_time','navigation_pacing','click_evidence','cdn_concurrency',
         'hard_restrictions_absent','manual_window_and_notification','read_only_recovery','verification_cooldown')
     checks=dict.fromkeys(names)
     result={'scope':scope,'profile':'standard_browser','checks':checks,'not_applicable':{},
@@ -35,7 +37,11 @@ def m2_report(collection, *, mock, scope='references'):
     if mock or not collection:
         return result|{'status':'not_run' if mock else 'missing_evidence'}
     nav=collection.get('navigations',[])
-    checks['shared_session']=collection.get('browser_launches')==1
+    launches=collection.get('browser_launches')
+    if collection.get('reused_browser_session') is True:
+        checks['shared_session']=launches==0 and collection.get('attempts')==1
+    else:
+        checks['shared_session']=launches==1
     events=collection.get('verifications',[])
     wall=collection.get('wall_seconds')
     checks['collection_time']=collection.get('status')=='completed' and type(wall) in (int,float) and 0<=wall<=1200
@@ -43,13 +49,37 @@ def m2_report(collection, *, mock, scope='references'):
         return type(value) in (int,float) and math.isfinite(value)
     def ordinary_interval(row):
         value=row.get('interval_seconds');floor=row.get('min_interval_seconds')
-        required=SLOW_NAVIGATION_FLOOR if row.get('stage')=='soft_slow' else NAVIGATION_FLOOR
+        pacing=row.get('pacing_config',collection.get('pacing'))
+        if pacing is None:
+            required=SLOW_NAVIGATION_FLOOR if row.get('stage')=='soft_slow' else 3
+            rest=60
+        else:
+            if not isinstance(pacing,dict) or not all(number(pacing.get(key)) for key in (
+                    'navigation_min_seconds','navigation_seconds','slow_navigation_seconds','batch_rest_seconds')):
+                return False
+            required=max(NAVIGATION_FLOOR,pacing['navigation_min_seconds'])
+            if row.get('stage')=='soft_slow':
+                required=max(required,SLOW_NAVIGATION_FLOOR,pacing['navigation_seconds'],pacing['slow_navigation_seconds'])
+            rest=max(BATCH_REST_FLOOR,pacing['batch_rest_seconds'])
+            sample=row.get('sampled_interval_seconds')
+            if not number(sample) or not number(value):return False
+            if row.get('stage')=='soft_slow':
+                if sample<required:return False
+            elif not required<=sample<=pacing['navigation_seconds']:return False
+            if value!=max(sample,rest if row.get('batch_position')==BATCH_NAVIGATION_LIMIT else 0):return False
+        position=row.get('batch_position')
+        if position is not None and (type(position) is not int or not 1<=position<=BATCH_NAVIGATION_LIMIT):return False
+        if position==BATCH_NAVIGATION_LIMIT:required=max(required,rest)
         return number(value) and number(floor) and floor>=required and value>=floor and 'batch_rest' not in (
             row.get('kind'),row.get('pacing'),row.get('navigation_pause_kind')) and 'next_batch_rest_navigation' not in row
     def waited(previous,row):
         gap=row.get('gap_seconds')
-        return number(gap) and gap>=previous['interval_seconds']-GAP_TOLERANCE
-    checks['batch_rest_removed']=bool(nav) and 'next_batch_rest_navigation' not in collection and (
+        rest_until=previous.get('batch_rest_until')
+        if previous.get('batch_position')==BATCH_NAVIGATION_LIMIT and previous.get('pacing_config',collection.get('pacing')) is not None:
+            if not number(rest_until):return False
+        return number(gap) and gap>=previous['interval_seconds']-GAP_TOLERANCE and (
+            rest_until is None or number(rest_until) and number(row.get('at')) and row['at']>=rest_until-GAP_TOLERANCE)
+    checks['navigation_pacing']=bool(nav) and 'next_batch_rest_navigation' not in collection and (
         collection.get('navigation_pause_kind')!='batch_rest') and all(ordinary_interval(row) for row in nav) and all(
         waited(previous,row) for previous,row in zip(nav,nav[1:]))
     click_positions={position for position,row in enumerate(nav,1) if row['kind']=='click'}
@@ -134,12 +164,22 @@ class CollectionMetrics:
         self.data['wall_seconds'] = round(self.prior_wall + time.monotonic() - self.started, 3)
         write_json(self.path, self.data)
 
-    def navigation(self, kind, started_at, *, slow, interval, min_interval, account_counts=None):
+    def configure_pacing(self, pacing):
+        previous=self.data.get('pacing')
+        if previous!=pacing:
+            for row in self.data['navigations']:
+                row.setdefault('pacing_config',previous)
+            self.data['pacing']=pacing
+            self.save()
+
+    def navigation(self, kind, started_at, *, slow, interval, min_interval, account_counts=None, batch_position=None, sampled_interval=None):
         rows = self.data['navigations']
         gap = started_at - rows[-1]['at'] if rows else None
         stage='soft_slow' if slow else 'normal'
         rows.append({'at': started_at, 'gap_seconds': round(gap, 3) if gap is not None else None, 'kind': kind,
-            'pacing':'fixed_no_batch_rest','stage':stage,'interval_seconds':interval,'min_interval_seconds':min_interval})
+            'pacing':'fixed' if slow else 'random','stage':stage,'interval_seconds':interval,'min_interval_seconds':min_interval})
+        if batch_position is not None:rows[-1]['batch_position']=batch_position
+        if sampled_interval is not None:rows[-1]['sampled_interval_seconds']=sampled_interval
         if account_counts is not None:rows[-1]['account_counts']=account_counts
         history=self.data.setdefault('stage_history',[])
         if not history or history[-1]['stage']!=stage:

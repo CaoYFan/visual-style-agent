@@ -104,7 +104,7 @@ class Intake:
         db.execute("INSERT OR IGNORE INTO brand_tasks VALUES(?,?,?)",(task,ident,time.time()))
         return ident,task
 
-    def group(self, item_id: str, batch_id: str, item: dict, evidence: list, submission: dict):
+    def group(self, item_id: str, batch_id: str, item: dict, evidence: list, submission: dict, *, reserved_run_id=None):
         db=self.store.db
         category=normalized(item.get("category") or "")
         if not item.get("brand") or not category or (item["kind"]=="image" and item["role"]=="reference" and not item.get("product_id")):
@@ -138,7 +138,7 @@ class Intake:
         duplicate=db.execute("""SELECT i.id,i.run_id FROM batch_items i JOIN runs r ON r.id=i.run_id
           WHERE i.scope_id=? AND i.product_key=? AND i.status='grouped'
           AND r.status NOT IN ('cancelled','failed') ORDER BY r.created_at,i.position LIMIT 1""",(scope,key)).fetchone()
-        if duplicate and not v2:
+        if duplicate and not v2 and not reserved_run_id and not submission['config'].get('collection_only'):
             db.execute("""UPDATE batch_items SET data=?,status='duplicate',reason=NULL,brand_id=?,scope_id=?,
               product_key=?,run_id=?,evidence=?,duplicate_of=? WHERE id=?""",
               (canonical(item),brand_id,scope,key,duplicate["run_id"],canonical(evidence),duplicate["id"],item_id))
@@ -148,7 +148,8 @@ class Intake:
           AND status=? AND snapshot IS NULL ORDER BY created_at LIMIT 1""",
           (batch_id,scope,canonical(submission["config"]),submission["mode"],'waiting_input' if v2 else 'queued')).fetchone()
         if v2 and item['role']=='reference':run=None
-        run_id=run[0] if run else "run-"+uuid.uuid4().hex[:20]
+        if reserved_run_id:run=None
+        run_id=run[0] if run else reserved_run_id or "run-"+uuid.uuid4().hex[:20]
         if not run:
             db.execute("""INSERT INTO runs(id,task_id,scope_id,batch_id,config,mode,brief,status,reason,created_at)
               VALUES(?,?,?,?,?,?,?,?,?,?)""",(run_id,task_id,scope,batch_id,canonical(submission["config"]),submission["mode"],submission["brief"],
@@ -157,8 +158,9 @@ class Intake:
           product_key=?,run_id=?,evidence=?,duplicate_of=NULL WHERE id=?""",
           (canonical(item),brand_id,scope,key,run_id,canonical(evidence),item_id))
 
-    def submit(self, request: BatchSubmission | dict, key: str | None=None):
+    def submit(self, request: BatchSubmission | dict, key: str | None=None, *, run_id=None):
         submission=BatchSubmission.model_validate(request).model_dump()
+        if run_id and len(submission['items'])!=1:raise AgentError('A reserved task ID requires exactly one input')
         batch_id=key or "batch-"+uuid.uuid4().hex[:20]
         if not batch_id.replace("-","").replace("_","").isalnum():raise AgentError("Invalid batch key")
         fingerprint=digest(submission)
@@ -185,7 +187,7 @@ class Intake:
                 item_id=f"{batch_id}-item-{position+1}"
                 self.store.db.execute("INSERT INTO batch_items(id,batch_id,position,source,status,reason) VALUES(?,?,?,?,?,?)",
                     (item_id,batch_id,position,canonical(source),"invalid" if error else "received",error))
-                if data:self.group(item_id,batch_id,data,evidence,submission)
+                if data:self.group(item_id,batch_id,data,evidence,submission,reserved_run_id=run_id)
         return batch_id
 
     def identify(self, item_id: str, changes: dict):

@@ -28,14 +28,16 @@ def snapshot(ident='100'):
 def install_browser(monkeypatch,tmp_path,value=None,fault=None):
     calls=[];value=value or snapshot()
     class Page:
+        url=value['url']
         def on(self,*args):pass
+        def remove_listener(self,*args):pass
         def get_by_text(self,*args,**kwargs):return SimpleNamespace(count=lambda:0)
         def wait_for_function(self,*args,**kwargs):
             calls.append('ready')
             if fault=='timeout':raise TimeoutError('fixture timeout')
         def evaluate(self,script):calls.append('read');return copy.deepcopy(value)
     class Session:
-        def __init__(self,options):self.options=options;self.page=Page();self.directory=tmp_path/'profile';self.deadline=time.monotonic()+25
+        def __init__(self,options):self.options=options;self.page=Page();self.directory=tmp_path/'profile';self.timeout=25;self.deadline=time.monotonic()+25
         def __enter__(self):calls.append('open');return self
         def __exit__(self,*args):calls.append('close')
         def navigate(self,url):calls.append('navigate')
@@ -43,6 +45,7 @@ def install_browser(monkeypatch,tmp_path,value=None,fault=None):
         def check_risk(self):pass
         def save(self,authenticated):calls.append('save')
         def require_login(self,message):raise NeedsInput('login',message)
+        def pause_account(self,reason,message):raise NeedsInput(reason,message)
     monkeypatch.setattr(tmall_browser,'ChromiumSession',Session)
     return calls
 
@@ -116,7 +119,8 @@ def test_media_allows_only_credential_free_https_alibaba_cdn(url):
 
 
 def test_playwright_collect_saves_original_gallery_and_provenance_without_cookies(tmp_path,monkeypatch):
-    install_browser(monkeypatch,tmp_path)
+    value=snapshot();value['images'][1]['role']='detail'
+    install_browser(monkeypatch,tmp_path,value)
     def download(session,url):
         out=BytesIO();Image.new('RGB',(120,160),'red' if 'main' in url else 'blue').save(out,format='WEBP');return out.getvalue()
     monkeypatch.setattr(tmall_browser.TmallBrowser,'download',staticmethod(download))
@@ -127,7 +131,31 @@ def test_playwright_collect_saves_original_gallery_and_provenance_without_cookie
     assert 'cookies' not in json.dumps(proof)
 
 
-def fake_driver(monkeypatch,cookies=None):
+def test_verified_product_page_collects_without_second_navigation(tmp_path,monkeypatch):
+    url='https://detail.tmall.com/item.htm?id=100'
+    value=snapshot()
+    value['images'][1]['role']='detail'
+    calls=install_browser(monkeypatch,tmp_path,value)
+    config=options(tmp_path)|{'collection_auth_check':True}
+    session=tmall_browser.ChromiumSession(config)
+    verified=parse_snapshot(url,value,verify_category_id=True)
+    session.verified_collection_page=(session.page,verified,())
+    result=tmall_browser.TmallBrowser(config).read(url,lambda info,evidence,download:info,session=session)
+    assert [row['role'] for row in result['images']]==['main','detail']
+    assert session.verified_collection_page is None
+    assert not {'navigate','open','close'} & set(calls)
+
+
+def test_gallery_shell_missing_identity_still_pauses_full_collection(tmp_path,monkeypatch):
+    value=snapshot();value.update(product_title='',parameters='')
+    value['images'].append({'role':'detail','url':'data:image/png;base64,placeholder'})
+    install_browser(monkeypatch,tmp_path,value)
+    with pytest.raises(NeedsInput) as error:
+        tmall_browser.TmallBrowser(options(tmp_path)).read(value['url'],lambda *args:pytest.fail('Do not consume incomplete page'))
+    assert error.value.reason=='platform_detail_missing'
+
+
+def fake_driver(monkeypatch,cookies=None,page_factory=None):
     calls=[]
     class Page:
         url='https://detail.tmall.com/item.htm?id=100'
@@ -137,8 +165,10 @@ def fake_driver(monkeypatch,cookies=None):
         def close(self):calls.append(('close_page',None))
         def goto(self,*args,**kwargs):calls.append(('goto',None));return SimpleNamespace(status=200)
     class Context:
+        def __init__(self):self.pages=[]
         def on(self,*args):pass
-        def new_page(self):return Page()
+        def new_page(self):
+            page=(page_factory or Page)();self.pages.append(page);return page
         def add_cookies(self,value):calls.append(('restore_cookies',copy.deepcopy(value)))
         def add_init_script(self,value):calls.append(('restore_storage',value))
         def cookies(self,urls):calls.append(('cookie_scope',urls));return copy.deepcopy(cookies or [])
@@ -196,6 +226,44 @@ def test_explicit_login_pause_prevents_automatic_refresh_and_preserves_saved_sta
     assert not any(name=='goto' for name,_ in calls)
 
 
+@pytest.mark.parametrize('visible,reason',[(True,'captcha'),(False,'platform_restricted')])
+def test_collection_preflight_distinguishes_visible_captcha_from_access_block(tmp_path,monkeypatch,visible,reason):
+    monkeypatch.setenv('VSA_TMALL_LIVE_ENABLED','1')
+    fake_driver(monkeypatch)
+    config=options(tmp_path)|{'collection_auth_check':True}
+    url='https://detail.tmall.com/item.htm?id=100'
+    with ChromiumSession(config) as session:
+        session.expected_url=url
+        session.response_risk='captcha'
+        monkeypatch.setattr(session,'risk_signal',lambda:{'challenge':visible,'url':url})
+        with pytest.raises(NeedsInput) as failure:session.check_risk()
+    assert failure.value.reason==reason
+    saved=session_status(config)
+    assert saved['reason']==reason and saved['verification_url']==url
+
+
+def test_collection_login_pause_remembers_the_product_currently_being_collected(tmp_path,monkeypatch):
+    monkeypatch.setenv('VSA_TMALL_LIVE_ENABLED','1')
+    fake_driver(monkeypatch)
+    config=options(tmp_path)|{'collection_auth_check':True}
+    current='https://detail.tmall.com/item.htm?id=103'
+    with ChromiumSession(config) as session:
+        session.expected_url=current
+        with pytest.raises(NeedsInput,match='Login expired'):session.require_login('Login expired')
+    assert session_status(config)['verification_url']==current
+
+
+def test_waiting_for_user_login_still_stops_on_explicit_restriction(tmp_path,monkeypatch):
+    monkeypatch.setenv('VSA_TMALL_LIVE_ENABLED','1')
+    fake_driver(monkeypatch)
+    config=options(tmp_path)|{'collection_auth_check':True}
+    with ChromiumSession(config,allow_login=True) as session:
+        session.enforce_access({'login':True},awaiting_login=True)
+        with pytest.raises(NeedsInput) as failure:
+            session.enforce_access({'login':True,'blocked':True},awaiting_login=True)
+    assert failure.value.reason=='platform_restricted'
+
+
 @pytest.mark.parametrize('measured,limit',[(False,60),(True,30)])
 def test_account_budget_is_shared_across_browser_restarts(tmp_path,monkeypatch,measured,limit):
     from contextlib import ExitStack
@@ -214,12 +282,13 @@ def test_account_budget_is_shared_across_browser_restarts(tmp_path,monkeypatch,m
             with pytest.raises(NeedsInput) as error:session.charge(action)
             assert error.value.reason=='platform_budget'
             activity=json.loads((session.account_directory/'activity.json').read_text())
-            assert error.value.retry_at==activity['ten_minutes']['start']+600
-            assert activity['ten_minutes']['count']==limit
+            timestamps=activity['navigation_times' if measured else 'other_operation_times']
+            assert error.value.retry_at==timestamps[0]+600
+            assert len(timestamps)==limit
         with open_session(config|{'profile_directory':str(tmp_path/'second-profile')}) as session:
             with pytest.raises(NeedsInput) as error:session.charge(action)
             assert error.value.reason=='platform_budget'
-            assert error.value.retry_at==activity['ten_minutes']['start']+600
+            assert error.value.retry_at==timestamps[0]+600
 
 
 def test_cdn_redirect_is_revalidated_and_platform_cookies_are_not_passed(monkeypatch):
@@ -334,24 +403,139 @@ def test_manual_recovery_requires_current_product_details_not_only_login_header(
         assert session_status(config)['status']=='authenticated'
     else:
         with pytest.raises(NeedsInput) as error:session.verify_product_access('https://detail.tmall.com/item.htm?id=100')
-        assert error.value.reason=='platform_restricted'
+        assert error.value.reason==('platform_verification_evidence' if fault=='no_details' else 'platform_restricted')
         assert session_status(config)['status']=='access_restricted'
         assert (session.directory/'session-state.json').read_bytes()==original
         assert session_status(config)['verification_url']=='https://detail.tmall.com/item.htm?id=100'
 
 
-def test_detail_restriction_survives_restart_and_rejects_homepage_recovery_before_browser_launch(tmp_path,monkeypatch):
+def test_recovery_waits_read_only_for_structured_category_and_detail(tmp_path,monkeypatch):
+    config=options(tmp_path);session=ChromiumSession(config)
+    url='https://detail.tmall.com/item.htm?id=100'
+    value=snapshot()
+    value.update(product_title='Fixture 穆勒拖鞋',properties={'品牌':'Fixture'},parameters='')
+    snapshots=iter([value,value|{'current_category_id':'501','images':value['images']+[
+        {'role':'detail','url':'https://img.alicdn.com/detail.jpg'}]}])
+    actions=[];clock=[100.0]
+    monkeypatch.setattr(browser_session.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(browser_session.time,'sleep',lambda delay:clock.__setitem__(0,clock[0]+delay))
+    def evaluate(script):
+        assert script==SNAPSHOT_JS
+        actions.append('snapshot')
+        return next(snapshots)
+    session.page=SimpleNamespace(url=url,evaluate=evaluate,goto=lambda *args,**kwargs:pytest.fail('No extra navigation'))
+    session.check_risk=lambda:actions.append('risk')
+    session.save=lambda authenticated:actions.append('save')
+    write_json(session.account_directory/'risk.json',{'status':'paused','reason':'platform_restricted','verification_url':url})
+    session.verify_product_access(url,deadline=102)
+    assert actions==['risk','snapshot','risk','snapshot','risk','save']
+    assert json.loads((session.account_directory/'risk.json').read_bytes())['access_verified'] is True
+
+
+@pytest.mark.parametrize('source',['explicit_label','jsonld','unrelated_jsonld'])
+def test_recovery_merges_only_bound_category_without_losing_dom_detail(source):
+    url='https://detail.tmall.com/item.htm?id=100'
+    value=snapshot()
+    value.update(product_title='Fixture 穆勒拖鞋',properties={'品牌':'Fixture'},parameters='')
+    value['images'].append({'role':'detail','url':'https://img.alicdn.com/detail.jpg'})
+    if source=='explicit_label':
+        value['parameters']='参数信息\n\n商品类目\n穆勒拖鞋'
+    else:
+        value['jsonld']=[json.dumps({'@graph':[{'@type':'Product','productID':'999','category':'其他商品'},
+            {'@type':'Product','productID':'100' if source=='jsonld' else '998','category':{'name':'穆勒拖鞋'}}]})]
+    if source=='unrelated_jsonld':
+        with pytest.raises(NeedsInput,match='category'):
+            parse_snapshot(url,value,verify_category_id=True)
+    else:
+        result=parse_snapshot(url,value,verify_category_id=True)
+        assert result['category']=='穆勒拖鞋' and result['images'][-1]['role']=='detail'
+
+
+@pytest.mark.parametrize('source',['same_product','different_item','different_frame','conflict','restricted'])
+def test_recovery_uses_only_observed_same_page_and_product_category(tmp_path,source):
+    from visual_style_agent.tmall import product_link
+
+    config=options(tmp_path);session=ChromiumSession(config,allow_login=True)
+    url='https://detail.tmall.com/item.htm?id=100'
+    value=snapshot()
+    value.update(product_title='Fixture 穆勒拖鞋',properties={'品牌':'Fixture'},parameters='')
+    value['images'].append({'role':'detail','url':'https://img.alicdn.com/detail.jpg'})
+    if source=='conflict':value['current_category_id']='444'
+    def evaluate(script):
+        if script==SNAPSHOT_JS:return value
+        assert 'detail_restricted' in script
+        return {}
+    session.page=SimpleNamespace(url=url,evaluate=evaluate,goto=lambda *args,**kwargs:pytest.fail('No navigation during proof'))
+    session.page.main_frame=SimpleNamespace(page=session.page)
+    session.owned_pages=[session.page]
+    session.recovery_response_page=session.page
+    session.recovery_target=product_link(url)
+    frames=SimpleNamespace(page=session.page) if source=='different_frame' else session.page.main_frame
+    body=json.dumps({'data':{'item':{'itemId':'999' if source=='different_item' else '100','categoryId':'501'}}}).encode()
+    response=SimpleNamespace(url='https://h5api.m.taobao.com/h5/mtop.taobao.pcdetail.data.get/1.0/',
+        status=403 if source=='restricted' else 200,request=SimpleNamespace(frame=frames,resource_type='xhr'),body=lambda:body)
+    session.observe_response(response)
+    session.save=lambda authenticated:None
+    risk=session.account_directory/'risk.json'
+    write_json(risk,{'status':'paused','reason':'platform_restricted','verification_url':url})
+    if source=='same_product':
+        session.verify_product_access(url)
+        assert json.loads(risk.read_bytes())['access_verified'] is True
+        return
+    with pytest.raises(NeedsInput) as failure:session.verify_product_access(url)
+    assert failure.value.reason==('platform_restricted' if source=='restricted' else 'platform_verification_evidence')
+    assert json.loads(risk.read_bytes())['status']=='paused'
+
+
+@pytest.mark.parametrize('reason',['platform_restricted','platform_detail_missing'])
+def test_detail_restriction_survives_restart_and_rejects_homepage_recovery_before_browser_launch(tmp_path,monkeypatch,reason):
     monkeypatch.setenv('VSA_TMALL_LIVE_ENABLED','1');calls=fake_driver(monkeypatch);config=options(tmp_path)
     with ChromiumSession(config) as session:
         session.save(True)
-        with pytest.raises(NeedsInput):session.pause_account('platform_restricted','Fixture detail restriction')
+        with pytest.raises(NeedsInput):session.pause_account(reason,'Fixture detail restriction')
         with pytest.raises(NeedsInput):session.require_login('Later login failure must not erase restriction')
         with pytest.raises(NeedsInput):session.navigate(snapshot()['url'])
     launches=sum(name=='launch' for name,_ in calls)
     with pytest.raises(NeedsInput) as error:
         with ChromiumSession(config):pytest.fail('Paused account must not open a browser')
-    assert error.value.reason=='platform_restricted'
+    assert error.value.reason==reason
     with pytest.raises(NeedsInput) as error:browser_session.login(config,'https://www.taobao.com')
-    assert error.value.reason=='platform_restricted'
+    assert error.value.reason==reason
     assert sum(name=='launch' for name,_ in calls)==launches
     assert not any(name=='goto' for name,_ in calls)
+
+
+@pytest.mark.parametrize('original_unavailable',[False,True])
+def test_album_original_download_keeps_occurrences_and_sku_asset_references(tmp_path,original_unavailable):
+    from visual_style_agent.collection_design import freeze_collection
+
+    thumbnail='https://img.alicdn.com/coat.jpg_q50.jpg_.webp'
+    alias='https://gw.alicdn.com/coat.jpg_.webp'
+    original='https://img.alicdn.com/coat.jpg'
+    detail='https://img.alicdn.com/description.jpg'
+    assets=[{'url':thumbnail,'role':'main'},{'url':alias,'role':'gallery'},{'url':detail,'role':'detail'}]
+    info=parse_snapshot('https://detail.tmall.com/item.htm?id=100',snapshot()|{'images':assets})
+    info.update(images=tmall_browser.album_downloads(info['images']),media_scope='full',
+        variants={'selected_sku_id':'123','source_observed':True,'source_truncated':False,'skcs':[],
+            'skus':[{'sku_id':'123','image_urls':[alias]}]})
+    adapter=TmallPlatform({'asset_directory':str(tmp_path),'collection_dataset_version':1})
+    calls=[]
+    def download(url):
+        calls.append(url)
+        if url==original and original_unavailable:raise ProductUnavailable('Fixture original missing')
+        image=BytesIO()
+        Image.new('RGB',(90,120) if url==thumbnail else (180,240),'blue' if url==detail else 'red').save(image,format='PNG')
+        return image.getvalue()
+    product=adapter._save_product('seed',info,b'fixture',download)
+    assert calls==([original,thumbnail,detail] if original_unavailable else [original,detail])
+    manifest=json.loads((tmp_path/'100.source.json').read_text())
+    assert [row['source_url'] for row in manifest['media_occurrences']]==[thumbnail,alias,detail]
+    row=manifest['gallery'][0]
+    assert row['width']==(90 if original_unavailable else 180)
+    assert row['source_url']==thumbnail and row.get('download_url',thumbnail)==(thumbnail if original_unavailable else original)
+    assert manifest['variants']['skus'][0]['images'][0]['sha256']==row['sha256']
+    assert manifest['duplicate_sources'][0]['source_url']==alias
+    assert freeze_collection(product)['occurrences'][1]['asset_id']=='seed@1'
+    adapter._save_product('seed',info,b'fixture',lambda url:pytest.fail('Verified product pixels should be reused'))
+    assert tmall_browser.original_media_url('https://img.alicdn.com/noextension_.webp').endswith('/noextension_.webp')
+    assert tmall_browser.original_media_url(thumbnail+'?signature=fixture')==thumbnail+'?signature=fixture'

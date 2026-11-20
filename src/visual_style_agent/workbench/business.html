@@ -16,23 +16,30 @@
     <nav class="nav" id="nav" aria-label="工作台导航" hidden>
       <a href="/" data-route id="overview-link">任务总览</a>
       <a href="/?tab=skills" data-route id="skills-link">全部 Skill <span class="nav-count" id="skill-count" hidden></span></a>
+      <a href="/?tab=images" data-route id="images-link">全部生成的效果图</a>
     </nav>
-    <div class="local" id="local" hidden><span class="dot" aria-hidden="true"></span><span id="connection">本机服务在线</span><button type="button" id="disconnect">断开连接</button></div>
+    <div class="local" id="local" hidden><span class="dot" aria-hidden="true"></span><span id="connection">本机服务在线</span></div>
   </div>
 </header>
 <main class="frame page">
-  <section class="login section" id="login" aria-labelledby="login-title">
-    <h1 id="login-title">连接工作台</h1>
-    <form id="connect-form">
-      <label for="token">本机访问凭据</label>
-      <div class="login-fields"><input type="password" id="token" required autocomplete="off"><button class="primary" type="submit">连接工作台</button></div>
-      <p>访问凭据保存在启动输出指向的 <code>api-token</code> 文件中。</p>
-      <p id="login-error" role="alert" hidden></p>
-    </form>
-  </section>
   <p class="notice" id="notice" role="status" hidden></p>
   <section class="view" id="overview" hidden>
     <header class="page-title"><h1>任务总览</h1></header>
+    <section class="section collection-intake" aria-labelledby="collection-title">
+      <div class="section-head"><div class="section-title"><h2 id="collection-title">新建采集任务</h2></div></div>
+      <form id="collection-form">
+        <fieldset id="collection-fields" aria-label="采集任务输入">
+          <label for="collection-link">商品链接</label>
+          <div class="collection-input-row">
+            <input id="collection-link" type="url" required autocomplete="off" spellcheck="false"
+              placeholder="粘贴天猫商品详情页链接">
+            <button class="primary" type="submit">加入采集队列</button>
+          </div>
+        </fieldset>
+        <p id="collection-error" role="alert" hidden></p>
+        <p class="collection-feedback" id="collection-status" role="status"></p>
+      </form>
+    </section>
     <div id="workflow"></div>
     <section class="section" aria-labelledby="queue-title" id="queue-section">
       <div class="section-head">
@@ -40,6 +47,7 @@
         <div class="queue-summary" id="queue-summary" aria-label="队列状态统计"></div>
       </div>
       <div id="queue"></div>
+      <ul class="pending-list" id="collection-pending" aria-label="待校验的采集任务" hidden></ul>
     </section>
     <section class="section" id="pending-section" aria-labelledby="pending-title" hidden>
       <div class="section-head"><div class="section-title"><h2 id="pending-title">待处理事项</h2></div></div>
@@ -55,6 +63,10 @@
       </div>
     </header>
     <div id="library"></div>
+  </section>
+  <section class="view" id="images" hidden>
+    <header class="page-title"><h1>全部生成的效果图</h1></header>
+    <div id="albums"></div>
   </section>
 </main>
 <dialog id="detail-dialog" aria-labelledby="detail-title">

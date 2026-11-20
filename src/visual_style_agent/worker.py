@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import threading
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 from .domain import AgentConfig, AgentError, Cancelled, LeaseLost, NeedsInput, QueuePolicy
@@ -11,12 +12,15 @@ from .storage import digest, file_hash, single_task_lock
 
 
 class Worker:
-    def __init__(self, root: Path, project: Path | None=None, policy: QueuePolicy | None=None):
+    def __init__(self, root: Path, project: Path | None=None, policy: QueuePolicy | None=None, *, collection_links=True):
         self.root=root.resolve();self.project=project
         self.scheduler=Scheduler(self.root,policy)
         self.owner=uuid.uuid4().hex
+        self.collection_links=collection_links
+        self._links=None
 
     def close(self):
+        if self._links:self._links.close()
         self.scheduler.close()
 
     def materialize(self, agent: Agent, run: dict):
@@ -59,11 +63,24 @@ class Worker:
             job_id=run["id"],managed=True,request_extra={"queue_run":run["id"],"learning_scope":snapshot["scope"],"batch_inputs":mapped})
         return None
 
-    def once(self):
+    def once(self, *, claimed=None, collection_session=None, workspace_locked=False):
         from .model_maintenance import sweep
         sweep(self.scheduler.store)
-        run=self.scheduler.claim(self.owner)
-        if not run:return None
+        run=claimed if claimed is not None else self.scheduler.claim(self.owner)
+        if not run:
+            if not self.collection_links:return None
+            if self._links is None:
+                from .links import LinkWorker
+                self._links=LinkWorker(self.root)
+            with ExitStack() as workspace:
+                try:workspace.enter_context(single_task_lock(self.root,reentrant=False))
+                except AgentError as error:
+                    if 'Another task is running' not in str(error):raise
+                    return None
+                return self._links.once(collection_worker=self)
+        if run['owner']!=self.owner:raise LeaseLost('This worker did not claim the run')
+        if collection_session is not None and not run['config'].get('collection_only'):
+            raise AgentError('Verified browser sessions can only continue collection-only runs')
         stop=threading.Event()
         def beat():
             scheduler=Scheduler(self.root,self.scheduler.policy)
@@ -77,9 +94,17 @@ class Worker:
         agent.store.guard=lambda:self.scheduler.assert_lease(run["id"],self.owner,run["token"])
         try:
             # Bridge the old standalone CLI's execution lock. Intake remains independent of this lock.
-            with single_task_lock(self.root,reentrant=False):
-                with agent.store.node(run["id"],"prepare","graph",run["snapshot"]) as preparation:
-                    result=self.materialize(agent,run);preparation.result=result
+            with single_task_lock(self.root,reentrant=workspace_locked):
+                historical=agent.store.get(run['id'],'collection_recovery','import')
+                if run['config'].get('collection_only'):
+                    from .collection_recovery import collect_only
+                    result=collect_only(agent.store,run,session=collection_session)
+                elif historical:
+                    from .collection_recovery import collect_imported
+                    result=collect_imported(agent.store,run,historical)
+                else:
+                    with agent.store.node(run["id"],"prepare","graph",run["snapshot"]) as preparation:
+                        result=self.materialize(agent,run);preparation.result=result
                 if result is None:
                     command=run["command"] or {"kind":"resume","payload":{}}
                     kind=command["kind"];payload=command["payload"]

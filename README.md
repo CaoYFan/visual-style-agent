@@ -325,6 +325,8 @@ worker 默认处理当前到期的最多 100 次执行，然后退出；使用 `
 
 ## 天猫真实采集与登录态（不运行模型）
 
+本地工作台通过 `serve --with-worker` 运行。首页提交天猫商品链接后，worker 按账号在同一个商品页核验和采集，先归档种子的主图、详情图及页面提供明确关联的 SKU/SKC 图片，再从同店筛选五款同品类商品。达到六款即结束。归档索引为 `reference-set.json`，每款的 `.source.json` 包含图片、规格关联、来源与缺项。图片下载沿用既有上限，断点续采优先复用已校验原图和已完成的商品。账号受限时按现有规则暂停，确认恢复后续跑原任务。此入口只采集和归档。
+
 需要已安装 Chrome，以及锁定的 Playwright Python 依赖（沿用 setup.sh 安装）。默认是独立持久 profile，CLI 与队列须使用相同的 account_id/profile_directory。Cookie 由浏览器和本机私有快照保存；正常访问后更新，过期/风控时暂停并提示重新登录，不能保证永不过期。完整边界见 [采集与会话契约](docs/adapters.md)。
 
 运行前在本机设置 `TMALL_ACCOUNT`（账号别名）、`TMALL_PROFILE`（专用 profile 目录）和 `TMALL_ITEM_URL`（商品详情链接）。不要提交真实登录配置或采集结果。
@@ -364,12 +366,14 @@ VSA_TMALL_LIVE_ENABLED=1 ./agent platform-reference-collect --account "$TMALL_AC
 ## 本地任务工作台
 
 ```sh
-./agent --data-dir .agent-data serve --with-worker --port 8765
+VSA_TMALL_LIVE_ENABLED=1 ./agent --data-dir .agent-data serve --with-worker --port 8765
 ```
 
-打开 http://127.0.0.1:8765 查看业务工作台。任务总览按当前 Agent 的节点和状态展示流程、采集明细及任务产物。「全部 Skill」按来源任务展示已生成的版本，支持搜索、查看正文和下载。封面取自任务已有的采集图；历史记录缺少原图时显示空态。
+打开 http://127.0.0.1:8765 进入业务工作台。在「新建采集任务」粘贴天猫商品详情页链接。服务使用本机的 `tmall-main` 专用浏览器，账号和 profile 可通过 `VSA_TMALL_ACCOUNT` 与 `VSA_TMALL_PROFILE` 设定。后台按账号顺序复用浏览器会话，检查登录态与商品访问权限。天猫明确要求登录或验证码时，队列只在需操作的任务上给出入口。当前商品的身份、主图与详情核验通过后，采集 worker 在同一个浏览器窗口继续原任务。平台访问受限时暂停该账号的请求，后台在本机接收到恢复记录后续跑原任务。采集和归档完成后结束。
 
-需要批量提交、确认启动、审核、补图或恢复时，打开 http://127.0.0.1:8765/operator 进入操作工作台。两页均使用启动输出指向的本机私有 `api-token` 文件凭据，凭据只留页面内存。历史独立 CLI 任务只读。不传 `--with-worker` 时由独立生产 worker 推进；命令不自动加载 `.env` 或开启付费服务。真实服务配置和 `.env` 仅保存在本机，不纳入版本控制。
+「全部 Skill」展示真实任务归档的 Skill。「全部生成的效果图」中可以查看历史生成结果和采集原图。本机历史素材索引保存在数据目录下的 `workbench-history/index.json`。
+
+批量制作、确认启动、审核、补图和恢复使用 http://127.0.0.1:8765/operator。操作工作台与通用 API 使用本机私有 `api-token`。业务首页通过同源会话连接。有独立 worker 时可省略 `--with-worker`。启动命令只启用天猫采集，模型服务可通过单独的配置启用。
 
 历史真实回归记录仅保存在本机。真实图片效果与新版选图策略仍需独立验收，见 [当前清单与限制](docs/implementation-v4.md)。
 

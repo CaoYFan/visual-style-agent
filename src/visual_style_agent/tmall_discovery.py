@@ -17,10 +17,37 @@ from .storage import file_hash, single_task_lock, write_json
 from .tmall_browser import SNAPSHOT_JS, TmallBrowser, parse_snapshot
 
 
-LISTING_JS=r"""() => ({title:document.title,url:location.href,authenticated:!!document.querySelector('#J_SiteNavLogin a[href*="my_itaobao"]')?.textContent.trim(),links:Array.from(document.querySelectorAll('a[href]')).filter(a=>{
- try {const u=new URL(a.href);return ['detail.tmall.com','item.taobao.com'].includes(u.hostname)&&u.pathname==='/item.htm';}catch{return false;}
-}).slice(0,200).map(a=>({url:a.href,title:(a.title||a.querySelector('img')?.alt||'').trim().slice(0,200),text:a.innerText.trim().slice(0,500)})),
-next:Array.from(document.querySelectorAll('a[href]')).filter(a=>a.rel==='next'||/^(下一页|下页)/.test(a.innerText.trim())).slice(0,5).map(a=>({url:a.href,raw_href:a.getAttribute('href'),text:a.innerText.trim()}))})"""
+CATALOG_READY_JS=r"""() => Array.from(document.querySelectorAll('a[href]')).some(link => {
+  try {
+    const url = new URL(link.href), ids = url.searchParams.getAll('id'), box = link.getBoundingClientRect();
+    return ['detail.tmall.com','item.taobao.com'].includes(url.hostname) && url.pathname === '/item.htm'
+        && ids.length === 1 && /^[1-9]\d{0,19}$/.test(ids[0])
+        && box.width > 0 && box.height > 0 && getComputedStyle(link).visibility === 'visible';
+  } catch { return false; }
+})"""
+
+
+LISTING_JS=r"""() => {
+ const anchors=Array.from(document.querySelectorAll('a[href]'));
+ const itemId=a=>{
+   try {const u=new URL(a.href), ids=u.searchParams.getAll('id');
+     if (['detail.tmall.com','item.taobao.com'].includes(u.hostname)&&u.pathname==='/item.htm'&&ids.length===1&&/^[1-9]\d{0,19}$/.test(ids[0])) return ids[0];
+   } catch {}
+   return null;
+ };
+ const salesLabel=(a,id)=>{
+   if (!a.getClientRects().length||getComputedStyle(a).visibility!=='visible') return '';
+   for (let node=a,depth=0;node&&node!==document.body&&depth<3;node=node.parentElement,depth++) {
+     if (depth&&Array.from(node.querySelectorAll('a[href]')).some(other=>{const key=itemId(other);return key&&key!==id;})) break;
+     const labels=[...new Set(node.innerText.match(/(?:月销|已售)\s*\d+(?:\.\d+)?\s*(?:万|千)?/g)||[])];
+     if (labels.length) return labels.length===1?labels[0].trim():'';
+   }
+   return '';
+ };
+ return {title:document.title,url:location.href,authenticated:!!document.querySelector('#J_SiteNavLogin a[href*="my_itaobao"]')?.textContent.trim(),
+   links:anchors.filter(itemId).slice(0,200).map(a=>({url:a.href,title:(a.title||a.querySelector('img')?.alt||'').trim().slice(0,200),text:a.innerText.trim().slice(0,500),sales_text:salesLabel(a,itemId(a))})),
+   next:anchors.filter(a=>a.rel==='next'||/^(下一页|下页)/.test(a.innerText.trim())).slice(0,5).map(a=>({url:a.href,raw_href:a.getAttribute('href'),text:a.innerText.trim()}))};
+}"""
 
 
 def shop_url(value):
@@ -33,6 +60,10 @@ def shop_url(value):
 
 def shop_origin(value):
     u=urlsplit(shop_url(value));return "https://"+u.hostname
+
+
+def shop_location(value):
+    return urlsplit(shop_url(value))._replace(query='',fragment='').geturl()
 
 
 def public_shop_url(value):
@@ -59,21 +90,42 @@ def merge_candidates(found,rows,seed_url,limit):
         title=next((line for value in (row.get('title',''),row.get('text','')) for entry in value.splitlines()
             if (line:=re.sub(r'^TOP\s*\d+\s*', '',entry.strip(),flags=re.IGNORECASE)) and
             not re.match(r'^(?:月销|已售|[￥¥])',line)), '')
-        sold=re.search(r'(?:月销|已售)\s*([0-9]+(?:\.[0-9]+)?)\s*(万|千)?',row.get('text',''))
+        sold=re.search(r'(?:月销|已售)\s*([0-9]+(?:\.[0-9]+)?)\s*(万|千)?',row.get('sales_text',row.get('text','')))
         sales={'count':int(float(sold[1])*{'万':10_000,'千':1_000,None:1}[sold[2]]),'basis':sold[0][:32]} if sold else None
+        # 店铺自己的榜单标记，例如“榜单第1名商品”或卡片角标“TOP 1”。
+        ranked=re.search(r'榜单第\s*([0-9]{1,3})\s*名|^\s*TOP\s*([0-9]{1,3})\b',row.get('title','')+'\n'+row.get('text',''),re.IGNORECASE|re.MULTILINE)
+        store_rank={'rank':int(ranked[1] or ranked[2]),'basis':ranked[0].strip()[:32]} if ranked and int(ranked[1] or ranked[2])>0 else None
         old=found.get(link["product_id"])
         if old:
             if not old.get('title'):old['title']=title
             if sales and not old.get('sales'):old['sales']=sales
+            if store_rank and not old.get('store_rank'):old['store_rank']=store_rank
         elif len(found)<limit:
             found[link['product_id']]={'id':link['product_id'],'source_url':link['canonical_url'],'title':title}
             if sales:found[link['product_id']]['sales']=sales
+            if store_rank:found[link['product_id']]['store_rank']=store_rank
 
 
 def ranked_catalog(candidates):
     bases={row['sales']['basis'][:2] for row in candidates if row.get('sales')}
     if len(bases)!=1:return candidates,'store_order_unverified'
     return sorted(candidates,key=lambda row:row.get('sales',{}).get('count',-1),reverse=True),'observed_sales_partial' if any(not row.get('sales') for row in candidates) else 'observed_sales'
+
+
+TIERED_ORDER='sales_then_store_rank_then_random'
+
+
+def tiered_catalog(candidates,rng):
+    """销量（同一口径）优先，其次店铺榜单名次，其余随机；每款只出现一次，结果随目录冻结。"""
+    bases={row['sales']['basis'][:2] for row in candidates if row.get('sales')}
+    comparable=len(bases)==1
+    sales=[row for row in candidates if comparable and row.get('sales')]
+    ranked=[row for row in candidates if row not in sales and row.get('store_rank')]
+    rest=[row for row in candidates if row not in sales and row not in ranked]
+    rng.shuffle(rest)
+    tiers=(('sales',sorted(sales,key=lambda row:-row['sales']['count'])),
+        ('store_rank',sorted(ranked,key=lambda row:row['store_rank']['rank'])),('random',rest))
+    return [row|{'rank_basis':basis} for basis,rows in tiers for row in rows],TIERED_ORDER
 
 
 def discovery_path(options):
@@ -90,7 +142,9 @@ class TmallDiscovery:
         self.random=random.SystemRandom()
         self.count=options.get("discovery_count",5);self.limit=options.get("candidate_limit",20);self.pages=options.get("discovery_pages",3)
         self.same_category=options.get('discovery_scope','brand_category')=='brand_category'
-        self.rank_sales=options.get('discovery_rank')=='observed_sales'
+        self.dataset=options.get('collection_dataset_version')==1
+        self.sales_rank=options.get('discovery_rank')
+        self.rank_sales=self.sales_rank in ('observed_sales','verified_sales')
         if options.get('discovery_scope','brand_category') not in {'brand_category','same_store'}:raise AgentError('Unknown store discovery scope')
         # seed_click：即使有冻结的店铺证据，也从种子商品页点击店铺链接进店，用于留下真实点击证据。
         self.entry=options.get('discovery_entry','frozen_store')
@@ -104,32 +158,46 @@ class TmallDiscovery:
         except TimeoutError as error:raise NeedsInput("platform_timeout","Store catalog did not become ready") from error
         except Error as error:raise NeedsInput("platform_connection","Store browser connection failed") from error
 
-    def _catalog(self,seed,*,session=None):
-        from playwright.sync_api import TimeoutError
-        cached=self.frozen_seed_store(seed)
-        path=self.path.with_suffix(".catalog.json")
+    def catalog_binding(self,seed):
         binding={k:seed[k] for k in ("source_url","brand","category","sha256")}
         binding.update(count=self.count,limit=self.limit,pages=self.pages)
         if not self.same_category:binding['discovery_scope']='same_store'
-        if self.rank_sales:binding['discovery_rank']='observed_sales'
-        if self.entry=='seed_click':binding['discovery_entry']='seed_click';cached=None
+        if self.rank_sales:binding['discovery_rank']=self.sales_rank
+        if self.entry=='seed_click':binding['discovery_entry']='seed_click'
+        if self.dataset:binding['collection_dataset_version']=1
+        return binding
+
+    def _catalog(self,seed,*,session=None):
+        from playwright.sync_api import TimeoutError
+        cached=self.frozen_seed_store(seed) if self.entry!='seed_click' or self.dataset else None
+        if self.dataset and cached is None:
+            raise NeedsInput('needs_evidence','The archived seed has no verified store entry')
+        path=self.path.with_suffix(".catalog.json")
+        binding=self.catalog_binding(seed)
         progress=json.loads(path.read_text()) if path.exists() else {}
         if progress and progress.get("binding")!=binding:raise NeedsInput("needs_evidence","Frozen catalog scope changed; use a new output/run")
         if progress:
             self.check_scope(progress["seed_store"],seed,same_category=self.same_category)
-            if cached and any(cached.get(k)!=progress["seed_store"].get(k) for k in ("shop","shop_url")):
-                raise NeedsInput("needs_evidence","Catalog store disagrees with the frozen seed")
+            if cached:
+                saved=progress['seed_store']
+                matches=(shop_location(cached['shop_url'])==shop_location(saved['shop_url'])) if self.dataset else cached['shop_url']==saved['shop_url']
+                if cached['shop']!=saved['shop'] or not matches:
+                    raise NeedsInput("needs_evidence","Catalog store disagrees with the frozen seed")
             if progress.get("result"):return progress["result"]
         aliases=set(progress.get("aliases",[]));records=progress.get("pages",[])
         found={r["id"]:r for r in progress.get("candidates",[])};seen_pages={r["url"] for r in records}
-        source=progress.get("seed_store_source","frozen_capture" if cached else "live_seed_page")
+        source=progress.get("seed_store_source","live_seed_page")
         def checkpoint(next_url,result=None):
             store={k:info[k] for k in ("source_url","brand","category","shop","shop_url")}
             store["shop_url"]=public_shop_url(store["shop_url"])
             write_json(path,{"binding":binding,"seed_store":store,"seed_store_source":source,"aliases":sorted(aliases),
                 "pages":records,"candidates":list(found.values()),"next_url":public_shop_url(next_url) if next_url else None,"result":result})
-        direct=bool(cached or progress)
+        if callable(session):session=session()
+        reuse_seed_page=session is not None and self.entry=='seed_click'
+        on_seed_page=reuse_seed_page and candidate_link(getattr(session.page,'url',''))==candidate_link(seed['source_url'])
+        direct=bool(progress or cached and (not self.dataset or not on_seed_page))
         if direct:
+            if not progress:source='frozen_capture'
             info=progress["seed_store"] if progress else cached;entry=shop_url(info["shop_url"])
             destination=progress.get("next_url") or entry
             if progress and not self.same_catalog(destination,aliases):raise NeedsInput("needs_evidence","Saved catalog navigation left the observed store")
@@ -137,7 +205,8 @@ class TmallDiscovery:
             if direct:
                 session.navigate(destination);session.check_risk()
             else:
-                session.navigate(seed["source_url"])
+                if not on_seed_page:
+                    session.navigate(seed["source_url"])
                 session.check_risk()
                 observed_recovery=getattr(session,'verification_recoveries',0)
                 try:
@@ -148,7 +217,14 @@ class TmallDiscovery:
                 session.check_risk();session.charge("read_seed_store")
                 snapshot=session.page.evaluate(SNAPSHOT_JS)
                 if snapshot.get("login_frame") or (snapshot.get("login_prompt") and not snapshot.get("authenticated")):session.require_login("Store discovery requires user login or verification")
-                info=parse_snapshot(seed["source_url"],snapshot,allow_unknown_category=not self.same_category)
+                if self.dataset and cached:
+                    if (candidate_link(snapshot['url'])!=candidate_link(seed['source_url'])
+                        or snapshot.get('shop')!=cached['shop']
+                        or not snapshot.get('shop_url')
+                        or shop_location(snapshot['shop_url'])!=shop_location(cached['shop_url'])):
+                        raise NeedsInput('needs_evidence','The open seed store differs from the archived product')
+                    info=cached | {'shop_url':snapshot['shop_url']}
+                else:info=parse_snapshot(seed["source_url"],snapshot,allow_unknown_category=not self.same_category)
                 self.check_scope(info,seed,same_category=self.same_category)
                 if not info.get("shop") or not info.get("shop_url"):raise NeedsInput("needs_evidence","The seed page has no verifiable store link")
                 entry=shop_url(info["shop_url"])
@@ -156,7 +232,8 @@ class TmallDiscovery:
                     if snapshot.get("login_prompt"):session.require_login("Store discovery requires the saved platform login")
                     raise NeedsInput("platform_timeout","Account header is not ready for store discovery")
                 session.save(True)
-                aliases.add(shop_origin(entry));checkpoint(entry)
+                aliases.add(shop_origin(entry))
+                if self.entry!='seed_click' or self.dataset:checkpoint(entry)
                 locator=session.page.get_by_title(info["shop"],exact=True).first.locator("xpath=ancestor::a[1]")
                 session.follow_link(locator,entry)
             aliases.add(shop_origin(entry))
@@ -166,7 +243,7 @@ class TmallDiscovery:
                 aliases.add(origin)
                 observed_recovery=getattr(session,'verification_recoveries',0)
                 try:
-                    session.page.wait_for_function("() => Array.from(document.querySelectorAll('a[href]')).some(a=>{try{const u=new URL(a.href);return ['detail.tmall.com','item.taobao.com'].includes(u.hostname)&&u.pathname==='/item.htm'}catch{return false}})",timeout=10000)
+                    session.page.wait_for_function(CATALOG_READY_JS,timeout=10000)
                 except TimeoutError:
                     session.check_risk()
                     if getattr(session,'verification_recoveries',0)==observed_recovery:
@@ -186,7 +263,8 @@ class TmallDiscovery:
                 session.follow_link(target,next_row["url"])
             session.save(True)
             candidates=list(found.values());order='randomized_frozen'
-            if self.rank_sales:candidates,order=ranked_catalog(candidates)
+            if self.sales_rank=='verified_sales':candidates,order=tiered_catalog(candidates,self.random)
+            elif self.rank_sales:candidates,order=ranked_catalog(candidates)
             else:
                 self.random.shuffle(candidates)
                 candidates.sort(key=lambda row:seed['category'] not in row['title'])
@@ -198,33 +276,55 @@ class TmallDiscovery:
 
     def frozen_seed_store(self,seed):
         """Reuse a hash-bound observed store link; legacy captures keep the live path."""
-        asset=Path(seed["asset"]).resolve();base=Path(self.options["asset_directory"]).resolve()
+        return self.archived_store_evidence(seed)
+
+    def archived_store_evidence(self,product):
+        asset=Path(product["asset"]).resolve();base=Path(self.options["asset_directory"]).resolve()
         if not asset.is_relative_to(base):raise NeedsInput("needs_evidence","Seed asset is outside the collection directory")
         manifest=asset.with_suffix(".source.json");capture=asset.with_suffix(".capture.json")
         if not manifest.exists() or not capture.exists():return None
+        if not all(path.resolve().is_relative_to(base) for path in (manifest,capture)):
+            raise NeedsInput('needs_evidence','Product evidence is outside the collection directory')
         receipt=json.loads(manifest.read_text())
-        if file_hash(capture)!=receipt.get("page_sha256") or file_hash(asset)!=seed["sha256"]:
+        if file_hash(capture)!=receipt.get("page_sha256") or file_hash(asset)!=product["sha256"]:
             raise NeedsInput("needs_evidence","Frozen seed capture or asset hash changed")
         evidence=json.loads(capture.read_text());info=evidence.get("product")
         if not isinstance(info,dict) or evidence.get("authenticated") is not True:return None
         if receipt.get("source")!="browser" or not info.get("shop") or not info.get("shop_url"):return None
         link=candidate_link(info.get("source_url",""))
-        if not link or link["canonical_url"]!=seed["source_url"] or info.get("id")!=link["product_id"] or receipt.get("asset_sha256")!=seed["sha256"]:
+        if not link or link["canonical_url"]!=product["source_url"] or info.get("id")!=link["product_id"] or receipt.get("asset_sha256")!=product["sha256"]:
             raise NeedsInput("needs_evidence","Frozen store evidence does not match the seed")
-        self.check_scope(info,seed,same_category=self.same_category)
+        self.check_scope(info,product,same_category=self.same_category)
         if any(receipt.get(k)!=info.get(k) for k in ("brand","category","shop","shop_url")):
             raise NeedsInput("needs_evidence","Frozen store metadata disagrees with its capture")
         shop_url(info["shop_url"])
         return info
 
+    def archived_candidate(self,candidate,seed):
+        path=Path(self.options['asset_directory'])/(candidate['id']+'.png')
+        manifest=path.with_suffix('.source.json')
+        if not manifest.is_file():return None
+        if not manifest.resolve().is_relative_to(Path(self.options['asset_directory']).resolve()):
+            raise NeedsInput('collection_checkpoint','Candidate receipt escaped the collection directory')
+        proof=json.loads(manifest.read_bytes())
+        if proof.get('collection_status')!='complete':return None
+        product={'id':candidate['id'],'brand':proof['brand'],'category':proof['category'],'series':seed['series'],
+            'source_url':candidate['source_url'],'asset':str(path.resolve()),'sha256':proof.get('asset_sha256'),'is_mock':False}
+        if not self.valid_cached_product(product):
+            raise NeedsInput('collection_checkpoint','Previously archived candidate images changed')
+        info=self.archived_store_evidence(product)
+        if not info:raise NeedsInput('collection_checkpoint','Previously archived candidate store evidence is missing')
+        return info,product
     @staticmethod
     def same_catalog(value,aliases):
         try:return shop_origin(value) in aliases
         except (AgentError,ValueError):return False
 
     @staticmethod
-    def check_scope(info,seed,store=None,articles=(),*,same_category=True):
-        if normalized(info["brand"])!=normalized(seed["brand"]) or (same_category and normalized(info["category"])!=normalized(seed["category"])):raise ProductUnavailable("Candidate brand/category differs from seed")
+    def check_scope(info,seed,store=None,articles=(),*,same_category=True,seed_category_id=None):
+        category_matches=normalized(info["category"])==normalized(seed["category"])
+        if seed_category_id and info.get('category_id'):category_matches=info['category_id']==seed_category_id
+        if normalized(info["brand"])!=normalized(seed["brand"]) or (same_category and not category_matches):raise ProductUnavailable("Candidate brand/category differs from seed")
         if store and (normalized(info.get("shop") or "")!=normalized(store["shop"]) or not TmallDiscovery.same_catalog(info.get("shop_url"),store["shop_aliases"])):
             raise ProductUnavailable("Candidate is not from the seed store")
         article=normalized(info.get("properties",{}).get("货号") or "")
@@ -239,52 +339,84 @@ class TmallDiscovery:
             if "Another task is running" in str(error):raise NeedsInput("resource_busy","This discovery dataset is already being updated") from error
             raise
 
-    def _find(self,seed,consume=None,*,session=None):
+    def discovery_binding(self,seed):
         binding={k:seed[k] for k in ("source_url","brand","category")}
         binding.update(count=self.count,seed_sha256=seed["sha256"],media_scope=self.options.get("media_scope","full"),max_images=self.options.get("max_images",20))
         if not self.same_category:binding['discovery_scope']='same_store'
-        if self.rank_sales:binding['discovery_rank']='observed_sales'
+        if self.rank_sales:binding['discovery_rank']=self.sales_rank
+        if self.options.get('media_limit_policy'):binding['media_limit_policy']=self.options['media_limit_policy']
+        if self.sales_rank=='verified_sales':binding['discovery_entry']=self.entry
+        if self.dataset:binding['collection_dataset_version']=1
+        return binding
+
+    def _find(self,seed,consume=None,*,session=None):
+        binding=self.discovery_binding(seed)
         state=json.loads(self.path.read_text()) if self.path.exists() else {"binding":binding,"verified":[],"rejected":[],"status":"discovering"}
         if state["binding"]!=binding:raise NeedsInput("needs_evidence","Frozen discovery scope changed; use a new output/run")
         session_arg={'session':session} if session is not None else {}
         if "catalog" not in state:
             try:
-                if callable(session):session_arg['session']=session()
+                if callable(session) and not self.dataset:session_arg['session']=session()
                 state["catalog"]=self.catalog(seed,**session_arg);write_json(self.path,state)
             except NeedsInput as error:
                 state.update(status="paused",reason=error.reason);write_json(self.path,state);raise
         catalog=state["catalog"];accepted=[];articles=set();hashes={seed["sha256"]}
+        primary_sources=set()
         seed_manifest=Path(seed["asset"]).with_suffix(".source.json")
+        seed_category_id=None
         if seed_manifest.exists():
             receipt=json.loads(seed_manifest.read_text())
+            if self.dataset:seed_category_id=receipt.get('category_id')
+            if self.dataset and receipt.get('gallery'):primary_sources.add(receipt['gallery'][0]['source_url'])
             if receipt.get("shop") and (normalized(receipt["shop"])!=normalized(catalog["shop"]) or (receipt.get("shop_url") and not self.same_catalog(receipt["shop_url"],catalog["shop_aliases"]))):
                 raise NeedsInput("needs_evidence","Seed store identity changed from the frozen discovery scope")
             article=normalized(receipt.get("properties",{}).get("货号") or "")
             if article:articles.add(article)
         verified={r["id"]:r for r in state["verified"]};rejected={r["id"] for r in state["rejected"]}
         try:
-            for candidate in catalog["candidates"][:self.limit]:
+            candidates=catalog['candidates']
+            if self.sales_rank=='verified_sales' and catalog['candidate_order']!=TIERED_ORDER:
+                raise NeedsInput('needs_evidence','Store catalog was frozen under an older ordering rule; use a new output/run')
+            for candidate in candidates[:self.limit]:
                 ident=candidate["id"]
                 if ident in rejected:continue
                 prior=verified.get(ident)
                 if prior and (not consume or self.valid_cached_product(prior.get("product"))):
                     item=prior
                 else:
-                    def inspect(info,evidence,download=None):
-                        article=self.check_scope(info,seed,catalog,articles,same_category=self.same_category)
-                        if self.rank_sales and re.search(r'鞋|帽类|斜挎包|背包|箱包|被子|四季被|床品|枕|家纺',info['category']):
+                    if prior and (self.dataset or self.options.get('require_resume_checkpoint')):
+                        raise NeedsInput('collection_checkpoint','A verified candidate checkpoint changed; authorize a fresh collection or skip')
+                    def screen(info):
+                        if self.dataset and info.get('image_url') in primary_sources:
+                            raise ProductUnavailable('Candidate main image source repeats a collected product')
+                        return self.check_scope(info,seed,catalog,articles,same_category=self.same_category,
+                            seed_category_id=seed_category_id)
+                    def inspect(info,evidence,download=None,*,product=None):
+                        article=screen(info)
+                        if self.rank_sales and not self.dataset and re.search(r'鞋|帽类|斜挎包|背包|箱包|被子|四季被|床品|枕|家纺',info['category']):
                             raise ProductUnavailable('Category is outside the apparel sample')
                         item={"id":ident,"brand":info["brand"],"category":info["category"],"series":seed["series"],"source_url":info["source_url"],
                             "title":info.get("title"),"article_number":article,"shop":info.get("shop"),"shop_url":info.get("shop_url"),"observed_at":time.time()}
+                        if self.sales_rank=='verified_sales':
+                            item.update({k:candidate[k] for k in ('rank_basis','sales','store_rank') if k in candidate})
                         if consume:
-                            product=consume(ident,info,evidence,download)
+                            if product is None:product=consume(ident,info,evidence,download)
+                            if self.sales_rank=='verified_sales' and not self.valid_cached_product(product):
+                                raise ProductUnavailable('Candidate gallery lacks complete in-scope evidence')
                             if product["sha256"] in hashes:raise ProductUnavailable("Candidate primary image duplicates a collected product")
                             item["product"]=product
                         return item
                     try:
-                        if callable(session):session_arg['session']=session()
-                        if consume:item=TmallBrowser(self.options).read(candidate["source_url"],lambda info,evidence,download:inspect(info,evidence,download),**session_arg)
+                        archived=self.archived_candidate(candidate,seed) if self.dataset and consume else None
+                        if archived:
+                            info,product=archived
+                            item=inspect(info,None,product=product)
+                        elif consume:
+                            if callable(session):session_arg['session']=session()
+                            screening={'screen':screen} if self.dataset else {}
+                            item=TmallBrowser(self.options).read(candidate["source_url"],inspect,**session_arg,**screening)
                         else:
+                            if callable(session):session_arg['session']=session()
                             info,evidence=TmallBrowser(self.options).read(candidate["source_url"],**session_arg);item=inspect(info,evidence)
                     except ProductUnavailable as error:
                         state["rejected"].append({"id":ident,"reason":str(error)});write_json(self.path,state);continue
@@ -296,10 +428,15 @@ class TmallDiscovery:
                     state["rejected"].append({"id":ident,"reason":"duplicate_article_or_asset"});write_json(self.path,state);continue
                 article=item.get("article_number")
                 if article:articles.add(article)
-                if item.get("product"):hashes.add(item["product"]["sha256"])
+                if item.get("product"):
+                    hashes.add(item["product"]["sha256"])
+                    if self.dataset:
+                        proof=json.loads(Path(item['product']['asset']).with_suffix('.source.json').read_bytes())
+                        primary_sources.add(proof['gallery'][0]['source_url'])
                 accepted.append(item)
                 if len(accepted)>=self.count:break
             state.update(status="complete" if len(accepted)>=self.count else "insufficient",selected_ids=[r["id"] for r in accepted])
+            state.pop('reason',None)
             write_json(self.path,state)
             if len(accepted)<self.count:raise NeedsInput("needs_evidence","Not enough distinct, verified same-store brand/category products within the discovery budget")
             return accepted
@@ -312,12 +449,19 @@ class TmallDiscovery:
         root=Path(self.options["asset_directory"]).resolve()
         if not path.resolve().is_relative_to(root) or not path.is_file() or file_hash(path)!=product["sha256"]:return False
         manifest=path.with_suffix(".source.json")
-        if not manifest.exists():return False
+        if not manifest.resolve().is_relative_to(root) or not manifest.is_file():return False
         proof=json.loads(manifest.read_text())
         if proof.get("collection_status")!="complete" or proof.get("media_scope","full")!=self.options.get("media_scope","full"):return False
+        if self.dataset and (proof.get('collection_dataset_version')!=1 or not isinstance(proof.get('variants'),dict)
+            or proof.get('source_url')!=product['source_url'] or proof.get('asset_sha256')!=product['sha256']):return False
+        if self.options.get('media_limit_policy')=='verified_cap':
+            limit=self.options.get('max_images',20)
+            if proof.get('image_cap')!=limit or not 1<=len(proof.get('gallery',[]))<=limit:return False
         if self.options.get("media_scope","full")=="full":
-            from .tmall_browser import product_detail
-            if not any(product_detail(row) for row in proof.get("gallery",[])):return False
+            from .tmall_browser import has_archived_detail, product_detail
+            gallery=proof.get('gallery',[])
+            has_detail=has_archived_detail(gallery,proof.get('media_occurrences',[]),proof.get('duplicate_sources',[])) if self.dataset else any(product_detail(row) for row in gallery)
+            if not has_detail:return False
         for row in proof.get("gallery",[]):
             for key,sha in (("path","sha256"),("original_path","original_sha256")):
                 asset=Path(row[key])

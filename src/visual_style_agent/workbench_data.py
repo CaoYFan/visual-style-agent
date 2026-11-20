@@ -1,5 +1,6 @@
 """Read-only business views over the queue, capture checkpoints and registered artifacts."""
 import json
+import time
 from pathlib import Path
 import re
 from urllib.parse import quote
@@ -7,12 +8,13 @@ import zipfile
 
 from .progress import nodes
 from .service import ServiceError
-from .domain import AgentError
+from .domain import AgentError, PLATFORM_ACCESS_PAUSES, PLATFORM_ACCOUNT_PAUSES
 from .storage import file_hash
+from .workbench_history import WorkbenchHistory
 
 
 SKILL_RECORDS = ("skill_artifacts", "codex_skill_exports", "store_skill_exports", "accepted_store_skill_exports")
-CAPTURE_REASONS = {"login", "captcha", "platform_budget", "platform_restricted", "platform_timeout", "platform_connection", "resource_busy", "needs_evidence"}
+CAPTURE_REASONS = PLATFORM_ACCESS_PAUSES | {"login", "captcha", "platform_budget", "platform_timeout", "platform_connection", "resource_busy", "needs_evidence"}
 
 
 def artifact_url(job, sha256):
@@ -49,9 +51,11 @@ def phase_for(node):
 
 
 class WorkbenchView:
-    def __init__(self, service):
+    def __init__(self, service, real_only=False):
         self.service = service
         self.store = service.store
+        self.real_only = real_only
+        self.history = WorkbenchHistory(self.store.root)
 
     def jobs(self):
         rows = self.store.db.execute("""
@@ -68,6 +72,8 @@ class WorkbenchView:
         for row in rows:
             job = dict(row)
             job["config"] = json.loads(job["config"] or "{}")
+            if self.real_only and job['config'].get('execution') == 'mock':
+                continue
             job["request"] = json.loads(job["request"] or "{}")
             if not job["brand"]:
                 product = self.store.get(job["id"], "products", "seed") or next(iter(self.store.records(job["id"], "products")), {})
@@ -87,15 +93,50 @@ class WorkbenchView:
         return {key:job[key] for key in ("id", "brand", "category", "status", "reason", "next_run_at")} | {
             "updated_at":last or job["created_at"], "active_phase":phase,
             "is_mock":job["config"].get("execution") == "mock",
+            "collection_only":bool(job['config'].get('collection_only')),
         }
 
     def overview(self):
-        return {
-            "cursor":self.service.cursor(),
-            "jobs":[self.job_summary(job) for job in self.jobs()],
-            "pending":[{key:row.get(key) for key in ("kind", "item_id", "batch_id", "run_id", "status", "reason")}
-                       for row in self.service.pending() if row["kind"] != "run"],
-        }
+        jobs = self.jobs()
+        job_ids = {job['id'] for job in jobs}
+        pending = []
+        collection_checks = []
+        for row in self.service.pending():
+            if row['kind']=='run':continue
+            keys = ('kind','item_id','batch_id','run_id','status','reason')
+            public = {key:row.get(key) for key in keys}
+            if row.get('item_id'):
+                item = self.store.db.execute('''SELECT i.data,b.request,b.created_at,c.status AS check_status,c.lease_until
+                    FROM batch_items i JOIN batches b ON b.id=i.batch_id LEFT JOIN link_checks c ON c.item_id=i.id
+                    WHERE i.id=?''', (row['item_id'],)).fetchone()
+                config = json.loads(item['request'])['config']
+                if self.real_only and config.get('execution')=='mock':continue
+                if config.get('collection_only'):
+                    from .workbench_verification import account_key, status
+                    options = config['platform_options']
+                    resource = account_key(options)
+                    risk = self.service.scheduler.account_risk(resource, options)
+                    pause = self.store.db.execute('SELECT reason FROM resource_pauses WHERE resource=?',(resource,)).fetchone()
+                    pause_reason = risk.get('reason') if risk.get('status')=='paused' else pause[0] if pause else None
+                    if pause_reason and (row['status']=='validating' or row['reason'] in PLATFORM_ACCOUNT_PAUSES):
+                        public['reason'] = pause_reason
+                        if risk.get('status')=='paused' and risk.get('restricted_until'):
+                            public['restricted_until']=risk['restricted_until']
+                    public.update(collection_only=True, product_id=json.loads(item['data'] or '{}').get('product_id'),
+                        verification=status(self.store, options, row['item_id']),
+                        checking=item['check_status']=='running' and (item['lease_until'] or 0)>time.time())
+                    manual = (row['reason'] in {'login','captcha'} and public['reason']==row['reason']
+                        and not self.store.db.execute('SELECT 1 FROM collection_holds WHERE resource=?',(resource,)).fetchone())
+                    collection_checks.append((item['created_at'],resource,manual,public))
+                    continue
+            elif self.real_only and row.get('run_id') not in job_ids:continue
+            pending.append(public)
+        prompted = set()
+        for _,resource,manual,public in sorted(collection_checks,key=lambda row:(row[0],row[3]['item_id'])):
+            public['manual_verification'] = bool(manual and resource not in prompted)
+            if public['manual_verification']:prompted.add(resource)
+            pending.append(public)
+        return {'cursor':self.service.cursor(), 'jobs':[self.job_summary(job) for job in jobs], 'pending':pending}
 
     def job(self, ident):
         job = next((job for job in self.jobs() if job["id"] == ident), None)
@@ -105,8 +146,9 @@ class WorkbenchView:
 
     def collection(self, job, include_images=False):
         ident, config, request = job["id"], job["config"], job["request"]
-        directory = (self.store.root / "jobs" / ident / "assets").resolve()
         job_root = self.store.root / "jobs" / ident
+        from .collection_recovery import attempt_options
+        directory = Path(attempt_options(self.store, ident, job_root/'assets')['asset_directory']).resolve()
         registered = self.store.records(ident, "products")
         registered_ids = {item["id"] for item in registered}
         learning_inputs = {row["product_id"]:row for row in self.store.records(ident, "visual_inputs")}
@@ -205,8 +247,10 @@ class WorkbenchView:
         if (not re.fullmatch(r"[0-9a-f]{64}", sha) or
                 not self.store.db.execute("SELECT 1 FROM jobs WHERE id=?", (ident,)).fetchone()):
             raise ServiceError(404, "找不到这张图片")
-        root = self.store.root / "jobs" / ident / "assets"
-        if root.resolve() != root:
+        from .collection_recovery import attempt_options
+        base = self.store.root / 'jobs' / ident
+        root = Path(attempt_options(self.store, ident, base/'assets')['asset_directory'])
+        if root.resolve() != root or not root.is_relative_to(base):
             raise ServiceError(404, "找不到这张图片")
         for path in root.glob("*.source.json"):
             if not re.fullmatch(r"[0-9]+\.source\.json", path.name):
@@ -249,8 +293,22 @@ class WorkbenchView:
         artifacts = self.service.artifacts(ident)
         images = [row for row in artifacts if row["kind"] in {"target", "image"}]
         delivery = next((row for row in reversed(artifacts) if row["kind"] == "image_set_delivery"), None)
+        collection_recovery = {}
+        if public['collection_only'] and public['status'] in {'waiting_input','failed'}:
+            run = self.service.scheduler.run(ident)
+            item = self.store.db.execute("SELECT id FROM batch_items WHERE run_id=? AND status='grouped'", (ident,)).fetchone()
+            actions = self.service.scheduler.collection_recovery_actions(run)
+            if item and actions:
+                from .workbench_verification import account_key, status
+                options = run['config']['platform_options']
+                risk = self.service.scheduler.account_risk(account_key(options), options)
+                reason = risk.get('reason') if risk.get('status')=='paused' else run['reason']
+                collection_recovery = {'collection_recovery':{'item':item[0], 'actions':actions,
+                    'manual_verification':reason in {'login','captcha'},
+                    'restricted_until':risk.get('restricted_until') if risk.get('status')=='paused' else None,
+                    'verification':status(self.store, options, item[0])}}
         return public | {"collection":collection,"phases":phases,"images":images,"skills":self.skills([job], include_reused=True),
-                         "learning_only":bool(job["config"].get("learning_only")), "reused":bool(job["request"].get("skill_artifact")), "delivery":delivery}
+                         "learning_only":bool(job["config"].get("learning_only")), "reused":bool(job["request"].get("skill_artifact")), "delivery":delivery} | collection_recovery
 
     def skills(self, jobs=None, include_reused=False):
         cards = []
@@ -283,14 +341,33 @@ class WorkbenchView:
                     "status":"reused" if inherited else status,"is_mock":record.get("is_mock",job["config"].get("execution") == "mock"),
                     "filename":filename,"download":artifact_url(ident,item["sha256"]),"cover":cover,
                 })
-        return cards
+        return cards + self.history.index().get('skills', []) if jobs is None else cards
+
+    def albums(self):
+        albums = list(self.history.index().get('albums', []))
+        for job in self.jobs():
+            if job['config'].get('execution') != 'custom':continue
+            ident = job['id']
+            title = job['brand'] or ident
+            images = [row | {'caption':f'{title} 效果图 {i}'} for i,row in enumerate(
+                (row for row in self.service.artifacts(ident) if row['kind']=='image'), 1)]
+            if images:
+                albums.append({'id':'generated-'+ident, 'title':title, 'kind':'generated', 'source':ident,
+                    'groups':[{'title':'生成效果图', 'images':images}]})
+            capture = self.collection(job, include_images=True)
+            groups = [{'title':p['title'] or p['id'], 'images':[image | {'caption':p['title'] or p['id']}
+                for image in p['images']]} for p in capture['products'] if p['images']]
+            if groups:albums.append({'id':'capture-'+ident, 'title':title, 'kind':'capture', 'source':ident, 'groups':groups})
+        return albums
 
     def skill_text(self, ident, sha):
-        card = next((card for card in self.skills([self.job(ident)], include_reused=True) if card["id"] == sha), None)
+        archived = next((card for card in self.history.index().get('skills', [])
+            if card['source_id']==ident and card['id']==sha), None)
+        card = archived or next((card for card in self.skills([self.job(ident)], include_reused=True) if card["id"] == sha), None)
         if not card:
             raise ServiceError(404, "找不到这个 Skill")
         try:
-            archive = self.service.artifact(ident, sha)
+            archive = self.history.file(sha+'.skill') if archived else self.service.artifact(ident, sha)
             with zipfile.ZipFile(archive) as bundle:
                 entries = [entry for entry in bundle.infolist() if re.fullmatch(r"(?:[a-z0-9-]+/)?SKILL\.md", entry.filename)]
                 if len(entries) != 1 or entries[0].file_size > 1_000_000:
