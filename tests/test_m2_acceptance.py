@@ -123,7 +123,7 @@ def test_m2_shared_limits_enforce_both_windows_without_charging_page_reads(tmp_p
         with pytest.raises(NeedsInput) as hour:session.charge('navigate')
         assert hour.value.retry_at==4600
         activity=json.loads((session.account_directory/'activity.json').read_bytes())
-        assert activity['hour']['count']==60 and activity['ten_minutes']['count']==30
+        assert activity['navigation_times']==[1000]*30+[1600]*30 and not activity['other_operation_times']
 
 
 def test_m2_cdn_counts_actual_inflight_peak_success_and_failure(tmp_path):
@@ -184,7 +184,7 @@ def test_m12_m2_accepts_complete_evidence_at_configured_pace_without_conflating_
     assert verdict['status']=='passed' and verdict['outside_profile']
     assert verdict['checks']['manual_window_and_notification'] is None
     assert 'manual_window_and_notification' in verdict['not_applicable']
-    for name in ('batch_rest_removed','click_evidence','cdn_concurrency'):assert verdict['checks'][name] is True
+    for name in ('navigation_pacing','click_evidence','cdn_concurrency'):assert verdict['checks'][name] is True
     def paced(intervals,gaps,*,stage='normal',floor=20):
         broken=copy.deepcopy(metrics.data)
         for row,interval,gap in zip(broken['navigations'],intervals,gaps):
@@ -192,15 +192,19 @@ def test_m12_m2_accepts_complete_evidence_at_configured_pace_without_conflating_
         return m2_report(broken,mock=False)
     assert paced([20,20],[None,19.6])['status']=='passed'
     assert paced([60,60],[None,60],stage='soft_slow',floor=60)['status']=='passed'
-    for intervals,gaps,options in (([.1,.1],[None,.1],{'floor':.1}),([7.2,7.8],[None,7.2],{'floor':7.2}),
+    # 随机间隔：每次的实际间隔须不短于上一次抽到的值，抽样下限不得低于 3 秒。
+    assert paced([3,17.5],[None,3],floor=3)['status']=='passed'
+    assert paced([7.2,7.8],[None,7.2],floor=3)['status']=='passed'
+    for intervals,gaps,options in (([.1,.1],[None,.1],{'floor':.1}),([2.9,2.9],[None,2.9],{'floor':2.9}),
+            ([17.5,3],[None,10],{'floor':3}),
             ([600,600],[None,5],{}),([20,20],[None,5],{}),([30,30],[None,30],{'stage':'soft_slow','floor':30}),
             ([15,20],[None,20],{})):
         verdict=paced(intervals,gaps,**options)
-        assert verdict['checks']['batch_rest_removed'] is False and verdict['status']=='failed'
+        assert verdict['checks']['navigation_pacing'] is False and verdict['status']=='failed'
     legacy=copy.deepcopy(metrics.data);legacy['navigations'][0].pop('min_interval_seconds')
-    assert m2_report(legacy,mock=False)['checks']['batch_rest_removed'] is False
+    assert m2_report(legacy,mock=False)['checks']['navigation_pacing'] is False
     broken=copy.deepcopy(metrics.data);broken['navigations'][0]['navigation_pause_kind']='batch_rest'
-    assert m2_report(broken,mock=False)['checks']['batch_rest_removed'] is False
+    assert m2_report(broken,mock=False)['checks']['navigation_pacing'] is False
     missing=copy.deepcopy(metrics.data);missing.pop('cdn')
     assert m2_report(missing,mock=False)['status']=='partial'
     broken=copy.deepcopy(metrics.data);broken['clicks'][0]['verified']=False
@@ -229,6 +233,8 @@ def test_m12_collection_stages_use_fresh_evidence_without_model_calls(tmp_path,m
     monkeypatch.setattr(verify_e2e,'session_status',lambda options:{'status':'authenticated'})
     def collect(collector,scope):
         calls.append(scope)
+        assert collector.options['discovery_count']==5 and collector.options['max_images']==60
+        assert collector.options['discovery_entry']=='seed_click' and collector.options['media_limit_policy']=='verified_cap'
         with CollectionMetrics(collector.directory).attempt() as metrics:
             metrics.data['browser_launches']=1
             counts={'ten_minutes':1,'hour':1}
@@ -238,7 +244,7 @@ def test_m12_collection_stages_use_fresh_evidence_without_model_calls(tmp_path,m
                 metrics.click(metrics.started,'clicked',{'x_ratio':.5,'y_ratio':.5},dispatched=True)
             metrics.cache_hit()
         return [{'id':str(index),'source_url':TARGET.replace('100',str(100+index)),'sha256':f'{index:064x}'}
-            for index in range(1 if scope=='seed' else 7)]
+            for index in range(1 if scope=='seed' else 6)]
     monkeypatch.setattr(TmallPlatform,'collect_measured_seed',lambda self:collect(self,'seed')[0])
     monkeypatch.setattr(TmallPlatform,'collect_reference_set',lambda self:{'products':collect(self,'references')})
     args=SimpleNamespace(stage=stage,timeout=10,seed=TARGET)
@@ -248,6 +254,7 @@ def test_m12_collection_stages_use_fresh_evidence_without_model_calls(tmp_path,m
     assert calls==[stage] and report['passed'] and report['m2']['status']=='passed'
     assert report['model_calls']==report['image_generation_calls']==0
     assert report['checks']['navigation_under_ten_minute_cap']
+    assert report['checks'].get('collection_within_30_minutes') is (True if stage=='references' else None)
     assert ('click_evidence' in report['m2']['not_applicable']) is (stage=='seed')
 
 
@@ -281,26 +288,88 @@ def test_m2_session_navigation_evidence_records_floor_and_actual_wait(tmp_path,m
     session=ChromiumSession(options(tmp_path))
     session.wait_until=lambda due:clock.__setitem__(0,max(clock[0],due))
     session.check_risk=lambda:None
+    draws=iter([57.25,45.0,49.5,55.0]);bounds=[]
+    session.random=SimpleNamespace(uniform=lambda low,high:bounds.append((low,high)) or next(draws))
     with CollectionMetrics(tmp_path/'assets').attempt() as metrics:
         session.metrics=metrics
+        metrics.configure_pacing(session.pacing.model_dump())
         for kind in ('navigate','click','click'):session.before_collection_navigation(kind)
         rows=metrics.data['navigations']
-        assert [row['min_interval_seconds'] for row in rows]==[20,20,20]
-        assert [row['gap_seconds'] for row in rows]==[None,20,20]
-        assert m2_report(metrics.data,mock=False)['checks']['batch_rest_removed'] is True
-        skipped=copy.deepcopy(metrics.data);skipped['navigations'][2]['gap_seconds']=2
-        assert m2_report(skipped,mock=False)['checks']['batch_rest_removed'] is False
+        clock[0]+=2
+        session.finish_navigation_batch()
+        session.before_collection_navigation('navigate')
+        assert bounds==[(45,60)]*4
+        assert [row['batch_position'] for row in rows]==[1,2,3,1]
+        assert [row['min_interval_seconds'] for row in rows]==[45,45,180,45]
+        assert [row['interval_seconds'] for row in rows]==[57.25,45.0,180,55.0]
+        assert [row['gap_seconds'] for row in rows]==[None,57.25,45.0,182.0]
+        assert {row['pacing'] for row in rows}=={'random'}
+        assert m2_report(metrics.data,mock=False)['checks']['navigation_pacing'] is True
+        skipped=copy.deepcopy(metrics.data);skipped['navigations'][1]['gap_seconds']=56
+        assert m2_report(skipped,mock=False)['checks']['navigation_pacing'] is False
+        cut_rest=copy.deepcopy(metrics.data);cut_rest['navigations'][-1]['at']-=2
+        assert m2_report(cut_rest,mock=False)['checks']['navigation_pacing'] is False
+
+
+@pytest.mark.parametrize('interrupted',[False,True])
+def test_batch_rest_survives_new_sessions_and_different_output_and_state_roots(tmp_path,monkeypatch,interrupted):
+    from test_playwright_collection import fake_driver
+
+    clock=[1000.0];dispatches=[]
+    monkeypatch.setenv('VSA_TMALL_LIVE_ENABLED','1')
+    monkeypatch.setattr(browser_session.time,'time',lambda:clock[0])
+    monkeypatch.setattr(browser_session.time,'sleep',lambda seconds:clock.__setitem__(0,clock[0]+seconds))
+    def navigate(url,**kwargs):
+        dispatches.append(clock[0])
+        clock[0]+=2
+        return SimpleNamespace(status=200)
+    fake_driver(monkeypatch,page_factory=lambda:SimpleNamespace(goto=navigate,
+        set_default_timeout=lambda value:None,is_closed=lambda:False,close=lambda:None))
+    configs=[options(tmp_path/f'job-{index}')|{'pacing':{'navigation_min_seconds':45,'navigation_seconds':45}}
+        for index in range(4)]
+    for index,config in enumerate(configs[:3]):
+        session=ChromiumSession(config);session.check_risk=lambda:None
+        with CollectionMetrics(tmp_path/f'assets-{index}').attempt() as metrics:
+            session.metrics=metrics
+            with session:
+                if interrupted and index==2:
+                    session.before_navigation()
+                    navigate(TARGET)
+                else:session.navigate(TARGET)
+            assert metrics.data['navigations'][0]['batch_position']==index+1
+    with pytest.raises(NeedsInput) as error:
+        with ChromiumSession(configs[3]):pytest.fail('Account rest must defer the legacy browser launch')
+    due=dispatches[2]+182
+    assert error.value.reason=='platform_budget' and error.value.retry_at==due
+    assert session_status(configs[3])['next_navigation_at']==due
+    assert len(dispatches)==3 and not (browser_session.account_store(configs[3])/'activity.json').exists()
+    with ChromiumSession(options(tmp_path/'unrelated')|{'account_id':'another-account'}) as unrelated:
+        unrelated.navigate(TARGET)
+    assert dispatches[-1]<due
+    clock[0]=due
+    with ChromiumSession(configs[3]|{'profile_directory':str(tmp_path/'other-profile')}) as resumed:
+        resumed.navigate(TARGET)
+        assert browser_session.read_navigation_batch(resumed.batch_directory)=={'count':1}
+    assert dispatches[-1]==due
 
 
 def test_m2_cdn_window_allows_a_full_reference_set_and_records_quota_waits(tmp_path,monkeypatch):
     from visual_style_agent.domain import BrowserPacing
     from pydantic import ValidationError
 
-    assert BrowserPacing().cdn_per_ten_minutes==360 and BrowserPacing().cdn_seconds==1 and BrowserPacing().cdn_concurrency==2
+    assert BrowserPacing().cdn_per_ten_minutes==360 and BrowserPacing().cdn_seconds==4 and BrowserPacing().cdn_concurrency==2
     with pytest.raises(ValidationError):BrowserPacing(cdn_per_ten_minutes=361)
+    assert (BrowserPacing().navigation_min_seconds,BrowserPacing().navigation_seconds)==(45,60)
+    with pytest.raises(ValidationError):BrowserPacing(navigation_min_seconds=44.9)
+    with pytest.raises(ValidationError):BrowserPacing(navigation_min_seconds=61)
+    assert BrowserPacing().batch_rest_seconds==180 and BrowserPacing().cdn_min_seconds==1.5
+    with pytest.raises(ValidationError):BrowserPacing(batch_rest_seconds=179.9)
+    with pytest.raises(ValidationError):BrowserPacing(cdn_min_seconds=4.1)
     clock=[1000.0];waits=[]
     monkeypatch.setattr(browser_session.time,'time',lambda:clock[0])
     session=ChromiumSession(options(tmp_path)|{'pacing':{'cdn_per_ten_minutes':3}})
+    bounds=[]
+    session.random=SimpleNamespace(uniform=lambda low,high:bounds.append((low,high)) or 2.75)
     session.check_risk=lambda:None
     session.wait_until=lambda due:(waits.append(due),clock.__setitem__(0,max(clock[0],due)))
     with CollectionMetrics(tmp_path/'assets').attempt() as metrics:
@@ -308,7 +377,9 @@ def test_m2_cdn_window_allows_a_full_reference_set_and_records_quota_waits(tmp_p
         for _ in range(3):session.before_media_request()
         assert not metrics.data.get('budget_waits')
         session.before_media_request()
-        assert metrics.data['budget_waits']==[{'at':1002.0,'retry_at':1600.0,'kind':'cdn'}] and clock[0]==1600
+        assert metrics.data['budget_waits']==[{'at':1005.5,'retry_at':1600.0,'kind':'cdn'}] and clock[0]==1600
+        assert bounds==[(1.5,4)]*4
+        assert [row['sampled_interval_seconds'] for row in metrics.data['cdn']['pacing']]==[2.75]*4
     # 305 张参考图（上一轮真实七商品档的 CDN 请求数）在默认窗口内不再触发等待。
     session=ChromiumSession(options(tmp_path/'full'))
     session.check_risk=lambda:None
@@ -317,3 +388,73 @@ def test_m2_cdn_window_allows_a_full_reference_set_and_records_quota_waits(tmp_p
         session.metrics=metrics
         for _ in range(305):session.before_media_request()
         assert not metrics.data.get('budget_waits')
+
+
+def test_rolling_budget_preserves_live_legacy_buckets_and_expiry_order(tmp_path,monkeypatch):
+    clock=[1000]
+    monkeypatch.setattr(browser_session.time,'time',lambda:clock[0])
+    session=ChromiumSession(options(tmp_path)|{'collection_dataset_version':1,
+        'pacing':{'navigation_per_ten_minutes':3,'navigation_per_hour':4}})
+    path=session.account_directory/'activity.json'
+    old={'ten_minutes':{'start':999,'count':2},'hour':{'start':900,'count':2}}
+    write_json(path,old)
+    assert session.charge('navigate')=={'ten_minutes':3,'hour':3}
+    with pytest.raises(NeedsInput) as limited:session.charge('navigate')
+    assert limited.value.retry_at==1599
+    migrated=json.loads(path.read_bytes())
+    assert all(migrated[key]==value for key,value in old.items())
+    assert migrated['navigation_times']==[1000]
+
+    clock[0]=1599
+    assert session.charge('navigate')=={'ten_minutes':2,'hour':4}
+    with pytest.raises(NeedsInput) as limited:session.charge('navigate')
+    assert limited.value.retry_at==4500
+    assert 'ten_minutes' not in json.loads(path.read_bytes())
+
+    clock[0]=4500
+    assert session.charge('navigate')=={'ten_minutes':1,'hour':3}
+    assert 'hour' not in json.loads(path.read_bytes())
+
+
+def test_rolling_budget_counts_recent_requests_across_old_bucket_boundary(tmp_path,monkeypatch):
+    clock=[1000]
+    monkeypatch.setattr(browser_session.time,'time',lambda:clock[0])
+    session=ChromiumSession(options(tmp_path)|{'collection_dataset_version':1,
+        'pacing':{'navigation_per_ten_minutes':3}})
+    session.charge('navigate')
+    clock[0]=1599
+    for _ in range(2):session.charge('navigate')
+    clock[0]=1601
+    assert session.charge('navigate')['ten_minutes']==3
+    with pytest.raises(NeedsInput) as limited:session.charge('navigate')
+    assert limited.value.retry_at==2199
+
+
+def test_interrupted_long_batch_keeps_its_config_when_another_task_resumes(tmp_path,monkeypatch):
+    clock=[1000]
+    monkeypatch.setattr(browser_session.time,'time',lambda:clock[0])
+    config=options(tmp_path)
+    first=ChromiumSession(config|{'pacing':{'batch_rest_seconds':300}})
+    second=ChromiumSession(config)
+    for _ in range(3):first.reserve_navigation_batch(clock[0])
+    clock[0]+=20
+    assert second.batch_rest_due()==1320
+    assert first.batch_rest_due()==1320
+
+
+def test_m2_pacing_epoch_preserves_legacy_evidence_and_checks_configured_rest(tmp_path):
+    from visual_style_agent.domain import BrowserPacing
+
+    with CollectionMetrics(tmp_path).attempt() as metrics:
+        metrics.navigation('navigate',1000,slow=False,interval=60,min_interval=60,batch_position=3)
+        pacing=BrowserPacing(batch_rest_seconds=300).model_dump()
+        metrics.configure_pacing(pacing)
+        metrics.navigation('navigate',1060,slow=False,interval=300,min_interval=300,batch_position=3,sampled_interval=50)
+        metrics.data['navigations'][-1]['batch_rest_until']=1365
+        metrics.navigation('navigate',1365,slow=False,interval=50,min_interval=45,batch_position=1,sampled_interval=50)
+        assert m2_report(metrics.data,mock=False)['checks']['navigation_pacing']
+        missing=copy.deepcopy(metrics.data)
+        del missing['navigations'][1]['batch_rest_until']
+        assert m2_report(missing,mock=False)['checks']['navigation_pacing'] is False
+        metrics.data['navigations'][1].update(interval_seconds=180,min_interval_seconds=180)
+        assert m2_report(metrics.data,mock=False)['checks']['navigation_pacing'] is False

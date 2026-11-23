@@ -649,19 +649,20 @@ def test_reconciled_result_is_not_queried_or_submitted_again_after_crash(queue,m
     assert recovered["status"]=="waiting_confirmation" and recovered["usage"]["image_calls"]==1 and calls==1
 
 
-def test_detail_restriction_blocks_shared_account_and_requires_verified_access_to_unblock(queue,monkeypatch):
+@pytest.mark.parametrize('reason',['platform_restricted','platform_detail_missing'])
+def test_detail_restriction_blocks_shared_account_and_requires_verified_access_to_unblock(queue,monkeypatch,reason):
     from visual_style_agent.browser_session import account_store
     from visual_style_agent.service import Service
     from visual_style_agent.storage import write_json
     original=MockPlatform.collect
     def restricted(self,product_id):
-        if self.options.get('account_id')=='shared':raise NeedsInput('platform_restricted','Fixture detail restriction')
+        if self.options.get('account_id')=='shared':raise NeedsInput(reason,'Fixture detail restriction')
         return original(self,product_id)
     monkeypatch.setattr(MockPlatform,'collect',restricted)
     batch=submit(queue,['mock://catalog/A/shoes/a','mock://catalog/B/shoes/b'],config={'platform_options':{'account_id':'shared'}})
     submit(queue,['mock://catalog/C/shoes/c'],config={'platform_options':{'account_id':'other'}})
     results=drain(queue)
-    assert [r['reason'] for r in results]==['platform_restricted','target_input']
+    assert [r['reason'] for r in results]==[reason,'target_input']
     assert queue.run(batch['runs'][1]['id'])['status']=='queued'
     with pytest.raises(AgentError,match='paused'):queue.enqueue(results[0]['id'])
     with pytest.raises(AgentError,match='verify'):queue.unblock('account:shared')
@@ -678,3 +679,17 @@ def test_detail_restriction_blocks_shared_account_and_requires_verified_access_t
     monkeypatch.setattr(MockPlatform,'collect',original)
     queue.unblock('account:shared');queue.enqueue(results[0]['id'])
     assert all(r['reason']=='target_input' for r in drain(queue))
+
+
+def test_standalone_detail_pause_blocks_queue_before_claim(queue):
+    from visual_style_agent.browser_session import account_store
+    from visual_style_agent.storage import write_json
+    batch=submit(queue,['mock://catalog/A/shoes/a'],config={'platform_options':{'account_id':'shared'}})
+    ident=batch['runs'][0]['id']
+    queue.store.db.execute("UPDATE runs SET config=json_set(config,'$.execution','custom','$.provider_module','/unused.mjs','$.image_adapter','builtins:dict','$.platform_adapter',?) WHERE id=?",
+        ('visual_style_agent.tmall:TmallPlatform',ident))
+    path=account_store({'account_id':'shared','session_directory':str(queue.store.root/'platform-sessions')})/'risk.json'
+    write_json(path,{'status':'paused','reason':'platform_detail_missing'})
+    assert queue.claim() is None and queue.run(ident)['status']=='queued'
+    assert queue.store.db.execute("SELECT reason FROM resource_pauses WHERE resource='account:shared'").fetchone()[0]=='platform_detail_missing'
+    with pytest.raises(AgentError,match='verify'):queue.unblock('account:shared')

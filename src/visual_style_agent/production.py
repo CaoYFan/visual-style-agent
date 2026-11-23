@@ -3,10 +3,15 @@ import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .domain import AgentConfig,AgentError
+from .domain import AgentConfig,AgentError,BrowserPacing
 from .intake import canonical_url
 from .model_budget import nano,price
 from .storage import canonical
+
+
+TMALL_REFERENCE_COUNT = 5
+TMALL_REFERENCE_OPTIONS = dict(media_scope='full',max_images=60,media_limit_policy='verified_cap',
+    discovery_scope='same_store',discovery_pages=2,discovery_rank='verified_sales',discovery_entry='seed_click')
 
 
 def production_config(value):
@@ -62,6 +67,7 @@ def production_preflight(config: AgentConfig,environ=None):
 
 
 def production_request(url,config,*,brief='',target=None,product_info=None):
+    if config.collection_only:raise AgentError('Use the collection queue for collection-only requests')
     urls=[url] if isinstance(url,str) else url
     if not isinstance(urls,list) or not 1<=len(urls)<=100 or any(not isinstance(u,str) for u in urls):raise AgentError('Provide between one and one hundred product URLs')
     v2=config.production_workflow_version==2
@@ -77,6 +83,12 @@ def production_request(url,config,*,brief='',target=None,product_info=None):
             effective['collect_full_reference_set']=True
             effective['learning_images']=True
             effective['platform_options'].update(discovery_scope='same_store',discovery_pages=2,discovery_rank='observed_sales')
+            if (config.execution=='custom' and config.platform_options.get('source_mode','browser')=='browser'
+                and not config.platform_options.get('reference_manifest')):
+                effective['reference_count']=TMALL_REFERENCE_COUNT
+                effective['platform_options'].update(TMALL_REFERENCE_OPTIONS)
+                effective['platform_options']['pacing']=BrowserPacing.model_validate(
+                    config.platform_options.get('pacing',{})).model_dump()
         if target:
             if not effective['learning_images'] or config.presentation_learning_version!=2 or not config.collection_design_version:
                 raise AgentError('v2 image-set production requires full-frame image learning and collection design')

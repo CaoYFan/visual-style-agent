@@ -8,7 +8,7 @@ import time
 import subprocess
 from pathlib import Path
 
-from .domain import AgentError, InjectedCrash, NeedsInput, read_config
+from .domain import AgentConfig, AgentError, InjectedCrash, NeedsInput, read_config
 from .engine import Agent
 from .review import deliver
 from .storage import canonical, single_task_lock
@@ -46,7 +46,12 @@ def queue_main(args):
             try:
                 while True:
                     if args.once:
-                        pending=scheduler.store.db.execute("SELECT COUNT(*) FROM link_checks WHERE status IN ('pending','running')").fetchone()[0]
+                        pending=scheduler.store.db.execute("""SELECT COUNT(*) FROM link_checks c
+                            JOIN batch_items i ON i.id=c.item_id JOIN batches b ON b.id=i.batch_id
+                            WHERE c.status IN ('pending','running') AND NOT (json_extract(b.request,'$.config.collection_only')=1
+                            AND COALESCE(json_extract(b.request,'$.config.platform_options.collection_dataset_version'),0)=1)
+                            AND NOT EXISTS (SELECT 1 FROM collection_holds h
+                            WHERE h.resource='account:' || json_extract(b.request,'$.config.platform_options.account_id'))""").fetchone()[0]
                         if not pending:break
                     stop.wait(.1)
             finally:
@@ -85,7 +90,12 @@ def queue_main(args):
             service=Service(args.data_dir)
             try:result=service.batch(args.id)
             finally:service.close()
-        elif args.command=="queue-run":result=scheduler.run(args.id)
+        elif args.command=="queue-run":
+            result=scheduler.run(args.id)
+            recovery=scheduler.collection_recovery_actions(result)
+            if recovery is not None:result['collection_recovery_actions']=recovery
+            if scheduler.store.get(args.id,'collection_recovery','import'):
+                result['collection_result']=scheduler.store.get(args.id,'reference_sets','complete')
         elif args.command=="tasks":
             service=Service(args.data_dir)
             try:result={"tasks":service.tasks()}
@@ -112,6 +122,11 @@ def queue_main(args):
             scheduler.priority(args.run,args.priority);result=scheduler.run(args.run)
         elif args.command=="queue-unblock":
             scheduler.unblock(args.resource);result={"resource":args.resource,"status":"unblocked"}
+        elif args.command=="queue-collection-recovery":
+            result=scheduler.recover_collection(args.run,args.action)
+        elif args.command=="queue-import-collection":
+            from .collection_recovery import import_collection
+            result=import_collection(scheduler,args.directory,AgentConfig.model_validate(json.loads(args.config.read_bytes())))
         else:
             limits={k:getattr(args,k) for k in ("model_requests","tool_calls","image_calls") if getattr(args,k) is not None}
             scheduler.increase_budget(args.scope,args.id,limits);result={"budget":scheduler.budget(args.scope,args.id)}
@@ -210,6 +225,8 @@ def main(argv=None):
     cmd.add_argument("--namespace",default="user")
     cmd=sub.add_parser("queue-priority");cmd.add_argument("run");cmd.add_argument("--priority",type=int,required=True)
     cmd=sub.add_parser("queue-unblock");cmd.add_argument("resource")
+    cmd=sub.add_parser("queue-collection-recovery");cmd.add_argument("run");cmd.add_argument("action",choices=['retry','restart','skip'])
+    cmd=sub.add_parser("queue-import-collection");cmd.add_argument("directory",type=Path);cmd.add_argument("--config",required=True,type=Path)
     cmd=sub.add_parser("queue-budget");cmd.add_argument("--scope",choices=["task","batch"],required=True)
     cmd.add_argument("--id",required=True)
     for name in ("model-requests","tool-calls","image-calls"):cmd.add_argument("--"+name,type=int)
@@ -234,7 +251,9 @@ def main(argv=None):
         cmd=sub.add_parser(name);cmd.add_argument("--account",required=True)
         cmd.add_argument("--profile",type=Path);cmd.add_argument("--cdp-url")
         if name!="platform-session":cmd.add_argument("--url",required=True)
-        if name=="platform-login":cmd.add_argument("--timeout",type=int,default=300)
+        if name=="platform-login":
+            cmd.add_argument("--timeout",type=int,default=300)
+            cmd.add_argument('--collection-auth-check',action='store_true',help=argparse.SUPPRESS)
         if name in {"platform-collect","platform-reference-collect"}:
             cmd.add_argument("--output",type=Path,required=True);cmd.add_argument("--headless",action="store_true")
             cmd.add_argument("--max-images",type=int,default=1 if name=="platform-reference-collect" else 20)
@@ -257,7 +276,9 @@ def main(argv=None):
         if args.profile:options["profile_directory"]=str(args.profile.resolve())
         if args.cdp_url:options["cdp_url"]=args.cdp_url
         try:
-            if args.command=="platform-login":result=login(options,args.url,args.timeout)
+            if args.command=="platform-login":
+                if args.collection_auth_check:options['collection_auth_check']=True
+                result=login(options,args.url,args.timeout)
             elif args.command=="platform-session":result=session_status(options)
             else:
                 from .tmall import TmallPlatform
@@ -295,7 +316,7 @@ def main(argv=None):
         try:result=production_preflight(production_config(args.config))
         except (AgentError,ValueError,OSError):result={'ready':False,'missing':['invalid_configuration'],'network_calls':0}
         print(json.dumps(result,ensure_ascii=False,indent=2));return 0 if result['ready'] else 2
-    queue_commands={"batch","production","production-start","batch-status","queue-run","tasks","worker","identify","brand-alias","queue-priority","queue-unblock","queue-budget","serve","link-worker","nodes","snapshot","pending","events"}
+    queue_commands={"batch","production","production-start","batch-status","queue-run","tasks","worker","identify","brand-alias","queue-priority","queue-unblock","queue-collection-recovery","queue-import-collection","queue-budget","serve","link-worker","nodes","snapshot","pending","events"}
     if args.command in queue_commands:
         return queue_main(args)
     agent=Agent(args.data_dir,args.project)

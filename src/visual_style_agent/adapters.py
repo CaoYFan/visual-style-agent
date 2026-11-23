@@ -128,10 +128,10 @@ class ScopedPlatform:
             p for p in self.base.discover(seed) if p["id"] not in submitted]
         return provided+discovered
 
-    def collect_reference_set(self):
+    def collect_reference_set(self,*,session=None):
         from .intake import normalized
         if not hasattr(self.base,'collect_reference_set'):raise AgentError('Collector does not support full reference sets')
-        result=self.base.collect_reference_set()
+        result=self.base.collect_reference_set(session=session) if session is not None else self.base.collect_reference_set()
         seed=result['products'][0];submitted=self.inputs.get('seed')
         if not submitted or seed['source_url']!=submitted['value'] or normalized(seed['category'])!=self.scope['category'] or (
             normalized(seed['brand']) not in {normalized(value) for value in self.scope['brand_aliases']}):
@@ -167,16 +167,20 @@ class Tools:
                                                      "supplied_candidates":store.records(job,"supplied_candidates")}
         if scope:platform_options.update(brand=scope["brand"],category=scope["category"],series=scope["series"])
         if config.platform_adapter=="visual_style_agent.tmall:TmallPlatform":
+            from .collection_recovery import attempt_options
+            platform_options.update(attempt_options(store,job,self.directory/'assets'))
             platform_options.setdefault("session_directory",str(store.root/"platform-sessions"))
             platform_options["discovery_count"]=config.reference_count
+            if config.collection_only:platform_options['collection_auth_check']=True
             if request.get('shared_collection_session'):
                 platform_options.update(shared_collection_session=True, collection_guard=lambda: store.check_cancel(job), collection_job=job)
+        self.collection_directory=Path(platform_options['asset_directory'])
         self.platform = load_adapter(config.platform_adapter, platform_options,
                                      lambda: MockPlatform(self.directory / "assets", platform_options))
         if scope:self.platform=ScopedPlatform(self.platform,scope,request["batch_inputs"],config.execution=="mock")
         image_options=dict(config.image_options)
         if config.image_adapter in {"visual_style_agent.relay_images:RelayImages","visual_style_agent.yingchu_images:YingchuImages"}:image_options["allow_remote_assets"]=config.allow_remote_assets
-        self.images = None if config.learning_only else load_adapter(config.image_adapter, image_options, MockImageBackend)
+        self.images = None if config.learning_only or config.collection_only else load_adapter(config.image_adapter, image_options, MockImageBackend)
         self.collect_tool = StructuredTool.from_function(
             self._collect, name="collection_collect", description="Collect one authorized product into the asset store")
 

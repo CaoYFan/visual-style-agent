@@ -23,6 +23,9 @@ def graph_key(name: str, state: dict):
 
 
 def workflow_definition(config=None,reuse=False):
+    if (config or {}).get('collection_only'):
+        return {'schema_version':1,'nodes':[{'id':key,'kind':'graph'} for key in ('prepare','collect_set')],
+                'edges':[{'from':'prepare','to':'collect_set'}],'transitions':[],'dynamic_nodes':''}
     count=(config or {}).get("reference_count",5)
     if not 1<=count<=20:raise ValueError("reference_count must be between 1 and 20")
     planned=["prepare"]+(["reuse"] if reuse else ["seed",*[f"round-{i}/reference" for i in range(1,count+1)],"synthesize","skill-1/package"])+[
@@ -167,7 +170,8 @@ def nodes(store, job: str, config: dict | None=None):
                  'model_budget_unknown':['reconcile_model_usage'],'model_budget_exceeded':['increase_model_budget'],
                  "platform_budget":["wait_for_platform_budget","resume"],"platform_timeout":["resume","cancel"],"platform_connection":["resume","cancel"],
                  "uncertain_external":["reconcile"],"image_timeout":["reconcile","cancel"],"image_auth":["configure_credentials","reconcile"],
-                 "image_failed":["inspect_error","reconcile"],"provider_disabled":["configure_provider"],"asset_policy":["confirm_asset_policy"],"platform_restricted":["inspect_platform_restriction"],"login":["resolve_login"]}.get(reason,[])
+                 "image_failed":["inspect_error","reconcile"],"provider_disabled":["configure_provider"],"asset_policy":["confirm_asset_policy"],
+                 "platform_restricted":["inspect_platform_restriction"],"platform_detail_missing":["inspect_platform_restriction"],"login":["resolve_login"]}.get(reason,[])
         if head["status"]=="failed":actions=["inspect_error"]
         result.append(NodeSnapshot.model_validate(head | {"attempts":attempts,"conditional":key not in planned,
             "version":store.version("node",job+"/"+key),"actions":actions}).model_dump())

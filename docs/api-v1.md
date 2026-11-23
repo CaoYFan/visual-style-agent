@@ -11,7 +11,7 @@
 ./agent --data-dir .agent-data-batch worker --forever
 ```
 
-服务输出 URL 和 token 文件位置；token 保存在数据目录的 `api-token`，权限为 0600。所有 GET/POST 请求都需要 `Authorization: Bearer <文件内容>`。不接受 URL token 或 cookie 认证。浏览器跨源须显式指定完整 Origin；预检无需 token，实际请求仍需认证。后端不提供任意文件路径下载。
+服务输出 URL 和 token 文件位置；token 保存在数据目录的 `api-token`，权限为 0600。通用 API 和 `/operator` 使用 `Authorization: Bearer <文件内容>`。业务首页通过同源浏览器请求 `POST /v1/workbench/session` 建立作用域受限的本机会话，使用 HttpOnly、SameSite=Strict cookie。浏览器跨源须显式指定完整 Origin，并使用 Bearer 认证。素材接口校验目录边界及归档哈希。
 
 CLI 同样可查询：`snapshot`、`tasks`、`nodes <run_id>`、`pending`、`events --after 0 --limit 100`、`batch-status <batch_id>`。API 与这些入口复用应用查询服务。旧 create/demo 独立任务在 `standalone_jobs` 展示，继续用原 CLI 操作。
 
@@ -64,6 +64,9 @@ HTTP 200 仅证明基础可访问，不证明平台商品真实或身份正确�
 | GET /workbench、/workbench/runs/{id} | 本机业务工作台的队列和节点投影，以及任务采集进度、图片和 Skill；`images=1` 读取已登记的采集图片目录 |
 | GET /workbench/skills、/workbench/skills/{id}/{sha256} | 已产出 Skill 版本目录与经归档哈希校验的 `SKILL.md` 预览 |
 | GET /workbench/captures/{id}/{sha256} | 任务采集目录中的原有图片，绑定采集回执及文件哈希 |
+| GET /workbench/images | 真实生成效果图和采集原图的相册目录 |
+| POST /workbench/collections | 接收单个天猫商品详情页 `url`，沿用 `Idempotency-Key`。worker 按账号核验后留在原商品页采集，归档种子及同店同品类五款的图片和页面可确认的 SKU/SKC 关联 |
+| POST /workbench/items/{id}/verify、/retry | 天猫明确要求登录或验证码时可打开专用浏览器。账号访问受限时后台停止请求，获得本机恢复回执后续跑原任务 |
 
 节点 `kind` 为 graph/model/tool/check/compile，`status` 为 pending/running/retrying/succeeded/waiting_input/failed/skipped/cancelled。包含 node_key、parent、attempt、attempts、开始/结束/耗时、input_hash、outputs、reason/error、actions、metadata 和 version。Run 绑定 task_id；模型节点 metadata 包含 task/model_id，参考轮/商品信息在相应节点 metadata 中。每轮参考、每次返工和审核修订拥有独立 key。
 
@@ -161,7 +164,7 @@ image_budget 给每次图片操作配置 model_id 和 amount_per_operation，使
 
 ### 本地工作台、选图预览和 V3 提交恢复（2026-11-14）
 
-`./agent --data-dir DATA serve --with-worker --port 8765` 在原 API 同源提供工作台。`--with-worker` 可选，明确开启一个生产执行器；不传则仍由独立 worker 推进。只监听 127.0.0.1；启动不会读取 .env 或自动开启真实服务。首页及 /ui/app.js、/ui/style.css 是不含凭据/任务数据的公开静态壳，Host/Origin 校验和 CSP 仍生效；所有 /v1 数据、图片及写操作继续要求 Bearer。页面凭据只存内存，不进 URL、Cookie、LocalStorage 或 SessionStorage，断开时清除。CLI 仍只返回私有 api-token 文件位置，不返回实际值。
+`./agent --data-dir DATA serve --with-worker --port 8765` 在原 API 同源提供工作台。`--with-worker` 可选，明确开启一个生产执行器；不传则仍由独立 worker 推进。只监听 127.0.0.1，真实采集通过 `VSA_TMALL_LIVE_ENABLED=1` 启用。Host、Origin 校验和 CSP 生效。业务首页会话仅授权工作台数据、素材和仅采集动作。操作工作台继续使用内存中的 Bearer，CLI 显示 token 文件位置。
 
 工作台支持批量链接提交、品牌/状态筛选、节点尝试、Token 额度、待处理事项、学习包审核、上传自己的商品图、独立图片审核/返修/拒绝、取消、原任务查询和明确的 V3 幂等恢复。POST /v1/productions 的 url 可为一个字符串或 1～100 个链接的数组，多链接仍同品牌同范围归组；多链接不能同时指定一个含糊的 target_asset，学习后逐 Run 补图。界面不会将真实链接作为 MOCK 素材运行。所有操作沿用版本/幂等/审核哈希，页面不自动提交接受决定。
 

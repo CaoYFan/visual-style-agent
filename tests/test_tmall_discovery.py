@@ -63,11 +63,13 @@ def test_shared_reference_collection_uses_one_session_and_replays_without_launch
     from visual_style_agent import browser_session
 
     platform,calls,catalog_calls,_=install_discovery(tmp_path,monkeypatch)
+    from visual_style_agent.domain import BrowserPacing
+
     platform.options['shared_collection_session']=True
     sessions=[]
     class Session:
         def __init__(self,options):
-            self.events=[];self.closed=False;self.pacing=SimpleNamespace(cdn_concurrency=2);sessions.append(self)
+            self.events=[];self.closed=False;self.pacing=BrowserPacing();sessions.append(self)
         def __enter__(self):
             self.metrics.data['browser_launches']+=1
             return self
@@ -80,6 +82,7 @@ def test_shared_reference_collection_uses_one_session_and_replays_without_launch
     metrics_path=Path(platform.options['asset_directory'])/'collection-metrics.json'
     metrics=json.loads(metrics_path.read_bytes())
     assert metrics['status']=='completed' and metrics['browser_launches']==metrics['attempts']==1
+    assert metrics['pacing']==BrowserPacing().model_dump()
     assert platform.collect_reference_set()==result and len(sessions)==1
     assert json.loads(metrics_path.read_bytes())==metrics
 
@@ -103,7 +106,8 @@ def test_collection_wait_and_media_limits_do_not_restart_or_charge_navigation(tm
         for _ in range(2):
             session.before_media_request()
             with metrics.media_request():pass
-        assert json.loads((session.account_directory/'activity.json').read_bytes())['ten_minutes']['count']==1
+        activity=json.loads((session.account_directory/'activity.json').read_bytes())
+        assert activity['navigation_times']==[1900] and not activity['other_operation_times']
         for _ in range(3):session.record_navigation_duration(9)
         assert json.loads((session.account_directory/'activity.json').read_bytes())['slow_until']>clock[0]
     assert metrics.data['cdn']['requests']==2 and metrics.data['cdn']['max_concurrency']==1
@@ -155,6 +159,17 @@ def test_sku_tracking_links_merge_by_canonical_product_and_limit_candidates():
     assert 'secret' not in json.dumps(found) and 'skuId' not in json.dumps(found)
 
 
+def test_catalog_titles_and_sales_come_from_card_text_not_image_placeholder():
+    found={};seed=item(100)['source_url']
+    merge_candidates(found,[
+        {'url':'https://detail.tmall.com/item.htm?id=101','title':'商品图片','text':'','card_text':'商品图片\n¥599\n三条纹连帽运动外套\n已售 1.2万','sales_text':'已售 1.2万'},
+        {'url':'https://detail.tmall.com/item.htm?id=102','title':'商品图片','text':'','card_text':'','sales_text':''},
+        {'url':'https://detail.tmall.com/item.htm?id=102','title':'','text':'休闲长裤','card_text':'休闲长裤\n月销 30\n已售 99','sales_text':''}],seed,20)
+    assert found['101']['title']=='三条纹连帽运动外套' and found['101']['sales']=={'count':12000,'basis':'已售 1.2万'}
+    # 同一商品的图片链接先出现时，后续标题链接补齐标题；卡片内多个销量口径不猜测。
+    assert found['102']['title']=='休闲长裤' and 'sales' not in found['102']
+
+
 @pytest.mark.parametrize('value',['https://detail.tmall.com/item.htm?id=101&id=102','https://evil.example/item.htm?id=101',
     'https://user:secret@detail.tmall.com/item.htm?id=101','https://detail.tmall.com:8443/item.htm?id=101','javascript:alert(1)'])
 def test_untrusted_or_ambiguous_catalog_links_never_become_candidates(value):assert candidate_link(value) is None
@@ -176,6 +191,39 @@ def test_wrong_store_brand_category_article_and_image_duplicates_are_excluded(tm
     assert result['canonical_ids']==['100','106','107','108','109','110']
     state=json.loads(Path(result['discovery_manifest']).read_text())
     assert {r['id'] for r in state['rejected']}=={'101','102','103','104','105'}
+
+
+def test_incomplete_candidates_record_which_evidence_was_missing(tmp_path,monkeypatch):
+    rows={str(i):item(i) for i in range(100,109)}
+    platform,_,_,faults=install_discovery(tmp_path,monkeypatch,rows)
+    faults['101']=tmall_browser.ProductEvidenceMissing(('category',))
+    unviewable=NeedsInput('page_unviewable','The product lacks verified evidence: shop_url')
+    unviewable.fields=('shop_url',)
+    faults['102']=unviewable
+    faults['103']=NeedsInput('needs_evidence','Product brand sources disagree')
+    result=platform.collect_reference_set()
+    assert result['canonical_ids']==['100','104','105','106','107','108']
+    state=json.loads(Path(result['discovery_manifest']).read_text())
+    assert [(r['id'],r['reason'],r['missing']) for r in state['rejected']]==[
+        ('101','identity_incomplete',['category']),('102','identity_incomplete',['shop_url']),
+        ('103','identity_incomplete',[])]
+    assert state['rejected'][2]['detail']=='Product brand sources disagree'
+
+
+def test_missing_article_numbers_fall_back_to_shop_and_title_for_dedup(tmp_path,monkeypatch):
+    rows={str(i):item(i) for i in range(100,109)}
+    for ident in ('101','102','103'):del rows[ident]['properties']['货号']
+    rows['102']['title']=rows['101']['title']
+    rows['102']['shop_url']='https://xuezhongfei.tmall.com/category.htm'
+    platform,_,_,_=install_discovery(tmp_path,monkeypatch,rows)
+    result=platform.collect_reference_set()
+    assert result['canonical_ids']==['100','101','103','104','105','106']
+    state=json.loads(Path(result['discovery_manifest']).read_text())
+    assert [(r['id'],r['reason']) for r in state['rejected']]==[('102','Candidate repeats a collected article number or shop listing')]
+    accepted={r['id']:r for r in state['verified']}
+    assert accepted['101']['article_number']=='' and accepted['101']['article_number_source']=='not_provided_by_page'
+    assert accepted['101']['identity_key']=='listing:雪中飞官方旗舰店|https://shop61401266.taobao.com|fixture 羽绒服 101'
+    assert accepted['104']['identity_key']=='article-104' and 'article_number_source' not in accepted['104']
 
 
 def test_budget_pause_keeps_candidates_and_verified_products_then_resumes(tmp_path,monkeypatch):
@@ -246,9 +294,9 @@ def test_fixed_quiet_period_survives_session_restart(tmp_path,monkeypatch):
     monkeypatch.setattr('visual_style_agent.browser_session.time.sleep',sleep)
     with ChromiumSession(config) as session:
         session.navigate(item(100)['source_url'])
-    clock[0]+=110
+    clock[0]+=50
     with ChromiumSession(config) as session:session.navigate(item(101)['source_url'])
-    assert waits==[10] and clock[0]==1120
+    assert waits==[10] and clock[0]==1060
 
 
 def test_click_is_eligible_only_for_the_observed_target_and_checked_point(tmp_path,monkeypatch):
@@ -483,8 +531,8 @@ def test_catalog_checkpoint_rejects_changed_scope_or_unobserved_store_before_bro
     assert error.value.reason=='needs_evidence'
 
 
-@pytest.mark.parametrize('entry,scope',[('frozen_store','brand_category'),('seed_click','brand_category'),('seed_click','same_store')])
-def test_seed_click_entry_reaches_store_through_seed_page_even_with_frozen_store(tmp_path,monkeypatch,entry,scope):
+@pytest.mark.parametrize('entry,scope,shared',[('frozen_store','brand_category',False),('seed_click','brand_category',False),('seed_click','same_store',True)])
+def test_seed_click_entry_reaches_store_through_seed_page_even_with_frozen_store(tmp_path,monkeypatch,entry,scope,shared):
     from test_playwright_collection import snapshot
     from visual_style_agent.storage import canonical
     original=TmallDiscovery.catalog
@@ -521,11 +569,79 @@ def test_seed_click_entry_reaches_store_through_seed_page_even_with_frozen_store
     monkeypatch.setattr(tmall_discovery,'ChromiumSession',Session)
     discovery=TmallDiscovery(platform.options|{'discovery_pages':1,'discovery_entry':entry,'discovery_scope':scope})
     assert discovery.frozen_seed_store(seed)
-    result=original(discovery,seed)
+    result=original(discovery,seed,session=Session(platform.options) if shared else None)
     if entry=='seed_click':
-        assert calls==[seed['source_url']] and len(clicks)==1 and result['seed_store_source']=='live_seed_page'
+        assert calls==([] if shared else [seed['source_url']])
+        assert len(clicks)==1 and result['seed_store_source']=='live_seed_page'
         binding=json.loads(discovery.path.with_suffix('.catalog.json').read_text())['binding']
         assert binding['discovery_entry']=='seed_click'
     else:
         assert seed['source_url'] not in calls and not clicks and result['seed_store_source']=='frozen_capture'
     with pytest.raises(AgentError,match='discovery entry'):TmallDiscovery(platform.options|{'discovery_entry':'other'})
+
+
+class ReverseShuffle:
+    def shuffle(self,rows):rows.reverse()
+
+
+@pytest.mark.parametrize('ranking,expected_calls,expected_bases',[
+    ('comparable',['105','103','107','106','102','108'],['sales']*5),
+    ('mixed',['109','104','102','108','107'],['store_rank']*3+['random']*2),
+    ('short',['105','103','107','109','104','102'],['sales']*2+['store_rank']*3),
+    ('none',['109','108','107','106','105','104'],['random']*5)])
+def test_verified_sales_falls_back_to_store_rank_then_random_without_repeats(tmp_path,monkeypatch,ranking,expected_calls,expected_bases):
+    rows={str(index):item(index) for index in range(100,110)}
+    rows['105']['missing_modules']=['detail_images']
+    platform,calls,_,_=install_discovery(tmp_path,monkeypatch,rows)
+    platform.options.update(discovery_rank='verified_sales',discovery_scope='same_store',media_limit_policy='verified_cap')
+    base_catalog=TmallDiscovery.catalog
+    def catalog(self,seed,*,session=None):
+        result=base_catalog(self,seed,session=session)
+        for row,count in zip(result['candidates'],[0,30,60,10,90,40,50,20,0]):
+            if count and ranking!='none' and (ranking!='short' or count>=50):
+                row['sales']={'count':count,'basis':f'{"已售" if ranking=="mixed" and count==20 else "月销"}{count}'}
+            if ranking in ('mixed','short'):
+                rank={'109':1,'104':2,'102':3}.get(row['id'])
+                if rank:row['store_rank']={'rank':rank,'basis':f'榜单第{rank}名'}
+        result['candidates'],result['candidate_order']=tmall_discovery.tiered_catalog(result['candidates'],ReverseShuffle())
+        return result
+    monkeypatch.setattr(TmallDiscovery,'catalog',catalog)
+    result=platform.collect_reference_set()
+    assert calls==['100',*expected_calls] and len(set(calls))==len(calls)
+    selected=[ident for ident in expected_calls if ident!='105']
+    assert result['canonical_ids']==['100',*selected]
+    state=json.loads(tmall_discovery.discovery_path(platform.options).read_text())
+    assert [row['rank_basis'] for row in state['verified'] if row['id'] in selected]==expected_bases
+    calls.clear()
+    assert platform.collect_reference_set()==result and calls==[]
+
+
+def test_store_rank_labels_are_read_from_catalog_links_and_tiers_never_repeat():
+    found={}
+    tmall_discovery.merge_candidates(found,[
+        {'url':'https://detail.tmall.com/item.htm?id=101','title':'榜单第2名商品','text':''},
+        {'url':'https://detail.tmall.com/item.htm?id=102','title':'','text':'TOP 1\n羊毛大衣'},
+        {'url':'https://detail.tmall.com/item.htm?id=103','title':'衬衫','text':'春季 TOP 9 新款'},
+        {'url':'https://detail.tmall.com/item.htm?id=104','title':'长裤','text':'月销 30'},
+        {'url':'https://detail.tmall.com/item.htm?id=105','title':'榜单第0名商品','text':''},
+        {'url':'https://detail.tmall.com/item.htm?id=101','title':'榜单第2名商品','text':''}],
+        'https://detail.tmall.com/item.htm?id=100',20)
+    assert {ident:row.get('store_rank',{}).get('rank') for ident,row in found.items()}=={
+        '101':2,'102':1,'103':None,'104':None,'105':None}
+    assert found['102']['title']=='羊毛大衣'
+    for _ in range(20):
+        ordered,order=tmall_discovery.tiered_catalog(list(found.values()),tmall_discovery.random.SystemRandom())
+        assert order==tmall_discovery.TIERED_ORDER
+        assert [row['id'] for row in ordered[:3]]==['104','102','101']
+        assert sorted(row['id'] for row in ordered)==sorted(found)
+        assert [row['rank_basis'] for row in ordered]==['sales','store_rank','store_rank','random','random']
+
+
+def test_verified_sales_rejects_catalog_frozen_under_older_ordering_rule(tmp_path,monkeypatch):
+    platform,calls,_,_=install_discovery(tmp_path,monkeypatch)
+    platform.options.update(discovery_rank='verified_sales',discovery_scope='same_store',media_limit_policy='verified_cap')
+    base_catalog=TmallDiscovery.catalog
+    monkeypatch.setattr(TmallDiscovery,'catalog',lambda self,seed,*,session=None:base_catalog(self,seed,session=session)|{
+        'candidate_order':'store_order_unverified'})
+    with pytest.raises(NeedsInput,match='older ordering rule'):platform.collect_reference_set()
+    assert calls==['100']

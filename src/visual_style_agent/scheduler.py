@@ -5,10 +5,11 @@ import time
 import uuid
 from pathlib import Path
 
-from .domain import AgentConfig, AgentError, Batch, BrandTask, LeaseLost, QueuePolicy, Run
+from .domain import AgentConfig, AgentError, Batch, BrandTask, LeaseLost, PLATFORM_ACCESS_PAUSES, PLATFORM_ACCOUNT_PAUSES, QueuePolicy, Run
 from .intake import Intake, freeze_image
 from .storage import Store, canonical, run_lock
 from .relay_images import poll_command
+from .collection_recovery import account_resource, capture_complete, collection_failure, collection_hold, has_recovery_hold, keep_hold, release_hold
 
 
 class Scheduler:
@@ -122,9 +123,15 @@ class Scheduler:
                         self.store.db.execute("UPDATE runs SET status=?,reason=?,owner=NULL,lease_until=NULL WHERE id=?",(status,reason,run["id"]))
                         if job and status!="queued":
                             self.store.db.execute("UPDATE jobs SET status=?,reason=? WHERE id=?",(status,reason,run["id"]))
-                        if reason in {"login","platform_restricted"} and config["platform_options"].get("account_id"):
+                        if reason in PLATFORM_ACCOUNT_PAUSES and config["platform_options"].get("account_id"):
                             self.store.db.execute("INSERT OR REPLACE INTO resource_pauses VALUES(?,?)",(
                                 "account:"+str(config["platform_options"]["account_id"]),reason))
+                        scoped=run | {'config':config}
+                        if collection_failure(self.store,scoped,status,reason):
+                            risk=self.account_risk(account_resource(scoped),config['platform_options']) if (
+                                reason in PLATFORM_ACCESS_PAUSES | {'captcha'} or reason=='login' and config.get('collection_only')) else None
+                            keep_hold(self.store,scoped,risk)
+                        if status=='cancelled' or capture_complete(self.store,run['id']):release_hold(self.store,run['id'])
                         self.store.db.execute("DELETE FROM leases WHERE run_id=? AND token=?",(run["id"],run["token"]))
                         self.store.db.execute("UPDATE node_runs SET status=?,reason=?,ended_at=?,elapsed_ms=NULL WHERE job=? AND status='running'",
                             ("retrying" if status=="queued" else "cancelled" if status=="cancelled" else "waiting_input",reason,now,run["id"]))
@@ -133,15 +140,38 @@ class Scheduler:
                 # A live owner still holds the kernel run lock. Expiry alone cannot authorize replay.
                 if "Another task is running" not in str(error):raise
 
-    def claim(self, owner: str | None=None):
+    def claim(self, owner: str | None=None, *, run_id=None, verification_item=None):
         self.recover()
         owner=owner or uuid.uuid4().hex
         now=time.time()
         with self.store.transaction():
+            self.resume_verified_collections()
             candidates=list(self.store.db.execute("SELECT id FROM runs WHERE status='queued' AND next_run_at<=? ORDER BY priority DESC,created_at,id",(now,)))
             for entry in candidates:
+                if run_id is not None and entry['id']!=run_id:continue
                 run=self.run(entry["id"])
+                if run['config']['platform_options'].get('workbench_live') and verification_item is None:continue
                 keys=self.resources(run)
+                account=next((key for key in keys if key.startswith('account:')),None)
+                blocking=collection_hold(self.store,account) if account else None
+                if blocking and blocking!=run['id']:continue
+                if account and run['config'].get('collection_only'):
+                    from .workbench_verification import in_progress
+                    if in_progress(self.store,run['config']['platform_options'], excluding=verification_item):continue
+                if account and run['config']['platform_adapter']=='visual_style_agent.tmall:TmallPlatform':
+                    risk=self.account_risk(account,run['config']['platform_options'])
+                    if risk.get('status')=='paused' and risk.get('reason') in PLATFORM_ACCOUNT_PAUSES | {'captcha'}:
+                        reason=risk['reason'] if risk['reason']!='captcha' or run['config'].get('collection_only') else 'platform_restricted'
+                        self.store.db.execute("INSERT OR IGNORE INTO resource_pauses VALUES(?,?)",(account,reason))
+                        if blocking:
+                            keep_hold(self.store,run,risk)
+                            self.store.db.execute("UPDATE runs SET status='waiting_input',reason=?,command=NULL WHERE id=?",(reason,run['id']))
+                            self.store.db.execute("UPDATE jobs SET status='waiting_input',reason=? WHERE id=?",(reason,run['id']))
+                        continue
+                if account and self.store.db.execute('''SELECT 1 FROM link_checks c JOIN batch_items i ON i.id=c.item_id
+                    JOIN batches b ON b.id=i.batch_id WHERE c.status='running' AND c.lease_until>?
+                    AND json_extract(b.request,'$.config.collection_only')=1
+                    AND 'account:' || json_extract(b.request,'$.config.platform_options.account_id')=? LIMIT 1''', (now,account)).fetchone():continue
                 if any(self.store.db.execute("SELECT 1 FROM leases WHERE resource=? UNION ALL SELECT 1 FROM resource_pauses WHERE resource=?",(k,k)).fetchone() for k in keys):
                     continue
                 token=run["token"]+1;until=now+self.policy.lease_seconds
@@ -179,6 +209,20 @@ class Scheduler:
                 reason="image_pending" if command else pending[0].get("external_state",{}).get("wait_reason") or "uncertain_external"
                 status="waiting_input"
                 self.store.db.execute("UPDATE jobs SET status=?,reason=? WHERE id=?",(status,reason,ident))
+            collection_failed=collection_failure(self.store,run,status,reason)
+            if collection_failed:
+                risk=self.account_risk(account_resource(run),run['config']['platform_options']) if (
+                    reason in PLATFORM_ACCESS_PAUSES | {'captcha'} or reason=='login' and run['config'].get('collection_only')) else None
+                keep_hold(self.store,run,risk)
+                if status=='failed' or reason not in PLATFORM_ACCOUNT_PAUSES:
+                    failure=reason
+                    reason=reason if reason in {'collection_checkpoint','needs_evidence','platform_timeout','platform_connection','product_unavailable'} else 'collection_failed'
+                    if status=='failed':
+                        self.store.db.execute("""INSERT INTO records VALUES(?,?,?,?) ON CONFLICT(job,kind,key) DO UPDATE SET data=excluded.data""",
+                            (ident,'waiting','current',canonical({'reason':reason,'message':failure})))
+                    status='waiting_input'
+                    self.store.db.execute("UPDATE jobs SET status=?,reason=? WHERE id=?",(status,reason,ident))
+            if status in {'completed','cancelled'} or capture_complete(self.store,ident):release_hold(self.store,ident)
             if reason=="resource_busy":
                 status="queued";next_at=time.time()+1
             elif command:
@@ -186,10 +230,11 @@ class Scheduler:
             elif status=="waiting_input" and reason=="platform_budget":
                 due=(result.get("waiting") or {}).get("retry_at")
                 if type(due) in {int,float} and time.time()<due<=time.time()+3600:status="queued";next_at=due
-            elif status=="waiting_input" and reason in {"model_error","stage_timeout","pi_process_exit","execution_error","platform_timeout","platform_connection"} and retries<retry_policy["max_retries"]:
+            elif not collection_failed and status=="waiting_input" and reason in {"model_error","stage_timeout","pi_process_exit","execution_error","platform_timeout","platform_connection"} and retries<retry_policy["max_retries"]:
                 next_at=time.time()+min(300,retry_policy["retry_delay"]*(2**retries));retries+=1
                 status,reason="queued","retry_backoff"
-            if result.get("reason") in {"login","platform_restricted"}:
+            account_pauses=PLATFORM_ACCOUNT_PAUSES-{'login'} if run['config']['platform_options'].get('workbench_live') else PLATFORM_ACCOUNT_PAUSES
+            if result.get("reason") in account_pauses:
                 for key in self.resources(run):
                     if key.startswith("account:"):
                         self.store.db.execute("INSERT OR REPLACE INTO resource_pauses VALUES(?,?)",(key,result["reason"]))
@@ -208,16 +253,112 @@ class Scheduler:
             if run["status"]!="queued":raise AgentError("Priority can only change for queued runs")
             self.store.db.execute("UPDATE runs SET priority=? WHERE id=?",(value,ident))
 
+    def account_risk(self, resource: str, options=None):
+        from .browser_session import account_store
+        path=account_store({"session_directory":str(self.store.root/"platform-sessions")} | (options or {}) |
+            {"account_id":resource.removeprefix("account:")})/"risk.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
     def unblock(self, resource: str):
         with self.store.transaction():
+            if collection_hold(self.store,resource):
+                raise AgentError('Authorize retry or skip of the interrupted collection before releasing its account queue')
             pause=self.store.db.execute("SELECT reason FROM resource_pauses WHERE resource=?",(resource,)).fetchone()
-            if pause and pause[0]=="platform_restricted":
-                from .browser_session import account_store
-                path=account_store({"account_id":resource.removeprefix("account:"),"session_directory":str(self.store.root/"platform-sessions")})/"risk.json"
-                state=json.loads(path.read_text()) if path.exists() else {}
-                if state.get("status")!="active" or state.get("access_verified") is not True:
+            cancelled=self.store.get(resource,'collection_recovery','cancelled_pause')
+            run=self.run(cancelled['run_id']) if cancelled else None
+            original_restriction=run and self.store.get(run['id'],'collection_recovery','restriction')
+            if pause and (pause[0] in PLATFORM_ACCESS_PAUSES | {'captcha'} or original_restriction):
+                state=self.account_risk(resource,run['config']['platform_options'] if run else None)
+                if state.get("status")!="active" or state.get("access_verified") is not True or (
+                    run and (not state.get('verification_url') or not self.matches_restriction(run['id'],state))):
                     raise AgentError("Platform access remains paused; verify the original product details before unblocking")
+            if pause and pause[0]=='login' and run and not original_restriction and not self.collection_login_verified(run):
+                raise AgentError('Platform login remains paused; verify the dedicated browser session before unblocking')
             self.store.db.execute("DELETE FROM resource_pauses WHERE resource=?",(resource,))
+            self.store.db.execute("DELETE FROM records WHERE job=? AND kind='collection_recovery' AND key='cancelled_pause'",(resource,))
+
+    def matches_restriction(self,ident,risk):
+        requirement=self.store.get(ident,'collection_recovery','restriction')
+        if not requirement:return True
+        verified_at=risk.get('verified_at')
+        detected_at=requirement['detected_at']
+        return risk.get('verification_url')==requirement['verification_url'] and isinstance(verified_at,(int,float)) and (
+            not isinstance(detected_at,(int,float)) or verified_at>=detected_at)
+
+    def collection_login_verified(self,run):
+        from .browser_session import session_status
+        state=session_status({'session_directory':str(self.store.root/'platform-sessions')} | run['config']['platform_options'])
+        return state['status']=='authenticated' and not state['verification_required']
+
+    def collection_session_recovered(self,resource,options):
+        from .browser_session import session_status
+        risk=self.account_risk(resource,options)
+        pause=self.store.db.execute('SELECT reason FROM resource_pauses WHERE resource=?',(resource,)).fetchone()
+        return (risk.get('status')!='paused'
+            and (not pause or pause[0] not in PLATFORM_ACCESS_PAUSES | {'captcha'} or (
+                risk.get('status')=='active' and risk.get('access_verified') is True and bool(risk.get('verification_url'))))
+            and not session_status(options)['verification_required'])
+
+    def resume_verified_collections(self):
+        holds=self.store.db.execute('''SELECT h.resource,h.run_id FROM collection_holds h JOIN runs r ON r.id=h.run_id
+            WHERE r.status='waiting_input' AND r.reason IN ('login','captcha','platform_restricted','platform_detail_missing')
+            AND json_extract(r.config,'$.collection_only')=1''').fetchall()
+        for hold in holds:
+            run=self.run(hold['run_id'])
+            options=run['config']['platform_options']
+            if options.get('workbench_live'):continue
+            from .workbench_verification import in_progress
+            if in_progress(self.store,options):continue
+            if (self.collection_session_recovered(hold['resource'],options)
+                and 'retry_collection' in (self.collection_recovery_actions(run) or [])):
+                from .links import requeue_collection_links
+                self.recover_collection(run['id'],'retry')
+                requeue_collection_links(self.store,options['account_id'])
+
+    def collection_recovery_actions(self,run):
+        resource=account_resource(run)
+        if not resource or not has_recovery_hold(self.store,run) or run['status'] not in {'waiting_input','failed'}:
+            return None
+        options=run['config']['platform_options']
+        risk=self.account_risk(resource,options)
+        pause=self.store.db.execute('SELECT reason FROM resource_pauses WHERE resource=?',(resource,)).fetchone()
+        reason=pause[0] if pause else run['reason']
+        if risk.get('status')=='paused' or (reason in PLATFORM_ACCESS_PAUSES | {'captcha'} and
+            (risk.get('status')!='active' or risk.get('access_verified') is not True or not risk.get('verification_url'))):
+            return ['inspect_platform_restriction']
+        if reason in PLATFORM_ACCESS_PAUSES | {'captcha'} and not self.matches_restriction(run['id'],risk):
+            return ['inspect_platform_restriction']
+        if reason=='login' and (not self.collection_login_verified(run) or not self.matches_restriction(run['id'],risk)):
+            return ['inspect_platform_restriction']
+        return (['restart_collection'] if run['reason']=='collection_checkpoint' else ['retry_collection'])+['skip_collection']
+
+    def recover_collection(self,ident,action):
+        labels={'retry':'retry_collection','restart':'restart_collection','skip':'skip_collection'}
+        with self.store.transaction():
+            run=self.run(ident);resource=account_resource(run)
+            actions=self.collection_recovery_actions(run) or []
+            if not isinstance(action,str) or action not in labels or labels[action] not in actions:
+                raise AgentError('Collection recovery is unavailable; verify the original product access or reload the task state')
+            self.store.db.execute("INSERT INTO events(job,stage,type,data) VALUES(?,?,?,?)",(
+                ident,'queue','collection_recovery_authorized',canonical({'action':action,'prior_reason':run['reason']})))
+            self.store.db.execute('DELETE FROM resource_pauses WHERE resource=?',(resource,))
+            if action=='skip':
+                self.store.db.execute("UPDATE runs SET status='cancelled',reason='collection_skipped',command=NULL WHERE id=?",(ident,))
+                self.store.db.execute("UPDATE jobs SET status='cancelled',reason='collection_skipped' WHERE id=?",(ident,))
+                release_hold(self.store,ident)
+            else:
+                prior=self.store.get(ident,'collection_recovery','attempt',{})
+                requires_checkpoint = action=='retry'
+                if requires_checkpoint and run['config'].get('collection_only'):
+                    from .collection_recovery import attempt_options
+                    directory = Path(attempt_options(self.store, ident, self.store.root/'jobs'/ident/'assets')['asset_directory'])
+                    requires_checkpoint = (directory/'.reference-set-seed.json').is_file()
+                attempt={'require_checkpoint':requires_checkpoint,'fresh_id':uuid.uuid4().hex if action=='restart' else prior.get('fresh_id')}
+                self.store.db.execute("""INSERT INTO records VALUES(?,?,?,?) ON CONFLICT(job,kind,key) DO UPDATE SET data=excluded.data""",
+                    (ident,'collection_recovery','attempt',canonical(attempt)))
+                self.store.db.execute("UPDATE runs SET status='queued',reason=NULL,next_run_at=0,command=? WHERE id=?",
+                    (canonical({'kind':'resume','payload':{}}),ident))
+        return self.run(ident)
 
     def increase_budget(self, scope: str, ident: str, limits: dict):
         with self.store.transaction():
@@ -234,6 +375,9 @@ class Scheduler:
         command={"kind":kind,"payload":payload}
         with self.store.transaction():
             run=self.run(ident)
+            resource=account_resource(run)
+            if resource and collection_hold(self.store,resource)==ident:
+                raise AgentError('Use explicit collection recovery to retry or skip this task')
             if run["command"] and all(run["command"].get(k)==v for k,v in command.items()):return run
             if kind=="resume" and run["status"]=="queued":return run
             if run["status"] in {"running","cancelling","queued"}:
@@ -257,7 +401,7 @@ class Scheduler:
             elif kind=="resume":
                 if status!="waiting_input":raise AgentError("Only a waiting run can resume")
                 legacy_learning=reason=='learning_review' and run['config'].get('learning_only') and not self.store.get(ident,'waiting','current',{}).get('review_id')
-                if reason not in {"model_error","stage_timeout","pi_process_exit","execution_error","login","platform_restricted","budget_exceeded","platform_budget","platform_timeout","platform_connection"} and not legacy_learning:
+                if reason not in PLATFORM_ACCOUNT_PAUSES | {"model_error","stage_timeout","pi_process_exit","execution_error","budget_exceeded","platform_budget","platform_timeout","platform_connection"} and not legacy_learning:
                     raise AgentError("Supply the required input, references or reconciliation before resuming")
                 if reason=="budget_exceeded":
                     config=AgentConfig.model_validate(run["config"])
@@ -321,8 +465,18 @@ class Scheduler:
     def cancel(self, ident: str):
         with self.store.transaction():
             run=self.run(ident)
-            if run["status"] in {"completed","cancelled","failed"}:return run
+            resource=account_resource(run)
+            held=has_recovery_hold(self.store,run)
+            if run["status"] in {"completed","cancelled"} or run['status']=='failed' and not held:return run
             status="cancelling" if run["owner"] else "cancelled"
+            if held and status=='cancelled':
+                if run['reason'] in PLATFORM_ACCOUNT_PAUSES:
+                    self.store.db.execute("INSERT OR IGNORE INTO resource_pauses VALUES(?,?)",(resource,run['reason']))
+                pause=self.store.db.execute('SELECT reason FROM resource_pauses WHERE resource=?',(resource,)).fetchone()
+                if pause and pause[0] in PLATFORM_ACCOUNT_PAUSES:
+                    self.store.db.execute("""INSERT INTO records VALUES(?,?,?,?) ON CONFLICT(job,kind,key) DO UPDATE SET data=excluded.data""",
+                        (resource,'collection_recovery','cancelled_pause',canonical({'run_id':ident})))
+                release_hold(self.store,ident)
             self.store.db.execute("UPDATE runs SET status=?,reason='user_cancelled',command=NULL WHERE id=?",(status,ident))
             self.store.db.execute("INSERT OR IGNORE INTO records VALUES(?,?,?,?)",(ident,"control","cancel",canonical({"requested":True})))
             job=self.store.db.execute("SELECT status FROM jobs WHERE id=?",(ident,)).fetchone()

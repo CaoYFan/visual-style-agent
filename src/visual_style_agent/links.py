@@ -11,11 +11,12 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import ExitStack
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, quote
 
-from .domain import AgentError, BatchItem, BatchSubmission, LinkVerdict
+from .domain import AgentError, BatchItem, BatchSubmission, LinkVerdict, NeedsInput, PLATFORM_ACCESS_PAUSES, PLATFORM_ACCOUNT_PAUSES
 from .intake import Intake, canonical_url, normalized
 from .storage import Store, canonical, digest
 
@@ -152,6 +153,21 @@ def isolated_probe(url: str, tmall_options: dict | None=None):
     except subprocess.TimeoutExpired:return {"status":"error","reason":"validation_timeout","identity":{}}
 
 
+_BUILTIN_LINK_VALIDATOR=isolated_probe
+
+
+def requeue_collection_links(store, account):
+    items=store.db.execute('''SELECT i.id FROM batch_items i JOIN batches b ON b.id=i.batch_id
+        JOIN link_checks c ON c.item_id=i.id
+        WHERE json_extract(b.request,'$.config.collection_only')=1
+        AND json_extract(b.request,'$.config.platform_options.account_id')=?
+        AND i.batch_id NOT GLOB 'collection-*' AND i.status='needs_identity' AND c.status='needs_input'
+        AND i.reason IN ('login','captcha','platform_restricted','platform_detail_missing')''', (account,)).fetchall()
+    store.db.executemany("UPDATE link_checks SET status='pending',owner=NULL,lease_until=NULL,result=NULL WHERE item_id=?",items)
+    store.db.executemany("UPDATE batch_items SET status='validating',reason=NULL WHERE id=?",items)
+    return {row[0] for row in items}
+
+
 class Ingress:
     """Public input boundary. Intake remains the deterministic grouping implementation."""
     def __init__(self, store: Store):self.store=store;self.intake=Intake(store)
@@ -252,26 +268,76 @@ class Ingress:
 class LinkWorker:
     def __init__(self, root: Path, validator=isolated_probe):
         self.store=Store(root);self.validator=validator;self.owner=uuid.uuid4().hex
+        self.next_session_check=0
 
     def close(self):self.store.close()
 
-    def once(self, mock_only: bool=False):
+    def once(self, mock_only: bool=False, *, collection_worker=None):
+        with ExitStack() as browser:
+            return self._once(mock_only,collection_worker,browser)
+
+    def _once(self, mock_only, collection_worker, browser):
+        from .workbench_verification import KIND, account_key, continue_queued_collection, in_progress, reserve, save
+
+        integrated=collection_worker is not None
+        if integrated and self.validator is _BUILTIN_LINK_VALIDATOR:
+            from .workbench_collection import check_one
+            selected,result=check_one(self,collection_worker)
+            if selected:return result
+        if not mock_only and time.monotonic()>=self.next_session_check:
+            self.next_session_check=time.monotonic()+2
+            self.resume_verified_links()
         with self.store.transaction():
             if self.store.db.execute("SELECT COUNT(*) FROM link_checks WHERE status='running' AND lease_until>?",(time.time(),)).fetchone()[0]>=4:return None
-            row=self.store.db.execute("""SELECT c.*,i.data,i.batch_id,i.evidence FROM link_checks c JOIN batch_items i ON i.id=c.item_id
-                WHERE ((c.status='pending' AND COALESCE(json_extract(c.result,'$.retry_at'),0)<=?) OR (c.status='running' AND c.lease_until<?))
-                AND (?=0 OR json_extract(i.data,'$.value') LIKE 'mock://%') ORDER BY c.created_at,i.position LIMIT 1""",(time.time(),time.time(),int(mock_only))).fetchone()
+            row=self.store.db.execute("""WITH collection_links AS (
+                SELECT c.item_id,c.status,c.lease_until,c.created_at,i.position,
+                    'account:' || json_extract(b.request,'$.config.platform_options.account_id') AS resource
+                FROM link_checks c JOIN batch_items i ON i.id=c.item_id JOIN batches b ON b.id=i.batch_id
+                WHERE json_extract(b.request,'$.config.collection_only')=1
+                AND c.status IN ('pending','running')
+            ) SELECT c.*,i.data,i.batch_id,i.evidence FROM link_checks c JOIN batch_items i ON i.id=c.item_id
+                JOIN batches b ON b.id=i.batch_id
+                LEFT JOIN collection_links own ON own.item_id=c.item_id
+                WHERE (own.item_id IS NULL OR i.batch_id NOT GLOB 'collection-*')
+                AND ((c.status='pending' AND COALESCE(json_extract(c.result,'$.retry_at'),0)<=?) OR (c.status='running' AND c.lease_until<?))
+                AND NOT EXISTS (SELECT 1 FROM collection_holds h
+                    WHERE h.resource='account:' || json_extract(b.request,'$.config.platform_options.account_id'))
+                AND NOT EXISTS (SELECT 1 FROM resource_pauses p WHERE p.resource=own.resource)
+                AND NOT EXISTS (SELECT 1 FROM leases l WHERE l.resource=own.resource AND l.expires_at>?)
+                AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.status IN ('queued','running','cancelling')
+                    AND json_extract(r.config,'$.collection_only')=1
+                    AND 'account:' || json_extract(r.config,'$.platform_options.account_id')=own.resource)
+                AND NOT EXISTS (SELECT 1 FROM collection_links previous WHERE previous.resource=own.resource
+                    AND previous.item_id<>c.item_id AND (previous.status='running' AND previous.lease_until>?
+                        OR (previous.created_at,previous.position,previous.item_id)<(c.created_at,i.position,c.item_id)))
+                AND (?=0 OR json_extract(i.data,'$.value') LIKE 'mock://%')
+                AND (?=0 OR (own.resource IS NOT NULL AND COALESCE(json_extract(b.request,
+                    '$.config.platform_options.collection_dataset_version'),0)=1)=?)
+                ORDER BY c.created_at,i.position,c.item_id LIMIT 1""",
+                (time.time(),time.time(),time.time(),time.time(),int(mock_only),int(self.validator is _BUILTIN_LINK_VALIDATOR),int(integrated))).fetchone()
             if not row:return None
             token=row["token"]+1;started=time.time()
             submission=json.loads(self.store.db.execute("SELECT request FROM batches WHERE id=?",(row["batch_id"],)).fetchone()[0])
+            options=submission['config']['platform_options']
+            attempt=None
+            if integrated:
+                if in_progress(self.store,options):return None
+                attempt=reserve(self.store,options,row['item_id'],automatic=True)
+                def release():
+                    with self.store.transaction():
+                        resource=account_key(options)
+                        current=self.store.get(resource,KIND,'current',{})
+                        if current.get('id')==attempt['id']:
+                            self.store.db.execute('DELETE FROM records WHERE job=? AND kind=? AND key=?',(resource,KIND,'current'))
+                browser.callback(release)
             lease_seconds=90 if submission["config"]["platform_adapter"]=="visual_style_agent.tmall:TmallPlatform" else 15
             self.store.db.execute("UPDATE link_checks SET status='running',owner=?,token=?,lease_until=?,attempts=attempts+1,started_at=? WHERE item_id=?",
                                  (self.owner,token,started+lease_seconds,started,row["item_id"]))
         item=json.loads(row["data"])
-        submission=json.loads(self.store.db.execute("SELECT request FROM batches WHERE id=?",(row["batch_id"],)).fetchone()[0])
         config=submission['config'];v2=config.get('production_workflow_version')==2
+        collection_only=config.get('collection_only')
         adapter=config['platform_adapter']
-        refused=None
+        refused=None;session=None;ident=None
         if v2 and config['execution']=='mock' and urlsplit(item['value']).scheme!='mock':refused='unsupported_platform'
         elif v2 and config['execution']!='mock' and adapter!='visual_style_agent.frozen_platform:FrozenPlatform':
             from .tmall import product_link
@@ -288,18 +354,33 @@ class LinkWorker:
             elif self.validator is isolated_probe and submission["config"]["platform_adapter"]=="visual_style_agent.tmall:TmallPlatform":
                 account=submission["config"]["platform_options"].get("account_id")
                 paused=account and self.store.db.execute("SELECT reason FROM resource_pauses WHERE resource=?",("account:"+str(account),)).fetchone()
+                held=account and self.store.db.execute("SELECT 1 FROM collection_holds WHERE resource=?",("account:"+str(account),)).fetchone()
                 options={'session_directory':str(self.store.root/'platform-sessions')} | submission['config']['platform_options']
-                reason=paused[0] if paused else None
-                if v2 and not reason and not options.get('capture_manifest'):
+                reason='resource_busy' if held else paused[0] if paused else None
+                if (v2 or account) and not reason and not options.get('capture_manifest'):
                     from .browser_session import session_status
                     observed=session_status(options)
-                    if observed['status']!='authenticated':reason=observed.get('reason') or 'login'
-                result={'status':'needs_input','reason':reason,'identity':{}} if reason else isolated_probe(item['value'],options)
+                    if (observed.get('restricted_until') or 0)>time.time():
+                        reason='platform_restricted'
+                    elif observed.get('reason') in (PLATFORM_ACCOUNT_PAUSES if collection_only else PLATFORM_ACCESS_PAUSES) or (
+                        v2 and observed['status']!='authenticated'):
+                        reason=observed.get('reason') or 'login'
+                if collection_only:options['collection_auth_check']=True
+                if reason:result={'status':'needs_input','reason':reason,'identity':{}}
+                elif integrated:
+                    from .browser_session import ChromiumSession
+                    from .tmall import TmallPlatform
+                    session=browser.enter_context(ChromiumSession(options))
+                    result=TmallPlatform(options).validate_url(item['value'],session=session)
+                else:result=isolated_probe(item['value'],options)
             else:result=self.validator(item["value"])
+        except NeedsInput as error:
+            result={'status':'needs_input','reason':error.reason,'identity':{}}
+            if error.retry_at is not None:result['retry_at']=error.retry_at
         except Exception as error:result={"status":"error","reason":type(error).__name__,"identity":{}}
         try:result=LinkVerdict.model_validate(result).model_dump(exclude_none=True)
         except ValueError:result={"status":"error","reason":"invalid_validator_result","identity":{}}
-        if v2 and (result['reason']=='needs_evidence' or result['status']=='valid' and config['execution']!='mock' and
+        if (v2 or collection_only) and (result['reason']=='needs_evidence' or result['status']=='valid' and config['execution']!='mock' and
             not all(result.get('identity',{}).get(key) for key in ('brand','category','product_id'))):
             result={'status':'error','reason':'page_unviewable','identity':{}}
         result=result | {"elapsed_ms":round((time.time()-started)*1000,2)}
@@ -322,7 +403,7 @@ class LinkWorker:
             if current["owner"]!=self.owner or current["token"]!=token or current["lease_until"]<time.time():return None
             self.store.db.execute("UPDATE link_checks SET status=?,finished_at=?,result=?,owner=NULL,lease_until=NULL WHERE item_id=?",
                                  ("pending" if deferred else result["status"],time.time(),canonical(result),row["item_id"]))
-            if result.get("reason") in {"login","platform_restricted"} and submission["config"]["platform_options"].get("account_id"):
+            if result.get("reason") in PLATFORM_ACCOUNT_PAUSES and submission["config"]["platform_options"].get("account_id"):
                 self.store.db.execute("INSERT OR REPLACE INTO resource_pauses VALUES(?,?)",("account:"+str(submission["config"]["platform_options"]["account_id"]),result["reason"]))
             if result["status"]=="valid":
                 for key,value in result.get("identity",{}).items():
@@ -333,15 +414,60 @@ class LinkWorker:
                 if result.get("identity"):evidence.append({"source":{'visual_style_agent.tmall:TmallPlatform':'tmall_platform','visual_style_agent.frozen_platform:FrozenPlatform':'frozen_collection'}.get(submission['config']['platform_adapter'],'page_jsonld'),"value":result["identity"]})
                 Intake(self.store).group(row["item_id"],row["batch_id"],item,evidence,submission)
                 Ingress(self.store).release_local(row["batch_id"],submission)
+                if integrated:
+                    grouped=self.store.db.execute('SELECT run_id,status FROM batch_items WHERE id=?',(row['item_id'],)).fetchone()
+                    if grouped['status']=='grouped':ident=grouped['run_id']
             elif deferred:
                 self.store.db.execute("UPDATE batch_items SET status='validating',reason=? WHERE id=?",(result["reason"],row["item_id"]))
             else:
                 self.store.db.execute("UPDATE batch_items SET status=?,reason=? WHERE id=?",
-                    ("invalid" if result["status"]=="invalid" or v2 and result['status']=='error' else "needs_identity",result.get("reason"),row["item_id"]))
+                    ("invalid" if result["status"]=="invalid" or (v2 or collection_only) and result['status']=='error' else "needs_identity",result.get("reason"),row["item_id"]))
         if v2:
             from .notify_desktop import notify_links
             notify_links(self.store,row['batch_id'],config['execution'])
+        if ident and session is not None:
+            try:
+                finished=continue_queued_collection(collection_worker,options,attempt,session,ident)
+                if finished is not None:return finished
+            except NeedsInput as error:
+                if error.reason not in PLATFORM_ACCOUNT_PAUSES | {'platform_connection'}:raise
+                return collection_worker.scheduler.run(ident)
         return {"item_id":row["item_id"],**result}
+
+    def resume_verified_links(self):
+        from .browser_session import account_store, session_status
+        from .scheduler import Scheduler
+        from .workbench_verification import in_progress
+        rows=self.store.db.execute('''SELECT DISTINCT json_extract(b.request,'$.config.platform_options') AS options, p.reason
+            FROM batch_items i JOIN batches b ON b.id=i.batch_id
+            JOIN resource_pauses p ON p.resource='account:' || json_extract(b.request,'$.config.platform_options.account_id')
+            WHERE json_extract(b.request,'$.config.collection_only')=1 AND i.batch_id NOT GLOB 'collection-*' AND i.status IN ('validating','needs_identity')''').fetchall()
+        for row in rows:
+            options=json.loads(row['options'])
+            if in_progress(self.store,options):continue
+            resource='account:'+options['account_id']
+            path=account_store(options)/'risk.json'
+            risk=json.loads(path.read_bytes()) if path.is_file() else {}
+            if risk.get('status')=='paused':
+                if risk.get('reason') in PLATFORM_ACCESS_PAUSES | {'captcha'} and row['reason']=='login':
+                    with self.store.transaction():
+                        self.store.db.execute('UPDATE resource_pauses SET reason=? WHERE resource=? AND reason=\'login\'',
+                            (risk['reason'],resource))
+                continue
+            if row['reason'] in PLATFORM_ACCESS_PAUSES | {'captcha'} and (
+                risk.get('status')!='active' or risk.get('access_verified') is not True):continue
+            state=session_status(options)
+            if state['verification_required']:continue
+            scheduler=Scheduler(self.store.root)
+            try:
+                with scheduler.store.transaction():
+                    if not scheduler.collection_session_recovered(resource, options):continue
+                    scheduler.unblock(resource)
+                    requeue_collection_links(scheduler.store, options['account_id'])
+            except AgentError:
+                # A running collection's hold takes precedence over link validation.
+                continue
+            finally:scheduler.close()
 
     def drain(self, mock_only=False, limit=200):
         results=[]

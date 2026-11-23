@@ -23,7 +23,7 @@ from visual_style_agent.domain import AgentConfig,AgentError
 from visual_style_agent.links import Ingress
 from visual_style_agent.model_audit import reconcile
 from visual_style_agent.model_budget import ModelLedger
-from visual_style_agent.production import production_request
+from visual_style_agent.production import TMALL_REFERENCE_COUNT,TMALL_REFERENCE_OPTIONS,production_request
 from visual_style_agent.scheduler import Scheduler
 from visual_style_agent.skill_standard import validate_skill
 from visual_style_agent.storage import digest,file_hash,write_json
@@ -208,9 +208,8 @@ def collection_stage(args,config,root,ident):
     def guard():
         if time.monotonic()>=deadline:raise NeedsInput('platform_timeout','采集阶段超过验收时间上限。')
     assets=root/'assets'
-    options=config.platform_options|{'seed_url':product_link(args.seed)['canonical_url'],'source_mode':'browser',
-        'asset_directory':str(assets),'shared_collection_session':True,'collection_guard':guard,
-        'media_scope':'full','discovery_count':6,'discovery_scope':'same_store','discovery_pages':2,'discovery_rank':'observed_sales','discovery_entry':'seed_click'}
+    options=config.platform_options|TMALL_REFERENCE_OPTIONS|{'seed_url':product_link(args.seed)['canonical_url'],'source_mode':'browser',
+        'asset_directory':str(assets),'shared_collection_session':True,'collection_guard':guard,'discovery_count':TMALL_REFERENCE_COUNT}
     try:
         state=session_status(options)
         if state['status']!='authenticated':
@@ -218,7 +217,7 @@ def collection_stage(args,config,root,ident):
         collector=TmallPlatform(options)
         products=[collector.collect_measured_seed()] if stage=='seed' else collector.collect_reference_set()['products']
         report['products']=[{'id':row['id'],'source_url':row['source_url'],'sha256':row['sha256']} for row in products]
-        checks['product_count']=len(products)==(1 if stage=='seed' else 7)
+        checks['product_count']=len(products)==(1 if stage=='seed' else TMALL_REFERENCE_COUNT+1)
         checks['distinct_products']=len({row['source_url'] for row in products})==len({row['sha256'] for row in products})==len(products)
         checks['seed_identity']=bool(products) and products[0]['source_url']==options['seed_url']
         completed=True
@@ -232,6 +231,7 @@ def collection_stage(args,config,root,ident):
         collection={};report['m2']=m2_report({},mock=False,scope=stage)
         report.setdefault('error','采集证据缺失或损坏。')
     report['collection']=collection
+    if stage=='references':checks['collection_within_30_minutes']=within_collection_target(collection)
     events=collection.get('risk_events',[])
     checks['no_account_limit_wait']=bool(collection) and not collection.get('budget_waits') and not any(
         row.get('reason')=='platform_budget' for row in collection.get('interruptions',[]))
@@ -249,6 +249,11 @@ def collection_stage(args,config,root,ident):
     if 'error' in report:notify(report['error'])
     notify(f'验收报告 {path}')
     return 0 if report['passed'] else 1
+
+
+def within_collection_target(collection):
+    elapsed=collection.get('wall_seconds')
+    return collection.get('status')=='completed' and type(elapsed) in (int,float) and 0<=elapsed<=1800
 
 
 QUALITY_CHECKS={
@@ -393,7 +398,7 @@ def main(argv=None):
         report['protocol_retries']={'count':attempts,'model_calls':len(details),'ratio':rate}
         checks['protocol_retry_ratio']=None if mock else rate is not None and rate<=.10
         products=queue.store.records(job,'products')
-        checks['collection_product_count']=len(products) in (6,7)
+        checks['collection_product_count']=len(products)==request['config']['reference_count']+1
         checks['apparel_scope']=None if mock else bool(products) and all(
             re.search(r'服|衣|裤|裙|衫|西装|背心|套装|马甲|夹克|冲锋|风衣|大衣',row['category'])
             and not re.search(r'被套|家纺|鞋|帽类|斜挎包|床品',row['category']) for row in products)

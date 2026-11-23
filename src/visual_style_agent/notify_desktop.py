@@ -44,7 +44,7 @@ def desktop_notice(ident,event,*,execution,occurrence='',details=(),run=False):
     details_html=''.join(f'<li>{escape(line)}</li>' for line in details)
     port=os.environ.get('VSA_WORKBENCH_PORT','8765')
     if not re.fullmatch(r'[0-9]{1,5}',port) or not 1<=int(port)<=65535:port='8765'
-    href=f'http://127.0.0.1:{port}/operator'+('?' + urlencode({'run':ident}) if run else '')
+    href=f'http://127.0.0.1:{port}/'+('?' + urlencode({'run':ident}) if run else '')
     document=(f'<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
         f'<meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="refresh" content="5">'
         f'<meta name="referrer" content="no-referrer"><title>{title}</title>'

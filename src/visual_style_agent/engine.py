@@ -112,6 +112,7 @@ class Agent:
                target: str | None=None, brief: str="", demo_target: bool=False, job_id: str | None=None,
                skill_archive: str | None=None, skill_hash: str | None=None,
                managed: bool=False, request_extra: dict | None=None):
+        if config.collection_only:raise AgentError('Use the collection queue to create a collection-only task')
         if config.execution=='custom' and config.learning_only and config.learning_images and config.text_model and config.learning_compilation_version is None:
             config=config.model_copy(update={'learning_compilation_version':1})
         if mode not in {"product_art","detail_page","concept_design"}:
@@ -218,7 +219,7 @@ class Agent:
             for product in products:
                 if product['is_mock']!=(config.execution=='mock') or file_hash(Path(product['asset']))!=product['sha256']:raise AgentError('Collected set provenance changed')
                 self.store.put(job,'products',product['id'],product)
-            manifest=tools.directory/'assets'/'reference-set.json'
+            manifest=tools.collection_directory/'reference-set.json'
             self.store.put(job,'reference_sets','complete',{'manifest':str(manifest),'sha256':file_hash(manifest),'product_ids':[p['id'] for p in products]})
             from .learning_forecast import ensure_forecast
             ensure_forecast(self.store,job,config)

@@ -231,6 +231,21 @@ def test_production_preflight_redacts_secrets_and_rejects_live_start_before_plat
     with pytest.raises(AgentError,match='mock://'):production_request('https://detail.tmall.com/item.htm?id=975520433749',AgentConfig())
 
 
+def test_new_tmall_browser_production_freezes_six_products_and_capped_media(monkeypatch):
+    from visual_style_agent.domain import BrowserPacing
+
+    monkeypatch.setattr('visual_style_agent.production.production_preflight',lambda config:{'ready':True})
+    config=AgentConfig(execution='custom',production_workflow_version=2,reference_count=6,max_learning_products=7,
+        provider_module='tests/fixtures/fake-provider.mjs',image_adapter='disabled',
+        platform_adapter='visual_style_agent.tmall:TmallPlatform',platform_options={'max_images':120})
+    frozen=production_request('https://detail.tmall.com/item.htm?id=975520433749',config)['config']
+    assert frozen['reference_count']==5
+    options=frozen['platform_options']
+    assert options=={'media_scope':'full','max_images':60,'media_limit_policy':'verified_cap','discovery_scope':'same_store',
+        'discovery_pages':2,'discovery_rank':'verified_sales','discovery_entry':'seed_click','pacing':BrowserPacing().model_dump()}
+    assert config.reference_count==6 and config.platform_options=={'max_images':120}
+
+
 def test_image_fee_reservation_and_async_usage_settle_once_without_extra_submission(tmp_path,monkeypatch):
     from test_async_images import FakeRelay,png
     from visual_style_agent.adapters import Tools

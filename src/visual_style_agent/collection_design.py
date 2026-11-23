@@ -72,6 +72,8 @@ def freeze_collection(product):
         raise AgentError('Occurrences must cover every collected asset')
     if any(r['order_evidence']=='network_fallback' for r in rows):
         issues.append('Network-only media has no confirmed DOM display position.')
+    if data.get('excluded_by_image_cap') or data.get('dom_image_limit_reached'):
+        issues.append('Collection was intentionally capped; later page images are not included in this snapshot.')
     snapshot={'version':VERSION,'product':{k:product[k] for k in ('id','source_url','brand','category','is_mock')},
         'inputs':inputs,'assets':assets,'occurrences':rows,'order_basis':basis,'uncertain':issues,
         'color_option_coverage':'unknown: observed colors are not a verified sale SKC list'}

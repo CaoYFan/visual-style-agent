@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import threading
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -36,6 +37,7 @@ class APIServer(ThreadingHTTPServer):
     def __init__(self, root: Path, host="127.0.0.1", port=8765, token: str | None=None, origins=(), validator=isolated_probe, with_worker=False):
         if host!="127.0.0.1":raise AgentError("The local API only binds to 127.0.0.1")
         self.root=root.resolve();self.token=token or api_token(self.root)
+        self.workbench_session=secrets.token_urlsafe(32)
         self.origins=set(origins)
         if any(urlsplit(o).scheme not in {"http","https"} or not urlsplit(o).hostname or o=="*" for o in origins):
             raise AgentError("Explicit HTTP frontend origins are required")
@@ -47,7 +49,7 @@ class APIServer(ThreadingHTTPServer):
         if with_worker:
             def produce():
                 from .worker import Worker
-                worker=Worker(self.root)
+                worker=Worker(self.root,collection_links=validator is isolated_probe)
                 try:
                     while not self.stop_workers.is_set():
                         worker.once()
@@ -79,10 +81,25 @@ class Handler(BaseHTTPRequestHandler):
         if host not in {f"127.0.0.1:{self.server.server_port}",f"localhost:{self.server.server_port}"}:
             raise ServiceError(403,"Host is not allowed")
 
-    def _auth(self):
+    def _same_origin_browser(self):
+        origin=self.headers.get('Origin')
+        return (self.headers.get('Sec-Fetch-Site')=='same-origin'
+            and self.headers.get('Sec-Fetch-Mode') in {'cors','same-origin'}
+            and (origin is None or origin=='http://'+self.headers['Host']))
+
+    def _auth(self,path,write):
         self._origin()
         auth=self.headers.get("Authorization","")
-        if not hmac.compare_digest(auth.encode(),("Bearer "+self.server.token).encode()):raise ServiceError(401,"Bearer authentication is required")
+        if hmac.compare_digest(auth.encode(),("Bearer "+self.server.token).encode()):return False
+        parts=path.strip('/').split('/')
+        workbench = parts[:2] == ['v1','workbench']
+        allowed = (path=='/v1/workbench/collections' or workbench and len(parts)==5 and parts[2]=='items'
+            and parts[4] in {'verify','retry','recheck'} or workbench and len(parts)==4 and parts[2]=='items' and self.command=='DELETE') if write else (workbench or len(parts)==5 and parts[:2]==['v1','runs'] and parts[3]=='artifacts')
+        if allowed and self._same_origin_browser():
+            try:cookie=SimpleCookie(self.headers.get('Cookie','')).get('vsa_workbench')
+            except CookieError:cookie=None
+            if cookie and hmac.compare_digest(cookie.value.encode(),self.server.workbench_session.encode()):return True
+        raise ServiceError(401,"Bearer authentication is required")
 
     def _headers(self,status,content_type,length=None,extra=None):
         self.send_response(status)
@@ -108,7 +125,7 @@ class Handler(BaseHTTPRequestHandler):
             self._origin()
             self.send_response(204)
             if self.headers.get("Origin"):self.send_header("Access-Control-Allow-Origin",self.headers["Origin"])
-            self.send_header("Access-Control-Allow-Methods","GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Methods","GET, POST, DELETE, OPTIONS")
             self.send_header("Access-Control-Allow-Headers","Authorization, Content-Type, Idempotency-Key, If-Match, Last-Event-ID")
             self.send_header("Content-Length","0");self.end_headers()
         except ServiceError as error:self._json(error.status,{"error":str(error)})
@@ -117,15 +134,20 @@ class Handler(BaseHTTPRequestHandler):
         parts=path.strip("/").split("/")
         if path=="/v1/workbench" or path.startswith("/v1/workbench/"):
             from .workbench_data import WorkbenchView
-            view=WorkbenchView(service)
+            view=WorkbenchView(service, real_only=self.workbench_request)
             if path=="/v1/workbench":return 200,view.overview()
             if path=="/v1/workbench/skills":return 200,{"skills":view.skills()}
+            if path=="/v1/workbench/images":return 200,{"albums":view.albums()}
             if len(parts)==4 and parts[2]=="runs":
                 return 200,view.detail(parts[3],query.get("images")==["1"])
             if len(parts)==5 and parts[2]=="skills":return 200,view.skill_text(parts[3],parts[4])
             if len(parts)==5 and parts[2]=="captures":
                 data=view.capture_image(parts[3],parts[4]).read_bytes()
                 self._headers(200,"image/png",len(data));self.wfile.write(data);return None
+            if len(parts)==4 and parts[2]=='history':
+                file=view.history.file(parts[3]);data=file.read_bytes()
+                kind={'.png':'image/png','.jpg':'image/jpeg','.skill':'application/zip'}[file.suffix]
+                self._headers(200,kind,len(data));self.wfile.write(data);return None
         if path=="/v1/health":return 200,{"status":"ok","production_worker":"running" if self.server.production_thread and self.server.production_thread.is_alive() else "independent","link_worker":"running"}
         if path=='/v1/production-capabilities':
             return 200,{'reference_image':True,'composite':True,'deterministic_labels':True,'masked_edit':False,'try_on':False,
@@ -216,19 +238,27 @@ class Handler(BaseHTTPRequestHandler):
                     'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
                     'Referrer-Policy':'no-referrer'})
                 self.wfile.write(data);return
-            self._auth()
+            if self.command=='POST' and path=='/v1/workbench/session':
+                self._origin()
+                if not self._same_origin_browser() or self.headers.get('Origin')!='http://'+self.headers['Host']:
+                    raise ServiceError(403,'Open the local workbench directly to connect')
+                self.close_connection=True
+                self._headers(204,'application/json',0,{'Set-Cookie':
+                    f'vsa_workbench={self.server.workbench_session}; HttpOnly; SameSite=Strict; Path=/v1'})
+                return
+            self.workbench_request=self._auth(path,write)
             service=Service(self.server.root)
             if not path.startswith("/v1/"):raise ServiceError(404,"Unknown endpoint")
             if write:
                 if self.headers.get("Transfer-Encoding"):raise ServiceError(400,"Chunked request bodies are not supported")
-                if self.headers.get("Content-Type","").split(";")[0]!="application/json":raise ServiceError(415,"Use application/json")
                 size=int(self.headers.get("Content-Length","0"))
+                if (size or self.command!="DELETE") and self.headers.get("Content-Type","").split(";")[0]!="application/json":raise ServiceError(415,"Use application/json")
                 if size<0 or size>8_000_000:raise ServiceError(413,"Request body is too large")
                 self.connection.settimeout(5)
-                body=json.loads(self.rfile.read(size))
+                body=json.loads(self.rfile.read(size)) if size or self.command!="DELETE" else {}
                 version=self.headers.get("If-Match")
                 expected=int(version.strip('"')) if version is not None else None
-                result=service.write(path,body,self.headers.get("Idempotency-Key",""),expected)
+                result=service.delete_workbench_item(path,body) if self.command=="DELETE" else service.write(path,body,self.headers.get("Idempotency-Key",""),expected)
             else:
                 stream=path=="/v1/events" and ("text/event-stream" in self.headers.get("Accept","") or parse_qs(url.query).get("stream")==["1"])
                 consistent=path!="/v1/snapshot" and not stream
@@ -251,3 +281,4 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):self._handle()
     def do_POST(self):self._handle(True)
+    def do_DELETE(self):self._handle(True)

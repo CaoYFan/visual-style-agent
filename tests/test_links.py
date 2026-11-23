@@ -1,6 +1,7 @@
 import json
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -39,6 +40,61 @@ def test_no_product_run_before_validation_and_worker_gate(queue):
     assert len(queue.batch(ident)["runs"])==1
     assert queue.batch(ident)["items"][0]["status"]=="grouped"
 
+
+def test_workbench_detects_fifo_and_paused_followers_without_navigation(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from test_playwright_collection import fake_driver
+    from visual_style_agent.browser_session import account_identity
+    from visual_style_agent.service import Service
+    from visual_style_agent.tmall import TmallPlatform
+    from visual_style_agent.workbench_data import WorkbenchView
+    from visual_style_agent.worker import Worker
+
+    monkeypatch.setenv('VSA_TMALL_LIVE_ENABLED','1')
+    monkeypatch.setenv('VSA_TMALL_PROFILE',str(tmp_path/'profile'))
+    fake_driver(monkeypatch,[{'name':'tracknick','value':'fifo-fixture','domain':'.taobao.com'}])
+    root=tmp_path/'data'
+    urls=[f'https://detail.tmall.com/item.htm?id={ident}' for ident in (123,456)]
+    entered=threading.Event()
+    finish=threading.Event()
+    probed=[]
+
+    def probe(platform,url,*,session,preopened=False):
+        probed.append(url)
+        assert session.identity['account_id']==account_identity('fifo-fixture')['account_id']
+        entered.set()
+        assert finish.wait(5)
+        return {'status':'needs_input','reason':'platform_restricted','identity':{}}
+
+    monkeypatch.setattr(TmallPlatform,'validate_url',probe)
+    service=Service(root)
+    waiting=Worker(root,collection_links=True)
+    try:
+        first=service.write('/v1/workbench/collections',{'url':urls[0]},'fifo-first')[1]
+        assert first['queue_position']==0
+
+        def first_check():
+            with_worker=Worker(root,collection_links=True)
+            try:return with_worker.once()
+            finally:with_worker.close()
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            result=executor.submit(first_check)
+            try:
+                assert entered.wait(5)
+                second=service.write('/v1/workbench/collections',{'url':urls[1]},'fifo-second')[1]
+                assert second['queue_position']==1
+                assert waiting.once() is None and probed==urls[:1]
+                assert [row['stage'] for row in WorkbenchView(service).overview()['pending']]==['checking','queued']
+            finally:finish.set()
+            assert result.result(timeout=5)['reason']=='platform_restricted'
+        assert waiting.once()['reason']=='platform_restricted'
+        assert waiting.once() is None and probed==urls[:1]
+        assert [row['stage'] for row in WorkbenchView(service).overview()['pending']]==['restricted','restricted']
+        assert service.store.db.execute('SELECT COUNT(*) FROM resource_pauses').fetchone()[0]==1
+    finally:
+        waiting.close()
+        service.close()
 
 @pytest.mark.parametrize("status,verdict",[(404,"invalid"),(410,"invalid"),(401,"needs_input"),(403,"needs_input"),(429,"needs_input"),(500,"error"),(503,"error")])
 def test_http_failure_classes_are_distinct(status,verdict):
@@ -216,9 +272,12 @@ def test_https_uses_original_hostname_for_tls_verification(monkeypatch):
     assert observed=={"address":("93.184.216.34",443),"sni":"public.example"}
 
 
-def test_platform_restriction_gates_new_links_before_probe_without_blocking_other_accounts(queue,monkeypatch):
+@pytest.mark.parametrize('standalone_pause',[False,True])
+def test_platform_restriction_gates_new_links_before_probe_without_blocking_other_accounts(queue,monkeypatch,standalone_pause):
     from visual_style_agent import links
+    from visual_style_agent.browser_session import account_store
     from visual_style_agent.service import Service
+    from visual_style_agent.storage import write_json
     calls=[]
     def probe(url,options=None):
         calls.append((url,options['account_id']))
@@ -229,14 +288,18 @@ def test_platform_restriction_gates_new_links_before_probe_without_blocking_othe
             'config':{'execution':'custom','provider_module':'/unused-offline-provider.mjs','image_adapter':'builtins:dict',
                 'platform_adapter':'visual_style_agent.tmall:TmallPlatform','platform_options':{'account_id':account}}},key)
     first=add('restricted-first','shared');second=add('restricted-second','shared');other=add('other-account','other')
+    reason='platform_detail_missing' if standalone_pause else 'platform_restricted'
+    if standalone_pause:
+        path=account_store({'account_id':'shared','session_directory':str(queue.store.root/'platform-sessions')})/'risk.json'
+        write_json(path,{'status':'paused','reason':reason})
     worker=LinkWorker(queue.store.root,probe)
     try:
-        assert worker.once()['reason']=='platform_restricted'
-        assert worker.once()['reason']=='platform_restricted'
+        assert worker.once()['reason']==reason
+        assert worker.once()['reason']==reason
         assert worker.once()['reason']=='needs_evidence'
         assert worker.once() is None
     finally:worker.close()
-    assert [account for _,account in calls]==['shared','other']
+    assert [account for _,account in calls]==(['other'] if standalone_pause else ['shared','other'])
     assert not queue.batch(first)['runs'] and not queue.batch(second)['runs'] and not queue.batch(other)['runs']
     service=Service(queue.store.root)
     try:
@@ -244,7 +307,8 @@ def test_platform_restriction_gates_new_links_before_probe_without_blocking_othe
         assert len(restricted)==2 and all(r['actions']==[] for r in restricted)
     finally:service.close()
     # A restarted link worker also respects the durable account pause.
+    before_restart=len(calls)
     add('restricted-after-restart','shared');worker=LinkWorker(queue.store.root,probe)
-    try:assert worker.once()['reason']=='platform_restricted'
+    try:assert worker.once()['reason']==reason
     finally:worker.close()
-    assert len(calls)==2
+    assert len(calls)==before_restart
