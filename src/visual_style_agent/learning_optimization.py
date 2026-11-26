@@ -13,7 +13,7 @@ RETRY_RATE_LIMIT=0.2
 
 def category(task,key=''):
     if task in {'visual_load','visual_answer','visual_grade','visual_boundary'}:return 'eval'
-    if task in {'visual_measure','observe_collection','observe_palette','organize_collection'}:return 'collection_analysis'
+    if task in {'category_infer','visual_measure','observe_collection','observe_palette','organize_collection'}:return 'collection_analysis'
     if task in {'evaluate','evaluate_style','evaluate_set'}:return 'eval'
     if task=='generate':return 'render'
     if task=='refine_style' and key.startswith('round-') and '-revise-delta' in key:return 'distill'

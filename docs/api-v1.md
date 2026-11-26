@@ -241,9 +241,11 @@ Agent摘要及Run详情增加`codex_skill_exports`，每项含`name/entry/archiv
 
 ### 唯品会内部验收
 
-先运行 `./agent platform-tmall-offline-check`，再使用 `./agent platform-survey --platform vip --url 商品链接` 单页勘察。勘察使用专用账号和试采节奏，只保存商品 DOM 的脱敏片段与图位证据。页面缺少面包屑类目的样本保留记录，不计入勘察数量。离线天猫回归只适用于唯品会内部试采，证据绑定当前 HEAD、天猫包和日志哈希。账号持有人恢复原商品后，在同一勘察命令加 `--recheck-original`，仅复查已绑定账号暂停记录中的原链接一次。商品证据、身份和冷却期复核通过后恢复。查看计数与缺项使用 `./agent platform-admission-status --platform vip`。
+先运行 `./agent platform-tmall-offline-check`，再使用 `./agent platform-survey --platform vip --url 商品链接` 单页勘察。勘察使用专用账号和试采节奏，只保存商品 DOM 的脱敏片段与图位证据。类目优先取面包屑，其次匹配商品名称与 SKU 名称。无命中或类目冲突时，文本模型只接收商品名称、SKU 名称与品牌，回执记入数据目录中已有的模型账本。类目无法确定时保留样本待审。离线天猫回归只适用于唯品会内部试采，证据绑定当前 HEAD、天猫包和日志哈希。账号持有人恢复原商品后，在同一勘察命令加 `--recheck-original`，仅复查已绑定账号暂停记录中的原链接一次。商品证据、身份和冷却期复核通过后恢复。查看计数与缺项使用 `./agent platform-admission-status --platform vip`。
 
-`./agent platform-admission-review --platform vip` 输出本地审核页。指定审核人 caoyifan 逐件核对，填写姓名并导出决定。使用 `./agent platform-admission-review --platform vip --import decision.json` 导入。全部待定稿样本获准后，Agent 回放夹具并冻结包含这些夹具的新包。勘察与有效离线基线可追溯到旧包，采集与 Skill 验收重新按新包绑定。审核页采用本机文件及手工署名，身份凭据由本机操作者管理。
+变更包后用 `./agent platform-survey-rebind --platform vip` 重放私有快照，快照和预期图位哈希须通过校验。该命令在本地 DOM 中运行目标包的选择器，仅使用已有的模型回执。有待判断项时，运行 `./agent platform-survey-infer --platform vip`，再重建一次。多个旧包同时存在时用 `--from-package 原包哈希` 指定来源。定稿冻结时会自动重建并绑定人工修改。
+
+`./agent platform-admission-review --platform vip` 输出本地审核页。指定审核人 caoyifan 逐件核对主图顺序、类目和识别依据，可修改类目，填写姓名并导出决定。使用 `./agent platform-admission-review --platform vip --import decision.json` 导入。全部待定稿样本获准后，Agent 回放夹具并冻结包含这些夹具的新包。勘察与有效离线基线可追溯到旧包，采集与 Skill 验收重新按新包绑定。审核页采用本机文件及手工署名，身份凭据由本机操作者管理。
 
 用 `./agent platform-pilot --url 商品链接` 分别试采每个档期，再导出审核页核对每件商品。完整且顺序已审核的三个不同档期计入正式准入。用 `./agent platform-pilot-accept --manifest 清单路径 --config 生产配置` 启动冻结蒸馏。任务和模型账本保存在数据目录的 `platform-pilot-runs/任务ID`，使用现有学习审核。运行 `./agent platform-admission-review --platform vip --job 任务ID` 导出 Skill 审核页并按前述方式导入。拒绝原因及批准结果绑定 Skill 哈希和任务编号。正式开放另需天猫真实回归、真实 Skill 验收及用户决定的开关。
 

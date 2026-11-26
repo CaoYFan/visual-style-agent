@@ -14,11 +14,29 @@ const el=(tag,text)=>{const node=document.createElement(tag);if(text!==undefined
 document.querySelector('#intro').textContent=data.job?'下载并核对本次蒸馏的 Skill，再填写决定。':'按页面顺序核对种子颜色的主图、其他颜色的规格图和详情图。发现错误请注明图位。';
 const controls=[];
 for(const item of data.items){
+  let category;
   const box=el('fieldset');box.append(el('legend',labels[item.section]+' · '+item.id));
   if(item.skill){const a=el('a','打开本次 Skill 文件');a.href=item.skill;box.append(a,el('p','SHA-256 '+item.skill_sha256));}
   for(const product of item.products){
     const group=el('details');group.open=item.products.length===1;
     group.append(el('summary',[product.product_id,product.brand,product.category].filter(Boolean).join(' · ')));
+    if(item.section==='survey' && data.category_options?.length){
+      group.append(el('p',product.title),el('p','SKU 名称 · '+(product.sku_names||[]).join('、')));
+      const sources={page_breadcrumb:'页面面包屑',title_keyword:'名称关键词',model_inferred:'模型判断',human_review:'人工修正'};
+      group.append(el('p','类目来源 · '+(sources[product.category_source]||'待判断')));
+      const proof=product.category_evidence||{};
+      if(proof.breadcrumb)group.append(el('p','页面路径 · '+proof.breadcrumb.join(' › ')));
+      if(proof.matched_terms?.length)group.append(el('p','命中词 · '+proof.matched_terms.join('、')));
+      if(proof.receipt || proof.original){
+        const details=el('details');details.append(el('summary',proof.receipt?'查看模型回执':'查看原识别结果'));
+        details.append(el('code',JSON.stringify(proof.receipt||proof.original)));group.append(details);
+      }
+      const field=el('label','审核类目');category=el('select');category.id='category-'+item.id;field.htmlFor=category.id;
+      for(const value of new Set([product.category,...data.category_options])){
+        const option=el('option',value||'待判断');option.value=value;category.append(option);
+      }
+      group.append(field,category);
+    }
     if(product.source_url){const source=el('a','对照商品页');source.href=product.source_url;source.target='_blank';source.rel='noreferrer';group.append(source);}
     for(const role of ['main','sku','detail','notice','video_cover']){
       const images=[...product.images,...(product.covers||[])].filter(row=>row.role===role);
@@ -35,13 +53,13 @@ for(const item of data.items){
   for(const [key,txt] of [['','请选择'],['yes',item.skill?'批准 Skill':'顺序正确'],['no',item.skill?'拒绝 Skill':'有误']]){const opt=el('option',txt);opt.value=key;state.append(opt);}
   const selection=el('label','审核结论');selection.append(state);box.append(selection);
   const reason=el('textarea');reason.maxLength=2000;const explanation=el('label','原因或图位说明');explanation.append(reason);box.append(explanation);
-  state.onchange=()=>reason.required=state.value==='no';controls.push({item,state,reason});document.querySelector('#items').append(box);
+  state.onchange=()=>reason.required=state.value==='no';controls.push({item,state,reason,category});document.querySelector('#items').append(box);
 }
 document.querySelector('#audit').onsubmit=event=>{
   event.preventDefault();const reviewer=document.querySelector('#reviewer').value.trim();
   if(reviewer!=='caoyifan'){document.querySelector('#status').textContent='请由指定审核人 caoyifan 填写。';return;}
   const result={job:data.job,reviewer,package_sha256:data.platform_package_sha256,snapshot_sha256:data.hash,
-    items:controls.map(({item,state,reason})=>({section:item.section,id:item.id,sha256:item.sha256,approved:state.value==='yes',reason:reason.value.trim()}))};
+    items:controls.map(({item,state,reason,category})=>({...category && {category:category.value},section:item.section,id:item.id,sha256:item.sha256,approved:state.value==='yes',reason:reason.value.trim()}))};
   if(result.items.some(row=>!row.approved&&!row.reason)){document.querySelector('#status').textContent='请填写有误项目的原因。';return;}
   const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:'application/json'}));
   const a=el('a');a.href=url;a.download='decision.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);document.querySelector('#status').textContent='已导出 decision.json。';

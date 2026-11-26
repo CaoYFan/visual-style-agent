@@ -682,6 +682,12 @@ class PiRuntime:
             from .learning_optimization import response_schema
             wire_schema=response_schema(task)
         else:wire_schema=schema.model_json_schema()
+        if task=='category_infer':
+            from .platforms.category_infer import prompt, validate_payload
+            validate_payload(model_payload)
+            if images or resources or not self.config.text_model or self.config.limits.stage_requests != 1:
+                raise AgentError('类目判断需要单次纯文本模型请求')
+            wire_schema['description'] = prompt(self.store.job(self.job)['request']['categories'])
         role="vision" if self.config.text_model and original_profile is self.config.vision_model else "text" if self.config.text_model else None
         if role=="text" and images:raise AgentError("Text Agent cannot receive image inputs")
         if images and profile.model_location=="remote" and not self.config.allow_remote_assets:raise NeedsInput("asset_policy","Remote visual inputs require explicit authorization")

@@ -5,6 +5,8 @@ from visual_style_agent.service import Service,ServiceError
 
 
 def test_w_p13_w_p20_live_flag_cannot_replace_evidence(tmp_path,monkeypatch):
+    from visual_style_agent.platforms import admission
+    monkeypatch.setattr(admission,'ROOT',tmp_path)
     with pytest.raises(ServiceError,match='真实页面勘察'):
         svc=Service(tmp_path)
         try:

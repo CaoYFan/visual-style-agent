@@ -89,7 +89,8 @@ def choose(root, platform, ident=None):
         if row['status']=='ready' and row.get('account_id'):ready.append((directory,row))
     if len(ready)!=1:raise NeedsInput('login','请先登录并选择一个已就绪的专用账号')
     directory,row=ready[0]
-    return {'profile_directory':str(directory),'account_id':row['account_id'],
+    return {**({'category_data_directory':str(Path(root).resolve())} if platform=='vip' else {}),
+            'profile_directory':str(directory),'account_id':row['account_id'],
             'session_directory':str(session_root(root) if config.account_family=='alibaba' else base),'platform':platform}
 
 

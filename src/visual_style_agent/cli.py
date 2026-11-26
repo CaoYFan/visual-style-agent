@@ -154,6 +154,11 @@ def main(argv=None):
     cmd.add_argument("--platform",required=True,choices=["vip"])
     cmd.add_argument("--profile-id")
     cmd.add_argument("--recheck-original",action="store_true",help="人工恢复后复查暂停记录中的原商品一次")
+    for name,help_text in [('platform-survey-rebind','离线重放快照，按当前包重建勘察记录'),
+                           ('platform-survey-infer','为关键词冲突或缺失的快照取得文本模型回执')]:
+        cmd=sub.add_parser(name,help=help_text)
+        cmd.add_argument('--platform',required=True,choices=['vip'])
+        cmd.add_argument('--from-package')
     cmd=sub.add_parser("platform-admission-review",help="导出审核页或导入人工决定")
     cmd.add_argument("--platform",required=True,choices=["vip"])
     action=cmd.add_mutually_exclusive_group()
@@ -294,7 +299,7 @@ def main(argv=None):
             cmd.add_argument("--references-from",type=Path)
     sub.add_parser("doctor")
     args=parser.parse_args(argv)
-    if args.command in {'platform-survey','platform-admission-review','platform-admission-status',
+    if args.command in {'platform-survey','platform-survey-rebind','platform-survey-infer','platform-admission-review','platform-admission-status',
                         'platform-tmall-offline-check','platform-pilot-accept'}:
         from .platforms import admission_records, admission_review, offline_regression, pilot_acceptance, survey
         from .platforms.registry import installed
@@ -304,6 +309,9 @@ def main(argv=None):
                 result=offline_regression.run()
             elif args.command=='platform-survey':
                 result=survey.observe(args.data_dir,args.platform,args.url,args.profile_id,recheck=args.recheck_original)
+            elif args.command in {'platform-survey-rebind','platform-survey-infer'}:
+                from .platforms.survey_rebind import run
+                result=run(package,args.data_dir,args.from_package,allow_call=args.command=='platform-survey-infer')
             elif args.command=='platform-admission-review':
                 if args.decision_file:
                     result=admission_review.apply_decision(package,args.data_dir,json.loads(args.decision_file.read_bytes()),args.project)

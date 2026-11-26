@@ -7,6 +7,8 @@ import tempfile
 from ..domain import AgentError
 from ..storage import atomic_write, digest, file_hash, single_task_lock, write_json
 from . import registry
+from .category_rules import listing_terms
+from .survey_rebind import draft_path, rebuild_rows
 from .admission_records import directory, index, records, save
 
 REVIEWER = 'caoyifan'
@@ -52,7 +54,10 @@ def snapshot(package, data, job=None):
                 items.append({'section':section,'id':key,'sha256':ref['sha256'],'products':products})
     if not items:
         raise AgentError('当前没有待审核的证据')
-    return package.stamp | {'job':job,'items':items}
+    report = package.stamp | {'job':job,'items':items}
+    if any(item['section']=='survey' for item in items) and (package.path/'listing.json').is_file():
+        report['category_options'] = list(listing_terms(package))
+    return report
 
 
 def export(package,data,job=None):
@@ -87,6 +92,11 @@ def apply_decision(package,data,decision,project):
                     or type(choice.get('approved')) is not bool or not isinstance(choice.get('reason'),str)
                     or len(choice['reason'])>2000 or not choice['approved'] and not choice['reason'].strip()):
                 raise AgentError('审核项与证据不符或缺少原因')
+            if 'category' in choice:
+                if item['section'] != 'survey' or not isinstance(choice['category'], str):
+                    raise AgentError('无效的审核类目')
+                if choice['category'] not in [item['products'][0]['category'], *report.get('category_options',[])]:
+                    raise AgentError('审核类目超出本次范围')
         if job:
             return apply_skill(data,project,job,choices[0],decision['reviewer'])
         return apply_materials(package,data,report,choices,decision['reviewer'])
@@ -129,8 +139,7 @@ def apply_materials(package,data,report,choices,reviewer):
                 if item['section']!='survey':
                     continue
                 row = item['products'][0]
-                source = (Path(data)/'admission-drafts'/package.config.id/row['platform_package_sha256']/
-                          item['id']/row['snapshot_sha256'])
+                source = draft_path(data, package.config.id, item['id'], row)
                 dest = stage/'fixtures'/('survey-'+item['id'])
                 for name,sha in [('page.html',row['snapshot_sha256']),('expected.json',row['expected_sha256'])]:
                     if file_hash(source/name)!=sha:
@@ -153,23 +162,39 @@ def apply_materials(package,data,report,choices,reviewer):
         target = directory(candidate)
         with single_task_lock(target):
             current = index(target)
+            rows = {}
+            if survey_choices:
+                source_rows = records(root,review,'survey')
+                if switched and (candidate.path/'listing.json').is_file():
+                    rows = rebuild_rows(candidate, data, package.sha256, source_rows)
+                else:
+                    rows = {key:row for key,(_,row) in source_rows.items()}
+                for choice in survey_choices:
+                    row = rows[choice['id']]
+                    category = choice.get('category',row['category'])
+                    if category != row['category']:
+                        original = (row['category_evidence']['original'] if row.get('category_source')=='human_review'
+                                    else {k:row[k] for k in ('category','category_source','category_evidence')})
+                        rows[choice['id']] = row | {'category':category, 'status':'observed',
+                            'category_source':'human_review','category_evidence':{'original':original,'reviewer':reviewer,
+                            'review_snapshot':digest(report),'reviewed_sha256':choice['sha256']}}
+                for key,row in rows.items():
+                    save(target,current,'survey',key,row)
             if switched:
-                # Only these inputs survive a fixture-only release. Capture and Skill decisions do not.
-                for section in ('survey','tmall_offline_regression'):
-                    for key,(_,row) in records(root,review,section).items():
-                        if section=='tmall_offline_regression':
-                            from .offline_regression import verified
-                            if not verified(root,row):
-                                continue
-                            name = row['test_log_sha256']+'.log'
-                            atomic_write(target/'logs'/name,(root/'logs'/name).read_bytes())
-                        save(target,current,section,key,row)
+                from .offline_regression import verified
+                for key,(_,row) in records(root,review,'tmall_offline_regression').items():
+                    if verified(root,row):
+                        name = row['test_log_sha256']+'.log'
+                        atomic_write(target/'logs'/name,(root/'logs'/name).read_bytes())
+                        save(target,current,'tmall_offline_regression',key,row)
             for item,c in zip(report['items'],choices,strict=True):
                 receipt = {'reviewer':reviewer,'order_reviewed':c['approved'],'reason':c['reason'],
                            'evidence_sha256':c['sha256'],'review_snapshot':digest(report),'is_mock':False}
                 if c['section']=='survey':
                     # Accepted fixtures belong to the exact package containing the reviewed DOM.
                     section = 'fixtures' if promote or not c['approved'] else 'fixture_decisions'
+                    receipt['reviewed_sha256'] = c['sha256']
+                    receipt['evidence_sha256'] = next(r['sha256'] for r in current['survey'] if Path(r['file']).stem==c['id'])
                     save(target,current,section,c['id'],candidate.stamp | receipt)
             capture_ids = {item['capture_id'] for item in report['items'] if item['section']=='captures'}
             for key in sorted(capture_ids):

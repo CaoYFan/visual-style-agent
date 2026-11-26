@@ -47,11 +47,12 @@ def test_vt01_03_07_17(package, tmp_path):
     taobao=registry.installed()['taobao']
     put_offline(taobao)
     assert {'天猫真实回归','阿里账号实页核对'}<=set(admission.missing_evidence(taobao,pilot=True))
-    observation = package.stamp | {'status':'observed','store':'123','category':'外套','is_mock':False}
+    observation = package.stamp | {'status':'observed','store':'123','category':'外套','is_mock':False,
+        'category_source':'page_breadcrumb','breadcrumb':['外套'],'category_evidence':{'breadcrumb':['外套']}}
     for i in range(10):
         evidence.put(package,'survey',str(i),observation | {'product_id':str(i)})
     assert '真实页面勘察' in admission.missing_evidence(package,pilot=True)
-    evidence.put(package,'survey','0',observation | {'product_id':'0','store':'234','category':'鞋'})
+    evidence.put(package,'survey','0',observation | {'product_id':'0','store':'234','category':'鞋','breadcrumb':['鞋'],'category_evidence':{'breadcrumb':['鞋']}})
     root=evidence.directory(package)
     evidence.put(package,'fixtures','f',package.stamp | {'order_reviewed':True,'is_mock':False,'reviewer':'fixture'})
     write_json(root/'review.json',evidence.index(root) | {'reviewer':'fixture'})
@@ -282,7 +283,7 @@ def test_operator_recheck_bound_to_original_and_live_confirmation(package,tmp_pa
 
 def test_survey_retains_missing_category_without_admitting_it(package,tmp_path,monkeypatch):
     result=survey_fixture(package,tmp_path,monkeypatch,category='')
-    assert result['status']=='missing_breadcrumb' and result['counts']['main']==2
+    assert result['status']=='missing_category' and result['counts']['main']==2
     assert evidence.status(package)['products']==0
     raw=raw_snapshot('vip') | {'category':'','title':'样本商品'}
     collector=package.factory()(package.stamp | {'asset_directory':str(tmp_path)})

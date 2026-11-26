@@ -19,6 +19,7 @@ def observe(root, platform, url, profile=None, *, recheck=False):
     rules = package.config.model_extra.get('survey') if package else None
     if not rules or not link or link['platform'] != platform or any(ch.isspace() for ch in url):
         raise AgentError('勘察需要本平台的单个商品详情页链接')
+    new_policy = isinstance(rules['category_source'], list)
     key = link['product_id']
     private = Path(root)/'admission-drafts'/platform/package.sha256/key
     options = choose(root,platform,profile) | package.stamp | {'asset_directory':str(private),'seed_url':link['canonical_url']}
@@ -51,5 +52,12 @@ def observe(root, platform, url, profile=None, *, recheck=False):
               'counts':{r:counts[r] for r in rules['required_regions']},'video_count':meta['video_count'],
               'images':media,'covers':covers,'snapshot_sha256':file_hash(draft/'page.html'),
               'expected_sha256':file_hash(draft/'expected.json')}
+    if new_policy:
+        from .category_infer import classify
+        record.update(classify(package, root, key, raw))
+        if not record['category_source']:
+            # Preserve the verified observation if the provider or budget is unavailable.
+            put(package,'survey',key,record)
+            record.update(classify(package, root, key, raw, allow_call=True))
     put(package,'survey',key,record)
     return {k:record[k] for k in ('product_id','status','category','store','counts','video_count','snapshot_sha256')}

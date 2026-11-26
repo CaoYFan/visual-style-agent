@@ -54,7 +54,7 @@ def status(package):
     root = directory(package)
     review = index(root)
     observed = [r for _,r in records(root,review,'survey').values() if r.get('status')=='observed'
-                and r.get('platform')==package.config.id and r.get('is_mock') is False and r.get('category') and r.get('store')]
+                and r.get('platform')==package.config.id and r.get('is_mock') is False and admission.valid_category(r,package) and r.get('store')]
     captures = [r for _,r in records(root,review,'captures').values() if r.get('complete') is True
                 and r.get('order_reviewed') is True and r.get('is_mock') is False and r.get('platform_package_sha256')==package.sha256]
     return package.stamp | {'pilot_missing':admission.missing_evidence(package,pilot=True),

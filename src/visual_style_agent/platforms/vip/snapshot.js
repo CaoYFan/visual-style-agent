@@ -57,12 +57,12 @@
   const crumb = document.querySelector("#J_detail_crumbs, [aria-label='面包屑'], .breadcrumb");
   const crumbs = crumb ? [...crumb.querySelectorAll("a, [itemprop=name]")].map(el => el.textContent.trim())
     .filter(value => value && value !== "首页" && value !== text(".J_brandName") && value !== text(".pib-title-detail")) : [];
-  const survey_meta = {category: crumbs.at(-1) || "", breadcrumb: crumbs, merchant, campaign_name: campaign,
+  const survey_meta = {category: crumbs.at(-1) || "", breadcrumb: crumbs, sku_names: [...new Set([...colors.values()].filter(Boolean))], merchant, campaign_name: campaign,
     campaign: location.pathname.match(/(?:detail|product)-(\d+)-/)?.[1] || "",
     main_count: ordered.filter(row => row.role === "main").length, video_count: covers.length, covers};
   // Preserve only selector-bearing product DOM. Never serialize the page, account header or scripts.
   if (options?.survey) {
-    const rules = ["#J_detail_crumbs", ".pib-title-detail", ".J_brandName", ".J-merchant-name", ".merchant-name",
+    const rules = ["#J_detail_crumbs", "[aria-label=面包屑]", ".breadcrumb", ".pib-title-detail", ".J_brandName", ".J-merchant-name", ".merchant-name",
       ".J-shop-name", ".J-campaign-name", ".J-special-name", ".special-name", "a.J-colorItem", ".color-name",
       "#J-img-content", "[data-vip-gallery]", ".J-picSlider-items", ".small-image-play-icon",
       ".J-mer-smallImg", ".J-mer-bigImgZoom", ".slide-mid-pic", ".zoomWrapperImage", ".zoomWrapperImage img",
@@ -95,7 +95,8 @@
       } else if (node.matches(".pib-title-detail,.J_brandName,.J-merchant-name,.merchant-name,.J-shop-name,.J-campaign-name,.J-special-name,.special-name,.color-name")) {
         copy.textContent = node.textContent.trim();
       }
-      if (node.matches("#J_detail_crumbs")) for (const label of crumbs) {
+      if (node === crumb) copy.id = "J_detail_crumbs";
+      if (node === crumb) for (const label of crumbs) {
         const part = draft.createElement("a"); part.textContent = label; copy.append(part);
       }
       const parent = node.parentElement?.closest(selector);

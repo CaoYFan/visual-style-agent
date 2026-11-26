@@ -815,6 +815,11 @@ class RepairFile(StrictModel):
     content: str = Field(max_length=2_000_000)
 
 
+class ListingCategory(StrictModel):
+    is_mock: bool
+    category: str = Field(min_length=1, max_length=64)
+
+
 class RepairSuggestion(StrictModel):
     is_mock: bool
     explanation: str = Field(min_length=1,max_length=3000)
@@ -822,6 +827,7 @@ class RepairSuggestion(StrictModel):
 
 
 TASK_SCHEMAS = {
+    'category_infer':ListingCategory,
     'platform_repair':RepairSuggestion,
     **VISUAL_TASKS,
     "observe": Observation, "initialize": Style, "choose": Choice,

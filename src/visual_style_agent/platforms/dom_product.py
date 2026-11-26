@@ -72,13 +72,20 @@ class DOMProductCollector:
         if not brand and shop and self.package.config.model_extra.get('shop_brand_fallback') and not re.search('集合|买手|专营|多品牌', shop):
             brand, source = shop, 'shop_name'
         title = raw.get('title', '').strip()
-        category = raw.get('category') or apparel_family(title)
-        if not category:
+        resolution = {}
+        if (require_category and not extraction_error and brand and images and images[0]['role']=='main'
+                and 'survey_meta' in raw and (self.package.path/'listing.json').is_file()):
+            from .category_infer import collection_category
+            resolution = collection_category(self.package, self.options, link['product_id'], raw)
+            category = resolution['category']
+        else:
+            category = raw.get('category') or apparel_family(title)
+        if not category and not resolution:
             category = next((word for word in self.package.config.model_extra.get('category_terms', []) if word in title), '')
         result = {**self.package.stamp, 'product_id': link['product_id'], 'source_url': link['canonical_url'],
                   'brand': brand, 'identity_source': source, 'category': category, 'title': title,
                   'shop': shop, 'images': images, 'skipped': raw.get('skipped', []),
-                  'properties': raw.get('properties', {}), 'candidates': candidates}
+                  'properties': raw.get('properties', {}), 'candidates': candidates, **resolution}
         for key in ('shop_source','store_type','colors'):
             if key in raw:
                 result[key] = raw[key]

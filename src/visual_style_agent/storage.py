@@ -318,10 +318,16 @@ class Store:
 
     def create(self, job: str, config: dict, request: dict):
         managed=request.get("queue_run")==job and self.db.execute("SELECT id FROM runs WHERE id=?",(job,)).fetchone()
-        if not managed and self.db.execute("SELECT id FROM jobs WHERE status NOT IN ('completed','cancelled','failed') AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.id=jobs.id)").fetchone():
+        if not managed and self.db.execute("SELECT id FROM jobs WHERE status NOT IN ('completed','cancelled','failed','model_session') AND NOT EXISTS (SELECT 1 FROM runs WHERE runs.id=jobs.id)").fetchone():
             raise AgentError("Finish or cancel the existing single task first")
         with self.db:
             self.db.execute("INSERT INTO jobs VALUES(?,?,?,?,?)", (job, canonical(config), canonical(request), "created", None))
+
+    def create_model_session(self, job: str, config: dict, request: dict):
+        """A background text-classification ledger, independent of the foreground workflow."""
+        with self.db:
+            self.db.execute("INSERT INTO jobs VALUES(?,?,?,'model_session',NULL)",
+                            (job, canonical(config), canonical(request)))
 
     def job(self, job: str) -> dict:
         row = self.db.execute("SELECT * FROM jobs WHERE id=?", (job,)).fetchone()

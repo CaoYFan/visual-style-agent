@@ -30,3 +30,26 @@ def diverse_catalog(candidates,seed_category):
             preferred.append(row)
         else:rest.append(row)
     return preferred+rest
+
+
+def listing_terms(package=None):
+    """The vocabulary is part of the content-addressed VIP package."""
+    import json
+    from pathlib import Path
+    directory = package.path if package else Path(__file__).parent/'vip'
+    return json.loads((directory/'listing.json').read_bytes())
+
+
+def classify_listing(title, sku_names, *, terms=None):
+    terms = terms or listing_terms()
+    text = '\n'.join([title, *sku_names]).casefold()
+    hits = {category: [word for word in aliases if word.casefold() in text]
+            for category, aliases in terms.items()}
+    hits = {category: words for category, words in hits.items() if words}
+    # Generic garment forms can describe the same specific product.
+    for specific, generic in [('羽绒服', '外套'), ('羽绒裤', '裤子')]:
+        if specific in hits:
+            hits.pop(generic, None)
+    return {'category': next(iter(hits)) if len(hits) == 1 else '',
+            'matched_terms': [word for words in hits.values() for word in words],
+            'conflict': len(hits) > 1}
