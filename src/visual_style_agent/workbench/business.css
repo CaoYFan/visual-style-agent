@@ -612,3 +612,14 @@ dialog::backdrop {background:#102e29a6}
 
 .pipeline-report { white-space: pre-wrap; overflow-wrap: anywhere; }
 .pipeline-generate label { display: inline-block; margin: .35rem .75rem .35rem 0; }
+
+#account-form,.account-row { display:flex; flex-wrap:wrap; gap:.75rem; align-items:center; }
+#platform-accounts h2 small { font:inherit; font-size:.75em; }
+#platform-accounts .account-row { margin-block:.6rem; }
+@media (max-width:600px) {
+  #account-form { display:grid; grid-template-columns:minmax(0,1fr); }
+}
+@media (max-width:590px) {
+  .nav { flex-wrap:wrap; column-gap:12px; row-gap:0; }
+  #collection-fields textarea { width:100%; }
+}

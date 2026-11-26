@@ -26,6 +26,7 @@ REASONS = {
     'platform_connection':'商品平台连接中断', 'platform_detail_missing':'商品详情缺失',
     'link_invalid':'商品链接不可用', 'product_unavailable':'商品页不可用',
     'page_not_found':'商品可能下架或页面不存在', 'not_product_page':'不是商品详情页',
+    'needs_platform_update':'页面结构已变化，平台包需要更新', 'needs_references':'需补充同品牌商品',
     'unsupported_platform':'未配置支持该平台的采集器', 'page_unviewable':'看不到商品页面',
     'Submitted seed URL differs from the frozen collection':'启动失败：种子链接与冻结采集集合不一致（程序问题）',
 }

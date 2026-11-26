@@ -1,0 +1,45 @@
+{
+  "id": "douyin",
+  "display_name": "抖音商城",
+  "version": "0.1.0",
+  "live_env": "VSA_DOUYIN_LIVE_ENABLED",
+  "adapter": null,
+  "match": [
+    {
+      "host": "haohuo.jinritemai.com",
+      "path": "/views/product/item2",
+      "query": "id"
+    }
+  ],
+  "short_links": [
+    "v.douyin.com"
+  ],
+  "canonical_url": "https://haohuo.jinritemai.com/views/product/item2?id={product_id}",
+  "regions": {
+    "main": "主图轮播及缩略图顺序",
+    "detail": "商品图文详情",
+    "sku": "颜色和规格关联图",
+    "notice": "平台固定说明图"
+  },
+  "media": {
+    "hosts": []
+  },
+  "capabilities": {
+    "session": "browser_profile",
+    "account_hold": true,
+    "store_discovery": false,
+    "variants": true
+  },
+  "limits": {
+    "max_images": 120,
+    "reference_count": 5
+  },
+  "risk": {
+    "login_url": "https://www.douyin.com/",
+    "domains": [
+      "douyin.com"
+    ],
+    "logged_in_probe": []
+  },
+  "pacing": {}
+}

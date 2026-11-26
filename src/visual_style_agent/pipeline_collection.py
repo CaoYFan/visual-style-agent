@@ -1,10 +1,11 @@
 """Freeze and verify the complete ordered collection at the Worker boundary."""
+from .platforms.contract import provenance, validate_product
 import json
 from collections import Counter
 from pathlib import Path
 
 from .collection_design import freeze_collection
-from .domain import AgentError
+from .domain import AgentError, NeedsInput
 from .image_sets import GALLERY_ROLES, batch_split
 from .storage import atomic_write, canonical, digest, file_hash
 
@@ -34,6 +35,8 @@ def album_sequence(data):
 def collect_handoff(receipt, directory):
     try:
         return _collect_handoff(receipt,directory)
+    except NeedsInput:
+        raise
     except (KeyError,ValueError,OSError,AgentError) as exc:
         failed = {'manifest_sha256':receipt['sha256'],'products':[],'occurrences':[],'assets':{},
                   'main_image_count':0,'category_coverage':{},'integrity':{'passed':False,'reasons':[str(exc)]}}
@@ -60,7 +63,10 @@ def _collect_handoff(receipt, directory):
         if archives.get(source) != file_hash(source):
             raise AgentError('商品相册快照哈希不一致')
         raw = json.loads(source.read_bytes())
-        from .tmall_discovery import apparel_family, sports_equipment
+        stamp=provenance(raw)
+        if provenance(manifest) and (not stamp or index==0 and stamp!=provenance(manifest)):
+            raise AgentError('商品平台包版本与交接清单不符')
+        from .category_rules import apparel_family, sports_equipment
         if sports_equipment(product['category'],raw.get('title')):
             reasons.append(f"{product['id']} 为运动器材，超出服装采集范围")
         if raw.get('media_scope') != 'full' or raw.get('excluded_by_image_cap') or raw.get('dom_image_limit_reached'):
@@ -74,23 +80,29 @@ def _collect_handoff(receipt, directory):
         if category=='unclassified':
             category = apparel_family(raw.get('title','')) or category
             if category!='unclassified':category_basis='inferred_from_product_title'
-        products.append(snapshot['product'] | {'seed':index == 0,'category':category,'category_basis':category_basis, 'snapshot_sha256':snapshot['sha256']})
+        products.append(snapshot['product'] | stamp | {'seed':index == 0,'category':category,'category_basis':category_basis, 'snapshot_sha256':snapshot['sha256']})
         images = {a['asset_id']:a for a in snapshot['assets']}
         assets.update({a['sha256']:{k:a[k] for k in ('path','size','sha256')} for a in images.values()})
         counts[category] += len(images)
         rows = [o | {'product_id':product['id'], 'sha256':images[o['asset_id']]['sha256'],
                      'region':'main' if o['source_role'] in GALLERY_ROLES else o['source_role'] if o['source_role'] in {'notice','sku','skc'} else 'detail'}
                 for o in snapshot['occurrences']]
+        if stamp:
+            for row in rows:
+                if row['region']=='skc':row['region']='sku'
+            validate_product(raw,rows)
         occurrences.extend(rows)
         if index == 0:
             split = batch_split([r for r in rows if r['region'] in ('main','detail')])
             main_count = len(split.get('gallery', []))
+            if stamp and raw.get('region_notes',{}).get('detail') and not any(r['region']=='detail' for r in rows):
+                main_count=sum(r['region']=='main' for r in rows)
             if not main_count or any(r['region']=='main' for r in split.get('detail', [])):
                 reasons.append('种子商品主图区顺序不完整')
             if snapshot['order_basis'] != 'recorded_occurrences' or any(
                     o['order_evidence']=='network_fallback' for o in rows if o['region']=='main'):
                 reasons.append('主图顺序依据不足')
-    data = {'manifest_sha256':receipt['sha256'], 'products':products, 'occurrences':occurrences,
+    data = provenance(manifest) | {'manifest_sha256':receipt['sha256'], 'products':products, 'occurrences':occurrences,
             'assets':assets, 'main_image_count':main_count, 'category_coverage':dict(counts),
             'coverage_note':'未采集到其他品类' if len(counts)==1 else '',
             'integrity':{'passed':not reasons, 'reasons':reasons}}

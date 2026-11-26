@@ -10,7 +10,7 @@ from .progress import nodes
 from .service import ServiceError
 from .domain import AgentError, PLATFORM_ACCESS_PAUSES, PLATFORM_ACCOUNT_PAUSES
 from .storage import file_hash
-from .tmall import product_link
+from .platforms.registry import LEGACY, identify
 from .workbench_history import WorkbenchHistory
 from .workbench_reasons import reason_fields
 
@@ -129,8 +129,8 @@ BUDGET_REASONS = {"budget_exceeded", "model_budget_exceeded"}
 
 def public_product_id(row):
     item=json.loads(row['data'] or '{}')
-    link=product_link(item.get('value',''))
-    return 'tmall:'+link['product_id'] if link else item.get('product_id')
+    link=identify(item.get('value',''))
+    return link['canonical_id'] if link else item.get('product_id')
 
 
 class WorkbenchView:
@@ -179,6 +179,8 @@ class WorkbenchView:
             from .workbench_collection import ROWS, item_state
             item=self.store.db.execute(ROWS+' AND i.run_id=?',(ident,)).fetchone()
             if item:collection_state=item_state(self.store,item)
+            if supplements:=self.store.get(ident,'collection_supplements','current'):
+                collection_state['supplements']=supplements['items']
             if job['status']=='completed' and (shortfall:=self.shortfall(ident)):collection_state['shortfall']=shortfall
         from .workbench_effects import LIBRARY_GENERATION
         library_effect = self.store.get(ident, LIBRARY_GENERATION, 'current')
@@ -604,7 +606,7 @@ class WorkbenchView:
             coverage = (learning.get("coverage") or {}).get("collected_images")
             public_id=product['id']
             if config.get('platform_options',{}).get('workbench_live') and bound and receipt.get('product_id'):
-                public_id='tmall:'+receipt['product_id']
+                public_id=receipt.get('platform',LEGACY)+':'+receipt['product_id']
             source_url = product.get("source_url") or ""
             rows.append({"id":public_id,"title":receipt.get("title") if bound else None,"category":product["category"],
                          "source_url":source_url if re.match(r"https?://", source_url) else None,

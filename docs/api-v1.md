@@ -226,3 +226,17 @@ Agent摘要及Run详情增加`codex_skill_exports`，每项含`name/entry/archiv
 | POST /v1/workbench/pipeline/{验收运行}/offline | 提交 `version` 后下线，历史包和已完成图仍可查看 |
 | GET /v1/workbench/pipeline/{验收运行}/download | 下载包含运行规则、参考图和 FIDELITY.md 的包 |
 | GET /v1/workbench/pipeline/{出图运行}/images/{图位} | 下载对应图位的最终图片 |
+
+## 第五轮平台账号与采集
+
+工作台提交商品沿用 POST /v1/workbench/collections。除 url、pipeline_version 外，可传 profile_id 指定当前平台已就绪的专用账号，并用 supplements 传入最多五条同品牌商品链接。返回任务按规范商品 ID 去重。新平台需要通过准入且开启对应环境开关。
+
+平台账号页通过 GET /v1/workbench/platform-accounts 查看平台版本、准入缺项、账号状态与改版工单。POST /v1/workbench/platform-accounts/add 接受 platform 和 label；login、confirm 两个动作接受 platform 和 profile_id。登录在独立 Chrome 配置中由操作者完成。
+
+新任务冻结 platform、platform_package_version 和 platform_package_sha256。改版候选使用本地命令 platform-repair-propose 生成；人工在工作台确认候选哈希后发布。recollect 以新版本创建任务，旧快照和旧版本任务保留。总开关 VSA_PLATFORM_REGISTRY_ENABLED=0 恢复原天猫入口。
+
+内部试采通过命令执行。例：<code>./agent --data-dir .agent-data platform-pilot 商品链接 --profile-id 专用账号ID</code>。该命令核对已复查的天猫真实回归、当前包的人工定稿夹具、实页勘察与审核人，再将采集结果写入本地数据目录的 platform-pilots。公开开关仍要求三套真实采集以及真实 Skill 验收。
+
+准入文件放在 platforms/admissions/平台ID/包SHA/review.json，reviewer 为审核人。survey、fixtures、captures、acceptance、tmall_regression 各列出证据文件的相对 file 和 sha256。证据 JSON 应给出 platform 和 is_mock。勘察按独立 product_id、store 和 category 计数，京东另核对 store_type。夹具含 reviewer、order_reviewed 和当前平台包哈希；采集记录含 store、complete、order_reviewed 和包哈希；真实验收含 run_id、passed 和包哈希；天猫回归还核对主图顺序人工确认。
+
+在本地数据目录配置独立的 platform-repair.json 后，空闲 Worker 会从已有故障快照提出一次修复建议。修复模型需要单独授权的文本预算和零出图额度。回放失败会留下结果，回放通过的候选进入人工审核。

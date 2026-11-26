@@ -254,8 +254,9 @@ class AgentConfig(StrictModel):
 
     @model_validator(mode="after")
     def consistent(self):
+        from .platforms.registry import for_adapter
         if self.collection_only and (
-            self.execution != 'custom' or self.platform_adapter != 'visual_style_agent.tmall:TmallPlatform'
+            self.execution != 'custom' or not for_adapter(self.platform_adapter)
             or not self.collect_full_reference_set or self.production_workflow_version is not None
             or self.image_adapter != 'disabled' or self.limits.image_calls != 0
             or self.provider_module or self.text_model or self.vision_model or self.model_budget or self.image_budget
@@ -809,7 +810,19 @@ VISUAL_TASKS = {'visual_measure':VisualMeasure, 'visual_rules':VisualRules, 'vis
            'visual_grade':BlindGrade}
 
 
+class RepairFile(StrictModel):
+    path: str = Field(min_length=1,max_length=180)
+    content: str = Field(max_length=2_000_000)
+
+
+class RepairSuggestion(StrictModel):
+    is_mock: bool
+    explanation: str = Field(min_length=1,max_length=3000)
+    files: list[RepairFile] = Field(max_length=32)
+
+
 TASK_SCHEMAS = {
+    'platform_repair':RepairSuggestion,
     **VISUAL_TASKS,
     "observe": Observation, "initialize": Style, "choose": Choice,
     "compare": Comparison, "revise": Style, "synthesize": Style,
@@ -1012,6 +1025,7 @@ class DetectedIdentity(StrictModel):
 
 
 class LinkVerdict(StrictModel):
+    reason_detail: str | None = Field(default=None,max_length=500)
     status: Literal["valid","invalid","error","needs_input"]
     reason: str
     identity: DetectedIdentity = Field(default_factory=DetectedIdentity)

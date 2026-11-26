@@ -1,11 +1,12 @@
 """Live workbench queue and its durable item controls."""
+from .platforms import registry
 import json
 import time
 
 from .browser_session import ChromiumSession, account_store, detect_identity, profile_key
 from .domain import AgentError, BatchItem, Cancelled, LeaseLost, LinkVerdict, NeedsInput, PLATFORM_ACCESS_PAUSES, ProductUnavailable
 from .storage import canonical, write_json
-from .tmall import TmallPlatform, product_link
+from .platforms.registry import identify as product_link
 from .workbench_verification import KIND, WINDOW_TIMEOUT, active, continue_queued_collection, reserve, verification_key
 
 ROWS = """SELECT i.*, b.request, c.status AS check_status, c.lease_until,
@@ -28,11 +29,13 @@ def row_for(store, ident):
 
 
 def options_for(row):
-    return json.loads(row['request'])['config']['platform_options']
+    return json.loads(row['request'])['config'].get('platform_options',{})
 
 
 def live_options(row):
-    return options_for(row) | {'workbench_live':True,'account_id':None,'headless':False,'collection_auth_check':True}
+    options=options_for(row)
+    account=options.get('account_id') if options.get('platform',registry.LEGACY)!=registry.LEGACY else None
+    return options | {'workbench_live':True,'account_id':account,'headless':False,'collection_auth_check':True}
 
 
 def queued(store):
@@ -87,7 +90,14 @@ def item_state(store, row, positions=None):
     elif row['run_status']=='completed':stage='completed'
     elif reason in PLATFORM_ACCESS_PAUSES or verdict_reason in PLATFORM_ACCESS_PAUSES:stage='restricted'
     elif reason in {'login','captcha'} or verdict_reason in {'login','captcha'}:stage='needs_login'
-    return {'stage':stage,'platform':'tmall','platform_label':'天猫','item_id':item,
+    elif reason=='needs_platform_update' or verdict_reason=='needs_platform_update':stage='needs_platform_update'
+    options=options_for(row)
+    package=registry.installed()[options.get('platform',registry.LEGACY)]
+    return {'stage':stage,'platform':package.config.id,'platform_label':package.config.display_name,'item_id':item,
+        'platform_issue':(json.loads(row['result'] or '{}').get('reason_detail') or
+                          store.get(row['run_id'],'waiting','current',{}).get('message') if stage=='needs_platform_update' else None),
+        'platform_package_version':options.get('platform_package_version'),
+        'platform_package_sha256':options.get('platform_package_sha256'),
         'account_display':identity.get('nick_display'),'restricted_until':risk.get('restricted_until'),
         'deadline':progress.get('deadline') if stage=='awaiting_login' else None,
         'challenge':stage=='awaiting_login' and progress.get('reason')=='captcha',
@@ -136,15 +146,21 @@ def check_one(worker, collection_worker):
             complete_stop(store,row)
         candidates=queued(store)
         if not candidates:return False,None
-        row=candidates[0]
-        if store.get(row['id'],CONTROL,'stop') or row['run_status'] in {'running','cancelling'}:return False,None
-        if row['run_status']=='queued' and (row['next_run_at']>now or
-            not json.loads(row['run_config'])['platform_options'].get('workbench_live')):return False,None
-        if row['check_status']=='running' and (row['lease_until'] or 0)>now:return False,None
-        if (json.loads(row['result'] or '{}').get('retry_at') or 0)>now:return False,None
-        options=live_options(row)
-        resource=profile_key(options)
-        if active(store.get(resource,KIND,'current',{})):return False,None
+        # The first task for each profile owns its place. Other profiles may run independently.
+        blocked_profiles=set()
+        for row in candidates:
+            options=live_options(row)
+            resource=profile_key(options)
+            if resource in blocked_profiles:continue
+            blocked_profiles.add(resource)
+            if store.get(row['id'],CONTROL,'stop') or row['run_status'] in {'running','cancelling'}:continue
+            if row['run_status']=='queued' and (row['next_run_at']>now or
+                not json.loads(row['run_config'])['platform_options'].get('workbench_live')):continue
+            if row['check_status']=='running' and (row['lease_until'] or 0)>now:continue
+            if (json.loads(row['result'] or '{}').get('retry_at') or 0)>now:continue
+            if not active(store.get(resource,KIND,'current',{})):break
+        else:
+            return False,None
         item=row['id']
         token=row['token']+1
         attempt=reserve(store,options,item,automatic=True)
@@ -165,9 +181,17 @@ def check_one(worker, collection_worker):
 
     request=store.get(item,CONTROL,'check',{})
     options['collection_guard']=guard
+    options['asset_directory']=str(store.root/'intake'/'platform-diagnostics'/item)
     try:
         try:
-            with ChromiumSession(options) as session:
+            package=registry.pinned(options)
+            if package.config.id==registry.LEGACY:
+                session_type=ChromiumSession if package.path.parent==registry.ROOT else package.module('session').ChromiumSession
+            else:
+                from .platforms.dom_session import ProductSession
+                options['manual_product_recheck']=request.get('mode') in {'verify','recheck'}
+                session_type=ProductSession
+            with session_type(options) as session:
                 def progress(value, **metadata):
                     with store.transaction():stage(store,item,value,**metadata)
 
@@ -258,6 +282,25 @@ def verdict(error):
 
 def inspect(store,row,session,request,progress):
     url=json.loads(row['data'])['value']
+    if session.options.get('platform',registry.LEGACY)!=registry.LEGACY:
+        account=session.options['account_id']
+        paused=store.db.execute("SELECT reason FROM resource_pauses WHERE resource=?",('account:'+account,)).fetchone()
+        if paused and request.get('mode') not in {'recheck','verify'}:
+            raise NeedsInput(paused[0], '平台账号等待人工复查')
+        if row['run_status']=='queued' and frozen_account(row)!=account:
+            raise NeedsInput('login','专用账号与任务冻结的身份不符')
+        collector=registry.collector(session.options)
+        risk_file=session.account_directory/'risk.json'
+        risk=json.loads(risk_file.read_bytes()) if risk_file.is_file() else {}
+        affected=(risk.get('verification_url') or url) if risk.get('status')=='paused' else url
+        result=collector.validate_url(affected,session=session)
+        if result['status']=='valid' and (paused or risk.get('status')=='paused'):
+            session.confirm_access(affected)
+            with store.transaction():
+                store.db.execute("DELETE FROM resource_pauses WHERE resource=?",('account:'+account,))
+        if result['status']=='valid' and affected!=url:
+            result=collector.validate_url(url,session=session)
+        return result
     mode=request.get('mode')
     preopened=False
     if mode=='recheck':progress('rechecking')
@@ -274,7 +317,7 @@ def inspect(store,row,session,request,progress):
     if (reason in PLATFORM_ACCESS_PAUSES and mode!='recheck') or (reason=='captcha' and mode!='verify'):
         return {'status':'needs_input','reason':reason,'identity':{}}
     if not reason and row['run_reason'] in {'login','captcha'}:reason=row['run_reason']
-    platform=TmallPlatform(session.options)
+    platform=registry.collector(session.options)
     access_check=reason in PLATFORM_ACCESS_PAUSES | {'captcha'}
     target=(risk.get('verification_url') or url) if access_check else url
     if access_check:
@@ -288,7 +331,7 @@ def inspect(store,row,session,request,progress):
             if reason in PLATFORM_ACCESS_PAUSES | {'captcha'}:
                 return {'status':'needs_input','reason':reason,'identity':{}}
             access_check=False
-        platform=TmallPlatform(session.options)
+        platform=registry.collector(session.options)
         result=platform.validate_url(target,session=session,preopened=True)
     if result['status']!='valid':
         if access_check and result['reason'] not in {'login','captcha','platform_budget'}:
@@ -379,6 +422,11 @@ def save_result(store,row,result,session,scheduler):
     result=LinkVerdict.model_validate(result).model_dump(exclude_none=True)
     item=row['id']
     current=row_for(store,item)
+    if result['reason']=='needs_platform_update':
+        from .platforms.repair import record_issue
+        identity=registry.identify(json.loads(row['data'])['value'])
+        snapshot=store.root/'intake'/'platform-diagnostics'/item/'.diagnostics'/(identity['product_id']+'.json')
+        record_issue(store,item,options_for(row),result.get('reason_detail') or '主图区为空',snapshot)
     if store.get(item,CONTROL,'stop'):raise Cancelled('Workbench collection removed')
     if session and session.identity:
         record(store,item,IDENTITY,'current',session.identity | {'resolved_at':time.time()})
@@ -413,14 +461,14 @@ def save_result(store,row,result,session,scheduler):
         scheduler.cancel(run['id'])
         record(store,run['id'],CONTROL,'hidden',{'item':item})
         store.db.execute("UPDATE batch_items SET status='validating',run_id=NULL WHERE id=?",(item,))
-    from .production import TMALL_REFERENCE_COUNT
+    from .production import REFERENCE_COUNT
     submission=json.loads(row['request'])
     # 种子 + 同店参考共六款，与生产蒸馏的商品数一致。
-    submission['config']['reference_count']=TMALL_REFERENCE_COUNT
+    submission['config']['reference_count']=REFERENCE_COUNT
     submission['config']['platform_options'].update(workbench_live=True,account_id=account,discovery_scope='same_store')
-    identity=result['identity'] | {'product_id':'tmall:'+result['identity']['product_id']}
+    identity=result['identity'] | {'product_id':options_for(row).get('platform',registry.LEGACY)+':'+result['identity']['product_id']}
     data=BatchItem.model_validate(json.loads(row['data']) | identity).model_dump()
-    evidence=json.loads(row['evidence'] or '[]')+[{'source':'tmall_platform','value':identity}]
+    evidence=json.loads(row['evidence'] or '[]')+[{'source':options_for(row).get('platform',registry.LEGACY)+'_platform','value':identity}]
     Intake(store).group(item,row['batch_id'],data,evidence,submission)
     grouped=row_for(store,item)
     return grouped['run_id'] if grouped['status']=='grouped' else None

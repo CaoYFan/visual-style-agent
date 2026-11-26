@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .platforms import registry
 import http.client
 import ipaddress
 import json
@@ -93,8 +94,11 @@ def product_metadata(value):
 def probe_url(value: str, fetch=fetch_page):
     try:
         url=canonical_url(value)
-        from .tmall import product_link, page_matches
-        tmall=product_link(url)
+        from .platforms import registry
+        product=registry.identify(url)
+        if product is None:
+            # Preserve legacy rejection of malformed product paths on the original host.
+            registry.bundled()[registry.LEGACY].module("adapter").product_link(url)
         parts=urlsplit(url)
         if parts.scheme=="mock":
             path=[p for p in parts.path.split("/") if p]
@@ -128,8 +132,8 @@ def probe_url(value: str, fetch=fetch_page):
                 try:identity=product_metadata(json.loads(script))
                 except (ValueError,TypeError):continue
                 if identity:break
-            if tmall and not page_matches(tmall,url,identity):
-                return {"status":"needs_input","reason":"tmall_session_verification_required","http_status":status,"final_url":url,"identity":{}}
+            if product and (registry.identify(url)!=product or identity.get("product_id")!=product["product_id"] or not identity.get("brand") or not identity.get("category")):
+                return {"status":"needs_input","reason":product["platform"]+"_session_verification_required","http_status":status,"final_url":url,"identity":{}}
             if identity.get("brand"):
                 identity["brand"]["namespace"]="web:"+urlsplit(url).hostname.casefold()
             return {"status":"valid","reason":"http_reachable","http_status":status,"final_url":url,"identity":identity}
@@ -181,6 +185,14 @@ class Ingress:
         if prior:
             if prior[0]!=fingerprint:raise AgentError("Batch key reused with different input")
             return ident
+        package=registry.for_adapter(submission['config']['platform_adapter'])
+        if package and package.config.id!=registry.LEGACY:
+            from .platforms.admission import missing_evidence
+            missing=missing_evidence(package)
+            if not registry.registry_enabled() or os.environ.get(package.config.live_env)!='1' or missing:
+                raise AgentError(package.config.display_name+'尚未开放。'+'、'.join(missing))
+        if package and registry.registry_enabled():
+            submission['config']['platform_options'].update(package.stamp)
         prepared=[]
         for source in submission["items"]:
             try:
@@ -330,7 +342,7 @@ class LinkWorker:
                         if current.get('id')==attempt['id']:
                             self.store.db.execute('DELETE FROM records WHERE job=? AND kind=? AND key=?',(resource,KIND,'current'))
                 browser.callback(release)
-            lease_seconds=90 if submission["config"]["platform_adapter"]=="visual_style_agent.tmall:TmallPlatform" else 15
+            lease_seconds=90 if registry.for_adapter(submission["config"]["platform_adapter"]) else 15
             self.store.db.execute("UPDATE link_checks SET status='running',owner=?,token=?,lease_until=?,attempts=attempts+1,started_at=? WHERE item_id=?",
                                  (self.owner,token,started+lease_seconds,started,row["item_id"]))
         item=json.loads(row["data"])
@@ -340,9 +352,10 @@ class LinkWorker:
         refused=None;session=None;ident=None
         if v2 and config['execution']=='mock' and urlsplit(item['value']).scheme!='mock':refused='unsupported_platform'
         elif v2 and config['execution']!='mock' and adapter!='visual_style_agent.frozen_platform:FrozenPlatform':
-            from .tmall import product_link
             try:
-                if adapter!='visual_style_agent.tmall:TmallPlatform' or not product_link(item['value']):refused='unsupported_platform'
+                package=registry.for_adapter(adapter)
+                link=registry.identify(item['value'])
+                if not package or not link or link['platform']!=package.config.id:refused='unsupported_platform'
                 elif config['platform_options'].get('source_mode','browser')!='browser' and not config['platform_options'].get('capture_manifest'):
                     refused='unsupported_platform'
             except (ValueError,AgentError):refused='not_product_page'
@@ -351,7 +364,7 @@ class LinkWorker:
             elif self.validator is isolated_probe and submission['config']['platform_adapter']=='visual_style_agent.frozen_platform:FrozenPlatform':
                 from .frozen_platform import FrozenPlatform
                 result=FrozenPlatform(submission['config']['platform_options']).validate_url(item['value'])
-            elif self.validator is isolated_probe and submission["config"]["platform_adapter"]=="visual_style_agent.tmall:TmallPlatform":
+            elif self.validator is isolated_probe and registry.for_adapter(submission["config"]["platform_adapter"]):
                 account=submission["config"]["platform_options"].get("account_id")
                 paused=account and self.store.db.execute("SELECT reason FROM resource_pauses WHERE resource=?",("account:"+str(account),)).fetchone()
                 held=account and self.store.db.execute("SELECT 1 FROM collection_holds WHERE resource=?",("account:"+str(account),)).fetchone()
@@ -369,9 +382,8 @@ class LinkWorker:
                 if reason:result={'status':'needs_input','reason':reason,'identity':{}}
                 elif integrated:
                     from .browser_session import ChromiumSession
-                    from .tmall import TmallPlatform
                     session=browser.enter_context(ChromiumSession(options))
-                    result=TmallPlatform(options).validate_url(item['value'],session=session)
+                    result=registry.collector(options).validate_url(item['value'],session=session)
                 else:result=isolated_probe(item['value'],options)
             else:result=self.validator(item["value"])
         except NeedsInput as error:
@@ -411,7 +423,7 @@ class LinkWorker:
                 item=BatchItem.model_validate(item).model_dump()
                 submission=json.loads(self.store.db.execute("SELECT request FROM batches WHERE id=?",(row["batch_id"],)).fetchone()[0])
                 evidence=json.loads(row["evidence"] or "[]")+[{"source":result.get("reason","validation"),"value":result.get("final_url",item["value"])}]
-                if result.get("identity"):evidence.append({"source":{'visual_style_agent.tmall:TmallPlatform':'tmall_platform','visual_style_agent.frozen_platform:FrozenPlatform':'frozen_collection'}.get(submission['config']['platform_adapter'],'page_jsonld'),"value":result["identity"]})
+                if result.get("identity"):evidence.append({"source":{registry.installed()[registry.LEGACY].spec:'tmall_platform','visual_style_agent.frozen_platform:FrozenPlatform':'frozen_collection'}.get(submission['config']['platform_adapter'],'page_jsonld'),"value":result["identity"]})
                 Intake(self.store).group(row["item_id"],row["batch_id"],item,evidence,submission)
                 Ingress(self.store).release_local(row["batch_id"],submission)
                 if integrated:
@@ -493,7 +505,6 @@ def start_link_workers(root: Path, stop: threading.Event, validator=isolated_pro
 
 if __name__=="__main__":
     if len(sys.argv)==3 and sys.argv[2]=="--tmall":
-        from .tmall import TmallPlatform
-        result=TmallPlatform(json.load(sys.stdin)).validate_url(sys.argv[1])
+        result=registry.collector(json.load(sys.stdin)).validate_url(sys.argv[1])
     else:result=probe_url(sys.argv[1])
     print(canonical(result))

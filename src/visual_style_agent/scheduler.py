@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .platforms import registry
 import json
 import time
 import uuid
@@ -168,7 +169,7 @@ class Scheduler:
                 if account and run['config'].get('collection_only'):
                     from .workbench_verification import in_progress
                     if in_progress(self.store,run['config']['platform_options'], excluding=verification_item):continue
-                if account and run['config']['platform_adapter']=='visual_style_agent.tmall:TmallPlatform':
+                if account and registry.for_adapter(run['config']['platform_adapter']):
                     risk=self.account_risk(account,run['config']['platform_options'])
                     if risk.get('status')=='paused' and risk.get('reason') in PLATFORM_ACCOUNT_PAUSES | {'captcha'}:
                         reason=risk['reason'] if risk['reason']!='captcha' or run['config'].get('collection_only') else 'platform_restricted'
@@ -298,12 +299,12 @@ class Scheduler:
             not isinstance(detected_at,(int,float)) or verified_at>=detected_at)
 
     def collection_login_verified(self,run):
-        from .browser_session import session_status
+        from .platforms.accounts import session_report as session_status
         state=session_status({'session_directory':str(self.store.root/'platform-sessions')} | run['config']['platform_options'])
         return state['status']=='authenticated' and not state['verification_required']
 
     def collection_session_recovered(self,resource,options):
-        from .browser_session import session_status
+        from .platforms.accounts import session_report as session_status
         risk=self.account_risk(resource,options)
         pause=self.store.db.execute('SELECT reason FROM resource_pauses WHERE resource=?',(resource,)).fetchone()
         return (risk.get('status')!='paused'

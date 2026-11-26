@@ -1,0 +1,201 @@
+"""A dedicated Chrome session for packages that verify a rendered product page."""
+from contextlib import ExitStack
+import hashlib
+import json
+import os
+import random
+from pathlib import Path
+import time
+from urllib.parse import urlsplit, urlunsplit
+
+from playwright.sync_api import sync_playwright
+
+from ..collection_metrics import CollectionMetrics
+from .pacing import AccountPacing, effective_pacing
+from ..domain import AgentError, NeedsInput, ProductUnavailable
+from ..storage import single_task_lock, write_json
+from .accounts import IdentityProbe
+from .admission import missing_evidence
+from .registry import identify, pinned
+
+
+class ProductSession(AccountPacing):
+    def __init__(self, options, *, pilot=False):
+        self.pilot = pilot
+        self.options = options
+        self.package = pinned(options)
+        self.identity = None
+        self.page_snapshot = None
+        self.target_url = None
+        self.response_gate = None
+        self.stack = ExitStack()
+        self.timeout=45
+        self.random=random.SystemRandom()
+        self.slow_navigation_count=0
+        self.batch_boundary=False
+        self.pacing=effective_pacing(self.package.config.model_extra.get('pacing',{}), options.get('pacing'), pilot=pilot)
+
+    def __enter__(self):
+        cfg = self.package.config
+        if missing_evidence(self.package, pilot=self.pilot) or not self.pilot and os.environ.get(cfg.live_env) != '1':
+            raise NeedsInput('platform_not_admitted', cfg.display_name + '仍在勘察或尚未开放')
+        try:
+            directory = Path(self.options['profile_directory']).resolve()
+            base = Path(self.options['session_directory']).resolve()
+            if directory.parent != base or base.name != cfg.id:
+                raise AgentError('专用账号配置与平台不符')
+            account = self.options['account_id']
+            self.account_directory = base/'accounts'/hashlib.sha256(account.encode()).hexdigest()
+            for lock in (self.account_directory, directory):
+                self.stack.enter_context(single_task_lock(lock, reentrant=False))
+            state = json.loads((directory/'account.json').read_bytes())
+            binding = json.loads((directory/'account-binding.json').read_bytes())
+            if state.get('status') != 'ready' or binding != {'platform': cfg.id, 'account_id': account} or state.get('account_id') != account:
+                raise NeedsInput('login', '请核对专用账号的登录状态')
+            risk_file=self.account_directory/'risk.json'
+            risk=json.loads(risk_file.read_bytes()) if risk_file.is_file() else {}
+            if (risk.get('restricted_until') or 0)>time.time():
+                raise NeedsInput('platform_restricted','平台提示的限制时间尚未结束',retry_at=risk['restricted_until'])
+            if risk.get('status')=='paused' and not self.options.get('manual_product_recheck'):
+                raise NeedsInput(risk.get('reason','login'),'账号需要复查原商品')
+            self.directory = directory
+            self.account_label = state['label']
+            self.batch_directory = self.account_directory/'navigation-batch'
+            measurement=self.options.get('asset_directory') or self.account_directory
+            self.metrics=self.stack.enter_context(CollectionMetrics(measurement,self.pacing.cdn_concurrency).attempt())
+            self.metrics.configure_pacing(self.pacing.model_dump())
+            driver = self.stack.enter_context(sync_playwright())
+            self.context = driver.chromium.launch_persistent_context(str(directory/'chromium'), channel='chrome', headless=False)
+            self.stack.callback(self.context.close)
+            self.probe = IdentityProbe(self.context, cfg)
+            self.page = self.context.new_page()
+            self.media_responses = {}
+            self.page.on('response', self.observe_image)
+            return self
+        except BaseException as exc:
+            self.stack.close()
+            if isinstance(exc, AgentError) and 'Another task is running' in str(exc):
+                raise NeedsInput('resource_busy', '专用账号正被占用') from exc
+            raise
+
+    def __exit__(self, *exc):
+        self.stack.__exit__(*exc)
+
+    def guard(self):
+        callback = self.options.get('collection_guard')
+        if callback:
+            callback()
+
+    def check_account_pause(self):
+        path=self.account_directory/'risk.json'
+        risk=json.loads(path.read_bytes()) if path.is_file() else {}
+        if risk.get('status')=='paused' and not self.options.get('manual_product_recheck'):
+            raise NeedsInput(risk.get('reason','login'),'专用账号仍在等待人工复查')
+
+    def pause(self, reason):
+        path = self.directory/'account.json'
+        state = json.loads(path.read_bytes())
+        state.update(status='paused' if reason == 'platform_restricted' else 'needs_verification', reason=reason)
+        write_json(path, state)
+        risk_file=self.account_directory/'risk.json'
+        prior=json.loads(risk_file.read_bytes()) if risk_file.is_file() else {}
+        if prior.get('status')=='paused' and prior.get('reason')=='platform_restricted':reason='platform_restricted'
+        original=prior.get('verification_url') if prior.get('status')=='paused' else None
+        write_json(risk_file,prior | {'status':'paused','reason':reason,'verification_url':original or self.target_url,
+                                   'detected_at':time.time()})
+        raise NeedsInput(reason, '专用账号需要人工复查')
+
+    def confirm_access(self, canonical):
+        due=time.time()+self.pacing.verification_cooldown_seconds
+        state=self.navigation_activity()
+        state.update(verification_cooldown_until=due,next_navigation_at=max(due,state.get('next_navigation_at',0)))
+        write_json(self.account_directory/'activity.json',state)
+        self.wait_until(due)
+        self.check_risk()
+        if identify(self.page.url)!=identify(canonical):
+            self.pause('platform_restricted')
+        write_json(self.account_directory/'risk.json',{'status':'active','access_verified':True,
+                                                      'verified_at':time.time(),'verification_url':canonical})
+
+    def observe_image(self, response):
+        parts=urlsplit(response.url)
+        if (response.request.resource_type in ('document','xhr','fetch') and parts.hostname and
+                any(parts.hostname==host or parts.hostname.endswith('.'+host) for host in self.package.config.risk['domains'])):
+            if response.status in (403,429):self.response_gate='platform_restricted'
+            elif response.status==401 and not self.response_gate:self.response_gate='login'
+        if response.request.resource_type!='image' or response.status!=200:
+            return
+        if (parts.scheme=='https' and parts.hostname and not parts.username and not parts.password and
+                any(parts.hostname==host or parts.hostname.endswith('.'+host) for host in self.package.config.media['hosts'])):
+            # Keep handles for images actually delivered by this page, without persisting signed query strings.
+            url=urlunsplit((parts.scheme,parts.netloc,parts.path,'',''))
+            if len(self.media_responses)<600:self.media_responses[url]=response
+
+    def delivered_image(self, url):
+        response=self.media_responses.get(url)
+        if not response:return None
+        from playwright.sync_api import Error
+        try:
+            if int(response.headers.get('content-length') or 0)>25_000_000:
+                raise NeedsInput('needs_evidence','页面图片超过归档上限')
+            return response.body()
+        except Error:
+            return None
+
+    def check_risk(self):
+        self.guard()
+        page = self.page
+        if self.response_gate:self.pause(self.response_gate)
+        if urlsplit(page.url).hostname == urlsplit(self.package.config.risk['login_url']).hostname:
+            self.pause('login')
+        gate = page.evaluate("""() => {
+          const visible = el => !!el.getBoundingClientRect().width && !!el.getBoundingClientRect().height;
+          if ([...document.querySelectorAll('iframe')].some(el=>visible(el) && /captcha|punish|verify|passport|login\\./i.test(el.src))) return true;
+          return /安全验证|访问受限|访问被拒绝|验证码/.test(document.title) ||
+            /请完成安全验证|当前访问受限|请拖动滑块/.test(document.body.innerText.slice(0,3000));
+        }""")
+        if gate:
+            self.pause('platform_restricted')
+        if self.probe.current() != self.options['account_id']:
+            self.pause('login')
+        self.identity = {'account_id': self.options['account_id'], 'nick_display': self.account_label}
+
+    def read(self, url):
+        link = identify(url)
+        if not link or link['platform'] != self.package.config.id:
+            raise ProductUnavailable('链接没有指向所选平台的商品')
+        canonical = link['canonical_url']
+        if self.page_snapshot and self.page_snapshot[0] == canonical and identify(self.page.url) == link:
+            self.check_risk()
+            return self.page_snapshot[1]
+        self.target_url = canonical
+        self.before_collection_navigation('navigate',access_check=self.page_snapshot is None)
+        if self.probe.rule:
+            self.probe.member = None
+        self.media_responses.clear()
+        start=time.monotonic()
+        try:
+            response = self.page.goto(canonical, wait_until='domcontentloaded', timeout=45000)
+        finally:
+            self.record_navigation_duration(time.monotonic()-start)
+            self.finish_navigation_batch()
+        if response and response.status in (401, 403, 429):
+            self.pause('platform_restricted')
+        if response and response.status in (404, 410):
+            raise ProductUnavailable('商品已下架或档期结束')
+        self.page.wait_for_timeout(3500)
+        self.check_risk()
+        if identify(self.page.url) != link:
+            raise ProductUnavailable('商品已下架或跳转到其他页面')
+        script = (self.package.path/'snapshot.js').read_text()
+        data = self.page.evaluate(script)
+        selector = self.package.config.model_extra.get('detail_anchor')
+        if selector and not data.get('unavailable') and not any(r['role']=='detail' for r in data.get('images',[])):
+            anchor=self.page.locator(selector).first
+            if anchor.count():
+                anchor.scroll_into_view_if_needed(timeout=5000)
+                self.page.wait_for_timeout(1500)
+                self.check_risk()
+                data=self.page.evaluate(script)
+        self.page_snapshot = canonical, data
+        return data

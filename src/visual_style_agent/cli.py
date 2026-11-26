@@ -144,6 +144,14 @@ def main(argv=None):
     parser.add_argument("--data-dir",type=Path,default=Path(".agent-data"))
     parser.add_argument("--project",type=Path,default=Path(__file__).resolve().parents[2])
     sub=parser.add_subparsers(dest="command",required=True)
+    cmd=sub.add_parser("platform-pilot",help="用已审核的平台包和专用账号冻结一套内部验收样本")
+    cmd.add_argument("url")
+    cmd.add_argument("--profile-id")
+    cmd=sub.add_parser("platform-repair-propose",help="回放平台包修复建议并提交人工审核")
+    cmd.add_argument("ticket")
+    mode=cmd.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--proposal",type=Path)
+    mode.add_argument("--config",type=Path,help="使用已授权的独立文本模型配置生成修复建议")
     for command in ["create","demo","execute"]:
         cmd=sub.add_parser(command)
         cmd.add_argument("--config",type=Path)
@@ -269,6 +277,37 @@ def main(argv=None):
             cmd.add_argument("--references-from",type=Path)
     sub.add_parser("doctor")
     args=parser.parse_args(argv)
+    if args.command=='platform-pilot':
+        from .platforms.accounts import choose
+        from .platforms.admission import missing_evidence
+        from .platforms.dom_session import ProductSession
+        from .platforms.registry import installed, LEGACY, resolve
+        from .storage import digest
+        try:
+            link=resolve(args.url)
+            package=installed()[link['platform']]
+            if package.config.id==LEGACY:raise AgentError('天猫使用现有工作台复查和采集入口')
+            if missing:=missing_evidence(package,pilot=True):raise AgentError('内部试采缺少'+'、'.join(missing))
+            options=choose(args.data_dir,package.config.id,args.profile_id) | package.stamp
+            directory=args.data_dir/'platform-pilots'/package.config.id/package.sha256/digest([link['canonical_id'],options['account_id']])
+            options.update(seed_url=link['canonical_url'],asset_directory=str(directory))
+            with ProductSession(options,pilot=True) as session:
+                result=package.factory()(options).collect_reference_set(session=session)
+            print(json.dumps({'manifest':str(directory/'reference-set.json'),'products':len(result['products']),
+                              'insufficient_products':result['insufficient_products']},ensure_ascii=False))
+            return 0
+        except (AgentError,ValueError,OSError) as error:
+            print(str(error),file=sys.stderr)
+            return 1
+    if args.command=='platform-repair-propose':
+        from .platforms.repair import propose,generate
+        if args.config:
+            record=generate(args.data_dir,args.ticket,read_config(args.config),args.project)
+        else:
+            proposal=json.loads(args.proposal.read_bytes())
+            record=propose(args.data_dir,args.ticket,proposal['files'],proposal['explanation'])
+        print(json.dumps({k:record[k] for k in ('id','status','candidate_version','report')},ensure_ascii=False))
+        return 0
     if args.command=='reference-review':
         from .reference_selection import export_review
         try:result=export_review(args.manifest,args.output,args.review)
@@ -287,14 +326,14 @@ def main(argv=None):
                 result=login(options,args.url,args.timeout)
             elif args.command=="platform-session":result=session_status(options)
             else:
-                from .tmall import TmallPlatform
+                from .platforms.registry import collector
                 options.update(seed_url=args.url,source_mode="browser",asset_directory=str(args.output.resolve()),headless=args.headless,max_images=args.max_images,media_scope=args.media_scope)
                 if args.command=="platform-reference-collect":
                     options.update(discovery_count=args.count,discovery_pages=args.max_pages)
                     if args.references_from:options["reference_manifest"]=str(args.references_from.resolve())
-                    result=TmallPlatform(options).collect_reference_set()|{"session":session_status(options)}
+                    result=collector(options).collect_reference_set()|{"session":session_status(options)}
                 else:
-                    result=TmallPlatform(options).collect("seed")
+                    result=collector(options).collect("seed")
                     manifest=Path(result["asset"]).with_suffix(".source.json")
                     result={"product":result,"source_manifest":str(manifest),"collection":json.loads(manifest.read_text()),"session":session_status(options)}
             print(json.dumps(result,ensure_ascii=False,indent=2));return 0

@@ -1,0 +1,71 @@
+{
+  "id": "vip",
+  "display_name": "唯品会",
+  "version": "0.1.0",
+  "live_env": "VSA_VIP_LIVE_ENABLED",
+  "adapter": "ProductCollector",
+  "match": [
+    {
+      "host": "detail.vip.com",
+      "path": "/detail-([1-9][0-9]{0,19}-[1-9][0-9]{0,19})\\.html"
+    },
+    {
+      "host": "m.vip.com",
+      "path": "/product-([1-9][0-9]{0,19}-[1-9][0-9]{0,19})\\.html"
+    }
+  ],
+  "short_links": [],
+  "canonical_url": "https://detail.vip.com/detail-{product_id}.html",
+  "regions": {
+    "main": "主图轮播及缩略图顺序",
+    "detail": "商品图文详情",
+    "sku": "颜色和规格关联图",
+    "notice": "平台固定说明图"
+  },
+  "media": {
+    "hosts": [
+      "appsimg.com",
+      "vpimg2.com",
+      "vipstatic.com"
+    ]
+  },
+  "capabilities": {
+    "session": "browser_profile",
+    "account_hold": true,
+    "store_discovery": true,
+    "variants": true
+  },
+  "limits": {
+    "max_images": 120,
+    "reference_count": 5
+  },
+  "risk": {
+    "login_url": "https://passport.vip.com/login",
+    "domains": [
+      "vip.com"
+    ],
+    "logged_in_probe": [],
+    "identity_response": {
+      "host": "mapi-pc.vip.com",
+      "path": "/vips-mobile/rest/user/pc/info/get",
+      "field": "user_id"
+    }
+  },
+  "pacing": {},
+  "category_terms": [
+    "羊毛衫",
+    "针织衫",
+    "毛衫",
+    "毛衣",
+    "背心",
+    "吊带",
+    "套头衫",
+    "大衣",
+    "棉服",
+    "衬裙",
+    "裙子",
+    "上衣",
+    "连体衣"
+  ],
+  "match_campaign": true
+}

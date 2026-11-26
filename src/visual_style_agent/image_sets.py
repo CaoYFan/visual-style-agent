@@ -24,9 +24,9 @@ def source_album(loaded):
 
 
 def product_sequence(source):
-    from .tmall_browser import PLATFORM_NOTICE_IMAGE
+    from .platforms.contract import platform_notice
     sequence=source['design']['sequence']
-    excluded=[r['occurrence_id'] for r in sequence if r.get('source_role')=='notice' and PLATFORM_NOTICE_IMAGE in r.get('source_url','')]
+    excluded=[r['occurrence_id'] for r in sequence if platform_notice(r)]
     supplemental=set(source.get('variant_inventory',{}).get('supplemental_occurrence_ids',[]))
     return [r for r in sequence if r['occurrence_id'] not in supplemental and r['occurrence_id'] not in excluded],excluded
 

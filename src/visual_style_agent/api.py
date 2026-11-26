@@ -96,7 +96,9 @@ class Handler(BaseHTTPRequestHandler):
         skill_generation = workbench and len(parts)==6 and parts[2]=='skills' and parts[5]=='generation'
         effect_action = workbench and len(parts)==5 and parts[2]=='runs' and parts[4] in {'tokens','effect-cancel','final-review','album-copy'}
         pipeline_action = workbench and len(parts)==5 and parts[2]=="pipeline" and parts[4] in {"generate","continue","redo","reference","offline"}
-        allowed = (pipeline_action or skill_generation or effect_action or path=='/v1/workbench/collections' or workbench and len(parts)==5 and parts[2]=='items'
+        account_action=workbench and len(parts)==4 and parts[2]=="platform-accounts" and parts[3] in {"add","login","confirm"}
+        repair_action=workbench and len(parts)==5 and parts[2]=='platform-repairs' and parts[4] in {'approve','reject','recollect'}
+        allowed = (repair_action or account_action or pipeline_action or skill_generation or effect_action or path=='/v1/workbench/collections' or workbench and len(parts)==5 and parts[2]=='items'
             and parts[4] in {'verify','retry','recheck','tokens','effects','effect-cancel','effect-assets','final-review','redistill','skill-review','model-switch'} or workbench and len(parts)==4 and parts[2]=='items' and self.command=='DELETE') if write else (workbench or len(parts)==5 and parts[:2]==['v1','runs'] and parts[3]=='artifacts')
         if allowed and self._same_origin_browser():
             try:cookie=SimpleCookie(self.headers.get('Cookie','')).get('vsa_workbench')
@@ -152,6 +154,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._headers(200,'image/png' if len(parts)==6 else 'application/zip',len(binary))
                 self.wfile.write(binary)
                 return None
+            if path=="/v1/workbench/platform-accounts":
+                from .platforms.accounts import accounts
+                from .platforms.repair import queue
+                return 200,{"platforms":accounts(service.store.root),"repairs":queue(service.store.root)}
             if path=="/v1/workbench/skills":return 200,{"skills":view.skills()}
             if path=="/v1/workbench/skill-runs":return 200,{"runs":view.skill_runs()}
             if len(parts)==4 and parts[2]=='skill-runs':return 200,view.skill_run_detail(parts[3])

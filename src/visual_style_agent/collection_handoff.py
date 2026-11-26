@@ -6,6 +6,7 @@ then waits at ``production_start``. Auto-distillation (enabled by ``auto-distill
 directory) starts the first completed collection, one at a time, and confirms that start itself;
 the run-wide token ceiling is then the only routine stop (see ``grant_tokens``).
 """
+from .platforms.contract import provenance
 import copy
 from decimal import Decimal
 import json
@@ -39,7 +40,7 @@ def collected_set(store, row):
     products = document.get('products', [])
     if document.get('status') != 'collected' or len(products) < MINIMUM_REFERENCES + 1:
         raise AgentError('已采集商品不足，不能用于蒸馏。')
-    return {'run_id': row['run_id'], 'manifest': str(manifest.resolve()), 'sha256': receipt['sha256'],
+    return provenance(document) | {'run_id': row['run_id'], 'manifest': str(manifest.resolve()), 'sha256': receipt['sha256'],
             'seed_url': products[0]['source_url'], 'product_count': len(products),
             'categories': sorted({p.get('category') or '' for p in products} - {''})}
 
@@ -55,7 +56,7 @@ def distill_request(collected, config, *, brief='', target=None, product_info=No
     data.update(production_workflow_version=2, platform_adapter=FROZEN_ADAPTER, collect_full_reference_set=False,
                 learning_images=True, reference_count=collected['product_count'] - 1,
                 max_learning_products=max(data.get('max_learning_products') or 0, collected['product_count']),
-                platform_options={'reference_manifest': collected['manifest'], 'reference_manifest_sha256': collected['sha256'],
+                platform_options=provenance(collected) | {'reference_manifest': collected['manifest'], 'reference_manifest_sha256': collected['sha256'],
                                   'seed_url': collected['seed_url'],
                                   'discovery_scope': 'same_store'})
     if not target:data.update(learning_only=True, image_adapter='disabled', image_budget=None, limits=dict(data['limits'], image_calls=0))

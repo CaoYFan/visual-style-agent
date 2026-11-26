@@ -70,7 +70,7 @@ const sourceLink = url => /^https?:\/\//.test(url || '') ?
   `<a class="source-link" href="${escape(url)}" target="_blank" rel="noopener noreferrer" title="${escape(url)}">商品原链接</a>` : '';
 const skillKey = skill => skill.source_id + '/' + skill.id;
 const query = () => new URLSearchParams(location.search);
-const currentTab = () => ['skills','images'].includes(query().get('tab')) ? query().get('tab') : 'overview';
+const currentTab = () => ['skills','images','accounts'].includes(query().get('tab')) ? query().get('tab') : 'overview';
 
 async function response(path, session=ui.session, {showError=false,...options}={}) {
   if (!session || !path.startsWith('/v1/') || new URL(path, location.origin).origin !== location.origin) {
@@ -250,6 +250,7 @@ function collectionStage(item) {
     rechecking:'检测到风控，正在复查',
     collecting:'正在采集',
     restricted:'该采集任务已被风控',
+    needs_platform_update:'页面结构已变化，等待更新平台包',
     needs_login:`请打开专用窗口完成${platform}登录或验证`,
     stopping:item.stop_timeout ? '停止超时，请稍后重试' : '正在停止…',
     cancelled:'已取消',
@@ -285,8 +286,9 @@ function collectionControls(item) {
 }
 
 function collectionNote(item) {
-  return [item.stage==='restricted' && item.account_display ? '账号 '+item.account_display : '',
-    restrictionMessage(item.restricted_until), shortfallReason(item.shortfall)].filter(Boolean).join('，');
+  return [item.platform_issue, item.platform_package_version && `${item.platform_label} · 平台包 v${item.platform_package_version}`, item.stage==='restricted' && item.account_display ? '账号 '+item.account_display : '',
+    restrictionMessage(item.restricted_until), shortfallReason(item.shortfall),
+    ...(item.supplements || []).map(r => `补充商品 ${r.position} · ${r.reason || '已加入'}`)].filter(Boolean).join('，');
 }
 
 function renderQueue() {
@@ -327,7 +329,7 @@ function renderQueue() {
   const pendingRow = item => {
     if (item.stage) {
       const title = collectionStage(item) ?? reasons[item.reason] ?? '采集失败';
-      const summary = item.product_id ? `${item.platform_label}商品 ${item.product_id}` : item.platform_label;
+      const summary = [item.platform_label, item.product_id, item.platform_package_version && `平台包 v${item.platform_package_version}`].filter(Boolean).join(' · ');
       const note = collectionNote(item);
       return `<li><div><strong class="${item.stage==='restricted' ? 'collection-restricted' : ''}">${escape(title)}</strong>
         <span>${escape(summary)}</span>${note ? `<p class="verification-note">${escape(note)}</p>` : ''}</div>
@@ -340,7 +342,7 @@ function renderQueue() {
     const status = verifying ? '人工验证进行中' : item.checking ? '正在检查登录态和访问权限' :
       item.collection_only && ['login','captcha'].includes(item.reason) && !verify ? '等待同账号恢复' :
       reasons[item.reason] ?? (item.collection_only && item.status==='validating' ? '等待后台检查' : label);
-    const summary = item.product_id ? '天猫商品 ' + item.product_id : item.item_id ?? item.run_id ?? '';
+    const summary = item.product_id ? (item.platform_label || '天猫') + '商品 ' + item.product_id : item.item_id ?? item.run_id ?? '';
     const explanation = verifying ? '请在专用浏览器完成本次操作，原任务会自动继续。' : verify ?
       verificationMessage(item.verification) || '请在专用浏览器完成一次操作，恢复后原任务会自动继续。' :
       restrictionMessage(item.restricted_until);
@@ -1156,7 +1158,8 @@ function renderView() {
   $('overview').hidden = tab !== 'overview';
   $('skills').hidden = tab !== 'skills';
   $('images').hidden = tab !== 'images';
-  for (const item of ['overview','skills','images']) {
+  $('accounts').hidden = tab !== 'accounts';
+  for (const item of ['overview','skills','images','accounts']) {
     if (item === tab) $(item + '-link').setAttribute('aria-current','page');
     else $(item + '-link').removeAttribute('aria-current');
   }
@@ -1169,6 +1172,9 @@ function renderView() {
   if (tab === 'overview') {
     renderQueue();
     renderWorkflow();
+  } else if (tab === 'accounts') {
+    renderAccounts(ui.platforms || []);
+    renderRepairs(ui.repairs || []);
   } else if (tab === 'images') {
     renderAlbums();
   } else {
@@ -1205,6 +1211,7 @@ async function refresh(initial=false) {
       ui.skillCursor !== overview.cursor || ui.skills === null ? data('/v1/workbench/skills',session) : null,
       tab === 'images' ? data('/v1/workbench/images',session) : null,
       tab === 'skills' ? data('/v1/workbench/skill-runs',session) : null,
+      tab === 'accounts' || (tab === 'overview' && !ui.platforms) ? data('/v1/workbench/platform-accounts',session) : null,
     ]);
     if (version !== ui.version) return;
     let failure = outcomes.find(result => result.status === 'rejected');
@@ -1230,6 +1237,7 @@ async function refresh(initial=false) {
       ui.skillCursor = overview.cursor;
     }
     if (outcomes[2].value) ui.albums = outcomes[2].value.albums;
+    if (outcomes[4].value) {ui.platforms = outcomes[4].value.platforms; ui.repairs = outcomes[4].value.repairs; renderCollectionProfiles();}
     if (outcomes[3].value) {
       ui.skillRuns = outcomes[3].value.runs;
       const {selected:skillRun} = selectedSkillRun();
@@ -1568,6 +1576,20 @@ async function collectionWrite(path, body, key=crypto.randomUUID(), method='POST
     headers:{'Content-Type':'application/json','Idempotency-Key':key}})).json();
 }
 
+function renderCollectionProfiles() {
+  let host;
+  try { host = new URL($('collection-link').value).hostname; } catch { host = null; }
+  const platform = (ui.platforms || []).find(p => p.hosts?.includes(host));
+  const accounts = (platform?.accounts || []).filter(a => a.status === 'ready');
+  const field = $('collection-profile-field');
+  const select = $('collection-profile');
+  field.hidden = accounts.length < 2;
+  if (field.hidden) { select.replaceChildren(); return; }
+  const selected = select.value;
+  select.replaceChildren(new Option('请选择账号',''), ...accounts.map(a => new Option(a.label,a.profile_id)));
+  select.value = accounts.some(a => a.profile_id===selected) ? selected : '';
+}
+$('collection-link').addEventListener('input',renderCollectionProfiles);
 let collectionSubmission = null;
 let collectionFeedbackItem = null;
 $('collection-form').addEventListener('submit', async event => {
@@ -1576,7 +1598,10 @@ $('collection-form').addEventListener('submit', async event => {
   const fields = $('collection-fields');
   if (!session || fields.disabled) return;
   const input = $('collection-link');
-  const body = JSON.stringify({url:input.value.trim(),...(ui.pipelineConfigured ? {pipeline_version:4} : {})});
+  const supplements = $('supplement-links').value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+  const profile = $('collection-profile');
+  if (!$('collection-profile-field').hidden && !profile.value) { collectionFeedback('请选择采集账号。'); return; }
+  const body = JSON.stringify({url:input.value.trim(),...(profile.value ? {profile_id:profile.value} : {}),...(supplements.length ? {supplements} : {}),...(ui.pipelineConfigured ? {pipeline_version:4} : {})});
   if (collectionSubmission?.body !== body) collectionSubmission = {body, key:crypto.randomUUID()};
   fields.disabled = true;
   collectionFeedbackItem = null;
@@ -1586,8 +1611,10 @@ $('collection-form').addEventListener('submit', async event => {
     if (session !== ui.session) return;
     collectionSubmission = null;
     input.value = '';
+    renderCollectionProfiles();
+    $('supplement-links').value='';
     collectionFeedbackItem = result.duplicate ? null : result.items[0].id;
-    collectionFeedback(result.duplicate ? '该商品已有采集任务。' : result.queue_position ? `已加入队列，前面还有 ${result.queue_position} 个任务。` : '正在打开天猫页面检测登录状态…');
+    collectionFeedback(result.duplicate ? '该商品已有采集任务。' : result.queue_position ? `已加入队列，前面还有 ${result.queue_position} 个任务。` : '正在打开商品页面检测登录状态…');
     refresh();
   } catch (error) {
     if (session !== ui.session) return;
@@ -1755,4 +1782,56 @@ $('pipeline-skills').addEventListener('change',async event=>{
   if(!input.dataset.position)return;
   try {await pipelineWrite(input.closest('section'),'reference',{position:Number(input.dataset.position),pure_rules:input.checked});}
   catch(error){input.checked=!input.checked;notice(error.message);}
+});
+
+function renderAccounts(platforms) {
+  const select = $('account-platform');
+  const selected = select.value;
+  replace(select, platforms.filter(p => !p.legacy).map(p =>
+    `<option value="${escape(p.id)}">${escape(p.name)}</option>`).join(''));
+  if (selected) select.value = selected;
+  const states = {ready:'就绪',needs_login:'待登录',needs_verification:'待核验',paused:'已暂停'};
+  replace($('platform-accounts'),platforms.map(p => `<section class="section">
+    <h2>${escape(p.name)} <small>v${escape(p.version)}</small></h2>
+    <p>${p.legacy ? '沿用现有专用浏览器，在采集任务中登录和复查。' : p.missing.length ?
+      '采集未开放，待完成'+escape(p.missing.join('、'))+'。' : '已通过接入验收。'}</p>
+    ${p.accounts.map(a => `<div class="account-row"><strong>${escape(a.label)}</strong>
+      <span>${escape(a.reason || states[a.status] || a.status)}</span>
+      <button type="button" data-account-action="${a.login_open ? 'confirm' : 'login'}"
+        data-platform="${escape(p.id)}" data-profile="${escape(a.profile_id)}">${a.login_open ? '已登录，核对身份' : '登录'}</button></div>`).join('')}
+    </section>`).join(''));
+}
+async function accountAction(action, body) {
+  try {
+    await collectionWrite('/v1/workbench/platform-accounts/'+action,JSON.stringify(body));
+    $('account-feedback').textContent = {add:'专用账号已添加。',login:'请在专用 Chrome 窗口登录，然后在此核对身份。',confirm:'正在核对账号身份。'}[action];
+    await refresh();
+  } catch (error) { $('account-feedback').textContent = error.message; }
+}
+$('account-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  await accountAction('add',{platform:$('account-platform').value,label:$('account-label').value});
+});
+$('platform-accounts').addEventListener('click', event => {
+  const button=event.target.closest('[data-account-action]');
+  if (button) accountAction(button.dataset.accountAction,{platform:button.dataset.platform,profile_id:button.dataset.profile});
+});
+
+function renderRepairs(issues) {
+  replace($('platform-repairs'), issues.map(r => `<section class="section">
+    <h2>${escape(r.platform)} 平台包修复</h2><p>${escape(r.reason)}</p>
+    ${r.explanation ? `<p>${escape(r.explanation)}</p><details><summary>版本差异与夹具</summary><pre>${escape(r.diff)}</pre></details>` : ''}
+    <p>${escape(({open:'待提交修复',review:'回放通过，待审核',published:'版本已发布',rejected:'修复已退回'})[r.status])}</p>
+    ${(r.status==='review' ? [['approve','批准发布'],['reject','退回修复']] : r.status==='published' ? [['recollect','用新版本重新采集']] : []).map(([action,label]) =>
+      `<button data-repair-action="${action}" data-ticket="${escape(r.id)}" data-sha="${escape(r.candidate_sha256)}">${label}</button>`).join('')}</section>`).join(''));
+}
+$('platform-repairs').addEventListener('click', async event => {
+  const button=event.target.closest('[data-repair-action]');
+  if (!button) return;
+  button.disabled=true;
+  try {
+    await collectionWrite('/v1/workbench/platform-repairs/'+button.dataset.ticket+'/'+button.dataset.repairAction,JSON.stringify({sha256:button.dataset.sha}));
+    await refresh();
+  } catch (error) { $('account-feedback').textContent=error.message; }
+  finally {button.disabled=false;}
 });

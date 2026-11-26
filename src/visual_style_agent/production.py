@@ -1,4 +1,5 @@
 """One-link production entry and offline, credential-free readiness checks."""
+from .platforms import registry
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -9,9 +10,13 @@ from .model_budget import nano,price
 from .storage import canonical
 
 
-TMALL_REFERENCE_COUNT = 5
-TMALL_REFERENCE_OPTIONS = dict(media_scope='full',max_images=60,media_limit_policy='verified_cap',
+REFERENCE_COUNT = 5
+REFERENCE_OPTIONS = dict(media_scope='full',max_images=60,media_limit_policy='verified_cap',
     discovery_scope='same_store',discovery_pages=2,discovery_rank='verified_sales',discovery_entry='seed_click')
+
+
+TMALL_REFERENCE_COUNT = REFERENCE_COUNT
+TMALL_REFERENCE_OPTIONS = REFERENCE_OPTIONS
 
 
 def production_config(value):
@@ -85,14 +90,14 @@ def production_request(url,config,*,brief='',target=None,product_info=None):
         effective=config.model_dump()
         if 'total_token_limit' not in config.model_fields_set:effective['total_token_limit']=2_000_000
         effective.update(learning_only=not target,require_learning_review=not target,controlled_production=False)
-        if config.platform_adapter=='visual_style_agent.tmall:TmallPlatform' and not config.platform_options.get('capture_manifest'):
+        if registry.for_adapter(config.platform_adapter) and not config.platform_options.get('capture_manifest'):
             effective['collect_full_reference_set']=True
             effective['learning_images']=True
             effective['platform_options'].update(discovery_scope='same_store',discovery_pages=2,discovery_rank='observed_sales')
             if (config.execution=='custom' and config.platform_options.get('source_mode','browser')=='browser'
                 and not config.platform_options.get('reference_manifest')):
-                effective['reference_count']=TMALL_REFERENCE_COUNT
-                effective['platform_options'].update(TMALL_REFERENCE_OPTIONS)
+                effective['reference_count']=REFERENCE_COUNT
+                effective['platform_options'].update(REFERENCE_OPTIONS)
                 effective['platform_options']['pacing']=BrowserPacing.model_validate(
                     config.platform_options.get('pacing',{})).model_dump()
         if target:

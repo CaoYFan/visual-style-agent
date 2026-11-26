@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .platforms import registry
 import fcntl
 import hashlib
 import json
@@ -269,13 +270,13 @@ class Store:
                     SELECT 'account:' || json_extract(config,'$.platform_options.account_id'), id FROM runs
                     WHERE status IN ('waiting_input','failed') AND reason IN ('platform_restricted','platform_detail_missing','login',
                         'needs_evidence','platform_timeout','platform_connection','product_unavailable','collection_checkpoint')
-                    AND json_extract(config,'$.platform_adapter')='visual_style_agent.tmall:TmallPlatform'
+                    AND json_extract(config,'$.platform_adapter')=?
                     AND json_extract(config,'$.collect_full_reference_set')=1
                     AND length(json_extract(config,'$.platform_options.account_id'))>0
                     AND COALESCE(json_extract(config,'$.platform_options.source_mode'),'browser')='browser'
                     AND json_extract(config,'$.platform_options.capture_manifest') IS NULL
                     AND NOT EXISTS (SELECT 1 FROM records WHERE job=runs.id AND kind='reference_sets' AND key='complete')
-                    ORDER BY created_at,id""")
+                    ORDER BY created_at,id""",(registry.installed()[registry.LEGACY].spec,))
                 self.db.execute("INSERT INTO migrations VALUES(7)")
 
     @contextmanager

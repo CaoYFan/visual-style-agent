@@ -44,6 +44,7 @@ function mockResult(task, p, lastTool) {
   if(task.startsWith('visual_'))return visualFixture(task,p);
   const mock = {is_mock:true};
   switch (task) {
+    case 'platform_repair': return {...mock,explanation:'模拟模型未提供平台修复建议',files:[]};
     case 'plan_set': return {...mock,source_product_id:p.source_product_id,slots:p.sequence.map((r,i)=>({id:'mock-slot-'+i,position:i+1,title:r.title || 'MOCK image slot',
       source_occurrence_ids:[r.occurrence_id],template_asset_id:r.template_asset_id || p.recipes[0].source_asset_id,recipe_id:r.recipe_id || p.recipes[0].id,
       brief:'MOCK single-image fixture; not real visual acceptance',required_target_views:['front'],blocked_reason:'',adaptation:'MOCK fixed target color; not real product evidence'}))};
@@ -153,7 +154,7 @@ async function run(req) {
       }},
   ];
   const allowed = req.task==='generate' ? ['image_generate'] :
-    (req.task.startsWith('visual_')||req.learning_optimization||['observe_collection','observe_palette','organize_collection','evaluate_style'].includes(req.task)||req.payload.compilation_contract?.version===1||req.payload.controlled_selection||req.payload.controlled_selection_hash||req.task==='observe'&&req.payload.presentation_contract?.version===2||req.provider_module&&['plan','evaluate'].includes(req.task)) ? [] : ['inspect_context'];
+    (req.task==='platform_repair'||req.task.startsWith('visual_')||req.learning_optimization||['observe_collection','observe_palette','organize_collection','evaluate_style'].includes(req.task)||req.payload.compilation_contract?.version===1||req.payload.controlled_selection||req.payload.controlled_selection_hash||req.task==='observe'&&req.payload.presentation_contract?.version===2||req.provider_module&&['plan','evaluate'].includes(req.task)) ? [] : ['inspect_context'];
   const agent = new Agent({
     initialState:{model:{id:req.model_id,name:req.model_id,api:'openai-responses',provider:'mock',
       baseUrl:'',input:req.model_role==='text'?['text']:['text','image'],reasoning:req.model_id==='glm-5.3',contextWindow:32768,maxTokens:4096,

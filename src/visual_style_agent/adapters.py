@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .platforms import registry
 import importlib
 import inspect
 import os
@@ -169,7 +170,8 @@ class Tools:
                                                      "batch_inputs":request.get("batch_inputs",[]),
                                                      "supplied_candidates":store.records(job,"supplied_candidates")}
         if scope:platform_options.update(brand=scope["brand"],category=scope["category"],series=scope["series"])
-        if config.platform_adapter=="visual_style_agent.tmall:TmallPlatform":
+        package = registry.for_adapter(config.platform_adapter)
+        if package and package.config.capabilities.session=='browser_profile':
             from .collection_recovery import attempt_options
             platform_options.update(attempt_options(store,job,self.directory/'assets'))
             platform_options.setdefault("session_directory",str(store.root/"platform-sessions"))
@@ -180,7 +182,7 @@ class Tools:
         self.collection_directory=Path(platform_options['asset_directory'])
         self.platform = None
         if self.pipeline_owner not in {'distill','acceptance','generation'} and not (request.get('effect_source_run') and request.get('skill_artifact')):
-            self.platform = load_adapter(config.platform_adapter, platform_options,
+            self.platform = registry.collector(platform_options) if package else load_adapter(config.platform_adapter, platform_options,
                                          lambda: MockPlatform(self.directory / "assets", platform_options))
         if scope and self.platform is not None:
             from .frozen_platform import FROZEN_ADAPTER

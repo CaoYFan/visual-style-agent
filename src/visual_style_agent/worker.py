@@ -87,6 +87,8 @@ class Worker:
         if claimed is None:self.auto_distill()
         run=claimed if claimed is not None else self.scheduler.claim(self.owner)
         if not run:
+            from .platforms.repair import dispatch_one
+            if repair:=dispatch_one(self.root,self.project or Path(__file__).resolve().parents[2]):return repair
             if not self.collection_links:return None
             if self._links is None:
                 from .links import LinkWorker
@@ -166,6 +168,13 @@ class Worker:
             agent.store.status(run["id"],"cancelled","user_cancelled")
             result={"status":"cancelled","reason":"user_cancelled"}
         except NeedsInput as error:
+            if error.reason=='needs_platform_update':
+                from .platforms.repair import record_issue
+                from .collection_recovery import attempt_options
+                assets=attempt_options(agent.store,run['id'],agent.store.root/'jobs'/run['id']/'assets')['asset_directory']
+                snapshots=sorted((Path(assets)/'.diagnostics').glob('*.json'),key=lambda path:path.stat().st_mtime_ns)
+                with agent.store.transaction():
+                    record_issue(agent.store,run['id'],run['config']['platform_options'],str(error),snapshots[-1] if snapshots else None)
             agent.store.status(run["id"],"waiting_input",error.reason)
             waiting={"reason":error.reason,"message":str(error)}
             if error.retry_at is not None:waiting["retry_at"]=error.retry_at

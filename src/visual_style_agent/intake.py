@@ -22,9 +22,9 @@ def canonical_url(value: str) -> str:
     parts=urlsplit(value)
     if parts.scheme not in {"http","https","mock"} or not parts.hostname or parts.username or parts.password:
         raise AgentError("Expected a public product URL or an explicit mock fixture URL")
-    from .tmall import product_link
-    tmall=product_link(value)
-    if tmall:return tmall["canonical_url"]
+    from .platforms.registry import identify
+    link=identify(value)
+    if link:return link["canonical_url"]
     query=sorted((k,v) for k,v in parse_qsl(parts.query,keep_blank_values=True)
                  if not k.casefold().startswith("utm_") and k.casefold() not in {"gclid","fbclid"})
     return urlunsplit((parts.scheme.lower(),parts.netloc.lower(),parts.path or "/",urlencode(query),""))
@@ -62,13 +62,13 @@ class Intake:
             item["asset_sha256"]=actual
         evidence=[]
         if item["kind"]=="url":
-            from .tmall import product_link
-            tmall=product_link(item["value"])
-            if tmall:
-                if item.get("product_id") and item["product_id"]!=tmall["product_id"]:
+            from .platforms.registry import identify
+            link=identify(item["value"])
+            if link:
+                if item.get("product_id") and item["product_id"]!=link["product_id"]:
                     raise AgentError("Declared product ID disagrees with the Tmall URL")
-                item["product_id"]=tmall["product_id"]
-                evidence.append({"source":"tmall_url_parameter_unverified","value":tmall["product_id"]})
+                item["product_id"]=link["product_id"]
+                evidence.append({"source":link["platform"]+"_url_parameter_unverified","value":link["product_id"]})
         parts=urlsplit(item["value"])
         path=[unquote(p) for p in parts.path.split("/") if p]
         if item["kind"]=="url" and parts.scheme=="mock" and parts.hostname=="catalog" and len(path)==3:

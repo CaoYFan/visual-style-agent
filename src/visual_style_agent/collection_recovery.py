@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .platforms import registry
 import json
 import re
 from pathlib import Path
@@ -8,13 +9,14 @@ from .domain import AgentError, NeedsInput, PLATFORM_ACCOUNT_PAUSES, Product
 from .storage import canonical, digest, file_hash, run_lock
 
 
-TMALL_ADAPTER='visual_style_agent.tmall:TmallPlatform'
+TMALL_ADAPTER=registry.installed()[registry.LEGACY].spec
 COLLECTION_FAILURES={'needs_evidence','platform_timeout','platform_connection','product_unavailable','collection_checkpoint'}
 
 
 def account_resource(run):
     config=run['config'];options=config['platform_options']
-    if (config['platform_adapter']==TMALL_ADAPTER and config.get('collect_full_reference_set')
+    package=registry.for_adapter(config['platform_adapter'])
+    if (package and package.config.capabilities.account_hold and config.get('collect_full_reference_set')
         and options.get('account_id') and options.get('source_mode','browser')=='browser' and not options.get('capture_manifest')):
         return 'account:'+options['account_id']
     return None
@@ -105,12 +107,22 @@ def collect_only(store, run, *, session=None):
                 directory = tools.collection_directory.resolve()
                 manifest = directory / 'reference-set.json'
                 target=config.reference_count+1
+                if requests:=config.platform_options.get('supplements'):
+                    from .platforms.supplements import merge
+                    result=merge(store.root,directory,result,requests,target)
+                    store.put(ident,'collection_supplements','current',{'items':result['supplements']})
+                    if result['insufficient_products']:
+                        raise NeedsInput('needs_references',f"仍需补充 {target-len(result['products'])} 件商品")
+                    manifest=directory/'supplemented-reference-set.json'
+                    products=[Product.model_validate(p).model_dump() for p in result['products']]
+                if result.get('platform',registry.LEGACY)!=registry.LEGACY and len(products)<target:
+                    raise NeedsInput('needs_references',f'仍需补充 {target-len(products)} 件同品牌商品')
                 expected_count=(1<=len(products)<=target if config.platform_options.get('workbench_live') else len(products)==target)
                 if (not expected_count or products[0]['id'] != 'seed'
                     or len({p['source_url'] for p in products}) != len(products)
                     or len({p['id'] for p in products}) != len(products)
                     or len({p['sha256'] for p in products}) != len(products)
-                    or any(p['is_mock'] or p['brand'] != products[0]['brand']
+                    or any(p['is_mock'] or (p['brand'].casefold().strip() != products[0]['brand'].casefold().strip())
                            or not Path(p['asset']).resolve().is_relative_to(directory)
                            or file_hash(Path(p['asset'])) != p['sha256'] for p in products)):
                     raise AgentError('Collected set differs from its frozen evidence')
@@ -126,7 +138,6 @@ def collect_only(store, run, *, session=None):
 
 
 def collect_imported(store,run,record):
-    from .tmall import TmallPlatform
 
     report=Path(record['report'])
     if not report.is_file() or file_hash(report)!=record['report_sha256']:
@@ -136,7 +147,7 @@ def collect_imported(store,run,record):
     options.update(collection_guard=lambda:store.check_cancel(run['id']),collection_job=run['id'],collection_notice_store=store)
     existing=store.get(run['id'],'reference_sets','complete')
     if not existing:
-        result=TmallPlatform(options).collect_reference_set()
+        result=registry.collector(options).collect_reference_set()
         manifest=Path(options['asset_directory'])/'reference-set.json'
         store.put(run['id'],'reference_sets','complete',{'manifest':str(manifest),'sha256':file_hash(manifest),
             'product_ids':[row['id'] for row in result['products']]})
@@ -144,7 +155,6 @@ def collect_imported(store,run,record):
 
 
 def import_collection(scheduler,directory,config):
-    from .tmall import TmallPlatform
 
     root=directory.resolve()
     report_path=root/'report.json'
@@ -197,7 +207,7 @@ def import_collection(scheduler,directory,config):
                 raise AgentError('Historical task ID is already in use')
             if collection_hold(scheduler.store,account_resource({'config':values})):
                 raise AgentError('Resolve the existing priority collection for this account before importing another')
-            TmallPlatform(options).validate_reference_resume()
+            registry.collector(options).validate_reference_resume()
             item={'kind':'url','value':binding['seed_url'],'role':'reference','category':seed['category'],
                 'series':seed['series'],'brand':{'name':seed['brand'],'namespace':'tmall'}}
             scheduler.intake.submit({'items':[item],'config':values},key='collection-'+digest(ident)[:20],run_id=ident)

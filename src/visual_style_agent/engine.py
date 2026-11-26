@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .platforms import registry
 import sqlite3
 import json
 import uuid
@@ -151,7 +152,7 @@ class Agent:
         with (run_lock(self.root,job_id) if managed else single_task_lock(self.root,reentrant=False)):
             request={"seed":seed,"mode":mode,"target":None,"brief":brief,"workflow_version":4}
             if request_extra:request.update(request_extra)
-            if config.production_workflow_version==2 and config.collect_full_reference_set and config.platform_adapter=='visual_style_agent.tmall:TmallPlatform':
+            if config.production_workflow_version==2 and config.collect_full_reference_set and registry.for_adapter(config.platform_adapter):
                 request['shared_collection_session']=True
             from .model_budget import ModelLedger
             ModelLedger(self.store).validate_parent(request.get('budget_parent'),config)
@@ -207,7 +208,7 @@ class Agent:
             return product['brand']==origin['brand']
 
         def collect_set(s):
-            if config.platform_adapter!='visual_style_agent.tmall:TmallPlatform' or not hasattr(tools.platform,'collect_reference_set'):
+            if not registry.for_adapter(config.platform_adapter) or not hasattr(tools.platform,'collect_reference_set'):
                 raise AgentError('Complete reference-set collection requires the registered Tmall adapter')
             self.store.check_cancel(job)
             result=tools.platform.collect_reference_set()

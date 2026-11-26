@@ -1,0 +1,53 @@
+{
+  "id": "jd",
+  "display_name": "京东",
+  "version": "0.1.0",
+  "live_env": "VSA_JD_LIVE_ENABLED",
+  "adapter": null,
+  "match": [
+    {
+      "host": "item.jd.com",
+      "path": "/([1-9][0-9]{0,19})\\.html"
+    },
+    {
+      "host": "item.m.jd.com",
+      "path": "/product/([1-9][0-9]{0,19})\\.html"
+    }
+  ],
+  "short_links": [
+    "3.cn",
+    "u.jd.com"
+  ],
+  "canonical_url": "https://item.jd.com/{product_id}.html",
+  "regions": {
+    "main": "主图轮播及缩略图顺序",
+    "detail": "商品图文详情",
+    "sku": "颜色和规格关联图",
+    "notice": "平台固定说明图"
+  },
+  "media": {
+    "hosts": [
+      "360buyimg.com"
+    ]
+  },
+  "capabilities": {
+    "session": "browser_profile",
+    "account_hold": true,
+    "store_discovery": true,
+    "variants": true
+  },
+  "limits": {
+    "max_images": 120,
+    "reference_count": 5
+  },
+  "risk": {
+    "login_url": "https://passport.jd.com/new/login.aspx",
+    "domains": [
+      "jd.com"
+    ],
+    "logged_in_probe": [
+      "pin"
+    ]
+  },
+  "pacing": {}
+}

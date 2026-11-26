@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from .platforms import registry
 import base64
 import json
 import os
@@ -381,35 +382,84 @@ class Service:
         if len(parts)==5 and parts[:3]==['v1','workbench','pipeline']:
             from .pipeline_workbench import action
             return action(self,parts[3],parts[4],body)
+        if len(parts)==5 and parts[:3]==['v1','workbench','platform-repairs']:
+            from .platforms.repair import decide,directory_for
+            if parts[4] in {'approve','reject'}:
+                return 200,decide(self.store.root,parts[3],body.get('sha256'),parts[4]=='approve')
+            if parts[4]=='recollect':
+                issue=json.loads((directory_for(self.store.root,parts[3])/'ticket.json').read_bytes())
+                if issue['status']!='published' or issue['candidate_sha256']!=body.get('sha256'):
+                    raise ServiceError(409,'请选择已批准的平台包')
+                package=registry.installed()[issue['platform']]
+                if package.sha256!=issue['candidate_sha256']:raise ServiceError(409,'当前平台包已变化')
+                from .workbench_collection import ROWS,options_for
+                row=self.store.db.execute(ROWS+' AND (i.id=? OR i.run_id=?)',(issue['owner'],issue['owner'])).fetchone()
+                if not row or (row['run_reason'] or row['reason'])!='needs_platform_update':
+                    raise ServiceError(409,'仅能重新采集等待更新平台包的任务')
+                options=options_for(row)
+                request={'url':json.loads(row['data'])['value']}
+                if options.get('visual_pipeline'):request['pipeline_version']=4
+                if options.get('supplements'):
+                    request['supplements']=[s['canonical_url'] for s in options['supplements'] if 'canonical_url' in s]
+                status,payload=self._dispatch('/v1/workbench/collections',request,key)
+                return status,payload|{'previous_item':row['id']}
+        if len(parts)==4 and parts[:3]==['v1','workbench','platform-accounts']:
+            from .platforms.accounts import register,login
+            try:
+                if parts[3]=='add':return 201,register(self.store.root,body.get('platform'),body.get('label'))
+                if parts[3] in {'login','confirm'}:
+                    return 202,login(self.store.root,body.get('platform'),body.get('profile_id'),parts[3]=='confirm')
+            except AgentError as exc:raise ServiceError(400,str(exc)) from exc
         if path == '/v1/workbench/collections':
             from .domain import BrowserPacing
-            from .production import TMALL_REFERENCE_COUNT, TMALL_REFERENCE_OPTIONS
-            from .workbench_collection import existing_item, queue_position
-            from .tmall import product_link
+            from .production import REFERENCE_COUNT, REFERENCE_OPTIONS
+            from .workbench_collection import existing_item, queue_position, options_for as options_for_existing
             url = body.get('url')
             try:
-                link = product_link(url.strip()) if isinstance(url, str) and len(url) <= 8192 else None
+                link = registry.resolve(url.strip()) if isinstance(url, str) and len(url) <= 8192 else None
             except (AgentError, ValueError):
                 link = None
-            if not link:raise ServiceError(400, '请输入带有效商品 ID 的天猫商品详情页链接。')
-            if os.environ.get('VSA_TMALL_LIVE_ENABLED') != '1':raise ServiceError(503, '本机服务尚未启用真实天猫采集。')
+            if not link:
+                from .platforms.admission import missing_evidence
+                others=any(p.config.id!=registry.LEGACY and os.environ.get(p.config.live_env)=='1'
+                           and not missing_evidence(p) for p in registry.installed().values())
+                raise ServiceError(400,'请输入受支持平台的商品详情页链接。' if others else '请输入带有效商品 ID 的天猫商品详情页链接。')
+            package=registry.installed()[link['platform']]
+            if package.config.id!=registry.LEGACY:
+                from .platforms.admission import missing_evidence
+                missing=missing_evidence(package)
+                if missing:raise ServiceError(503, package.config.display_name+'尚未开放。缺少'+'、'.join(missing))
+            if os.environ.get(package.config.live_env)!='1':
+                raise ServiceError(503,'本机服务尚未启用真实'+package.config.display_name+'采集。')
             existing=existing_item(self.store,link['canonical_url'],1 if body.get('pipeline_version')==4 else None)
+            if existing and body.get('profile_id') and Path(options_for_existing(existing).get('profile_directory','')).name!=body['profile_id']:
+                existing=None
+            if existing and (existing['run_reason'] or existing['reason'])=='needs_platform_update' and options_for_existing(existing).get('platform_package_sha256')!=package.sha256:
+                existing=None
+            if existing and body.get('supplements') and options_for_existing(existing).get('supplement_request_hash')!=digest(body['supplements']):
+                existing=None
             if existing:
                 return 202,self.batch(existing['batch_id']) | {
-                    'platform':'tmall','queue_position':queue_position(self.store,existing['id']),'duplicate':True}
+                    'platform':package.config.id,'queue_position':queue_position(self.store,existing['id']),'duplicate':True}
             profile = Path(os.environ.get('VSA_COLLECTOR_PROFILE') or os.environ.get('VSA_TMALL_PROFILE', '.browser-profiles/tmall-main')).resolve()
-            options = TMALL_REFERENCE_OPTIONS | {'account_id':None, 'profile_directory':str(profile), 'workbench_live':True,
+            options = REFERENCE_OPTIONS | {'account_id':None, 'profile_directory':str(profile), 'workbench_live':True,
                 'session_directory':str(self.store.root/'platform-sessions'), 'source_mode':'browser',
                 'discovery_scope':'same_store', 'collection_dataset_version':1, 'pacing':BrowserPacing().model_dump()}
+            if body.get('supplements'):
+                from .platforms.supplements import prepare
+                options.update(supplements=prepare(body['supplements'],self.store.root),supplement_request_hash=digest(body['supplements']))
+            if package.config.id!=registry.LEGACY:
+                from .platforms.accounts import choose
+                options.update(choose(self.store.root,package.config.id,body.get('profile_id')))
             if 'pipeline_version' in body:
                 if body['pipeline_version']!=4:raise ServiceError(400,'未知流水线版本')
                 options.update(visual_pipeline=1,max_images=120)
             config = {'execution':'custom', 'collection_only':True, 'collect_full_reference_set':True,
-                'platform_adapter':'visual_style_agent.tmall:TmallPlatform', 'image_adapter':'disabled',
-                'reference_count':TMALL_REFERENCE_COUNT, 'platform_options':options, 'limits':{'image_calls':0}}
+                'platform_adapter':package.spec, 'image_adapter':'disabled',
+                'reference_count':REFERENCE_COUNT, 'platform_options':options, 'limits':{'image_calls':0}}
             ident = self.ingress.submit({'items':[link['canonical_url']], 'config':config}, 'collection-'+digest(key)[:24])
             payload=self.batch(ident)
-            return 202,payload | {'platform':'tmall','queue_position':queue_position(self.store,payload['items'][0]['id'])}
+            return 202,payload | {'platform':package.config.id,'queue_position':queue_position(self.store,payload['items'][0]['id'])}
         if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4]=='distill':
             # Bearer-only (see api._auth): creating a paid run is never a workbench-cookie action.
             from .collection_handoff import start_distillation
@@ -715,7 +765,10 @@ class Service:
         if not isinstance(body,dict):raise ServiceError(400,"Expected a JSON object")
         allowed=None
         if path=="/v1/assets":allowed={"data"}
-        elif path=='/v1/workbench/collections':allowed={'url','pipeline_version'}
+        elif path=='/v1/workbench/collections':allowed={'url','pipeline_version','profile_id','supplements'}
+        elif path.startswith('/v1/workbench/platform-repairs/'):allowed={'sha256'}
+        elif path=='/v1/workbench/platform-accounts/add':allowed={'platform','label'}
+        elif path in {'/v1/workbench/platform-accounts/login','/v1/workbench/platform-accounts/confirm'}:allowed={'platform','profile_id'}
         elif path.startswith('/v1/workbench/skills/') and path.endswith('/generation'):allowed={'data','product_info','sample_id','sample_sha256','album_id','album_sha256','allow_partial_plan','overlays'}
         elif path.startswith('/v1/workbench/runs/'):
             allowed={'tokens':{'add_tokens'},'effect-cancel':{'run_id','run_version'},'album-copy':{'hash','points'},

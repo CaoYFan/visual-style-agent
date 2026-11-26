@@ -41,12 +41,12 @@ class FrozenPlatform:
 
     def validate_url(self,url):
         from .intake import canonical_url
-        from .tmall import product_link
+        from .platforms.registry import identify
         seed=self.collect('seed')
         if canonical_url(url)!=canonical_url(seed['source_url']):return {'status':'invalid','reason':'outside_frozen_seed','identity':{}}
-        link=product_link(url)
+        link=identify(url)
         return {'status':'valid','reason':'frozen_collection_evidence','final_url':canonical_url(url),
-                'identity':{'brand':{'namespace':'tmall' if link else 'frozen','name':seed['brand']},'category':seed['category'],
+                'identity':{'brand':{'namespace':link['platform'] if link else 'frozen','name':seed['brand']},'category':seed['category'],
                             'product_id':link['product_id'] if link else seed['id']}}
 
     def collect(self,product_id):

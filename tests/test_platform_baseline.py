@@ -12,9 +12,12 @@ BASELINE = Path(__file__).resolve().parents[1] / 'src/visual_style_agent/platfor
 PLATFORM_FIELDS = ('platform','platform_package_version','platform_package_sha256')
 
 
-def fp5(tmp_path, monkeypatch):
+def fp5(tmp_path, monkeypatch, *, pinned=False):
     platform, _, _, _ = install_discovery(tmp_path, monkeypatch)
     platform.options.update(collection_dataset_version=1, media_scope='full', max_images=5)
+    if pinned:
+        from visual_style_agent.platforms.registry import bundled
+        platform=type(platform)(platform.options | bundled()['tmall'].stamp)
     visits = []
 
     class Browser:
@@ -55,6 +58,7 @@ def fp5(tmp_path, monkeypatch):
         replacements[frozen['snapshot_sha256']] = '$SNAPSHOT-'+product['id']
         sources.append(json.loads(source.read_bytes()))
     for record in [*sources,result,data,*data['products']]:
+        if pinned:assert all(record.get(k)==platform.stamp[k] for k in PLATFORM_FIELDS)
         for key in PLATFORM_FIELDS:
             record.pop(key,None)
     value = canonical({'sources':sources,'reference_set':result,'handoff':data})
@@ -65,3 +69,7 @@ def fp5(tmp_path, monkeypatch):
 
 def test_w_p01_tmall_migration_preserves_fp5(tmp_path,monkeypatch):
     assert fp5(tmp_path,monkeypatch) == json.loads(BASELINE.read_bytes())
+
+
+def test_w_p01_frozen_package_only_adds_provenance(tmp_path,monkeypatch):
+    assert fp5(tmp_path,monkeypatch,pinned=True) == json.loads(BASELINE.read_bytes())

@@ -17,6 +17,7 @@
       <a href="/" data-route id="overview-link">任务总览</a>
       <a href="/?tab=skills" data-route id="skills-link">全部 Skill <span class="nav-count" id="skill-count" hidden></span></a>
       <a href="/?tab=images" data-route id="images-link">全部生成的效果图</a>
+      <a href="/?tab=accounts" data-route id="accounts-link">平台账号</a>
     </nav>
     <div class="local" id="local" hidden><span class="dot" aria-hidden="true"></span><span id="connection">本机服务在线</span></div>
   </div>
@@ -32,9 +33,16 @@
           <label for="collection-link">商品链接</label>
           <div class="collection-input-row">
             <input id="collection-link" type="url" required autocomplete="off" spellcheck="false"
-              placeholder="粘贴天猫商品详情页链接">
+              placeholder="粘贴商品详情页链接">
             <button class="primary" type="submit">加入采集队列</button>
           </div>
+          <label id="collection-profile-field" hidden>采集账号
+            <select id="collection-profile"></select>
+          </label>
+          <details><summary>补充同品牌商品</summary>
+            <label for="supplement-links">每行一个同品牌商品链接，最多五条</label>
+            <textarea id="supplement-links" rows="3"></textarea>
+          </details>
         </fieldset>
         <p id="collection-error" role="alert" hidden></p>
         <p class="collection-feedback" id="collection-status" role="status"></p>
@@ -54,6 +62,19 @@
       <div class="section-head"><div class="section-title"><h2 id="pending-title">待处理事项</h2></div></div>
       <ul class="pending-list" id="pending"></ul>
     </section>
+  </section>
+  <section class="view" id="accounts" hidden>
+    <header class="page-title"><h1>平台账号</h1></header>
+    <form class="section" id="account-form">
+      <label for="account-platform">平台</label>
+      <select id="account-platform" required></select>
+      <label for="account-label">账号备注</label>
+      <input id="account-label" maxlength="48" required autocomplete="off" placeholder="例如，服装采集账号">
+      <button class="primary" type="submit">添加专用账号</button>
+    </form>
+    <p id="account-feedback" role="status"></p>
+    <div id="platform-accounts"></div>
+    <div id="platform-repairs"></div>
   </section>
   <section class="view" id="skills" hidden>
     <header class="library-head">
