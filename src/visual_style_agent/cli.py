@@ -145,8 +145,24 @@ def main(argv=None):
     parser.add_argument("--project",type=Path,default=Path(__file__).resolve().parents[2])
     sub=parser.add_subparsers(dest="command",required=True)
     cmd=sub.add_parser("platform-pilot",help="用已审核的平台包和专用账号冻结一套内部验收样本")
-    cmd.add_argument("url")
+    cmd.add_argument("url",nargs="?")
+    cmd.add_argument("--url",dest="pilot_url")
     cmd.add_argument("--profile-id")
+    sub.add_parser("platform-tmall-offline-check",help="核对天猫离线回归并登记证据")
+    cmd=sub.add_parser("platform-survey",help="勘察一个商品页并冻结脱敏证据")
+    cmd.add_argument("--url",required=True)
+    cmd.add_argument("--platform",required=True,choices=["vip"])
+    cmd.add_argument("--profile-id")
+    cmd=sub.add_parser("platform-admission-review",help="导出审核页或导入人工决定")
+    cmd.add_argument("--platform",required=True,choices=["vip"])
+    action=cmd.add_mutually_exclusive_group()
+    action.add_argument("--import",dest="decision_file",type=Path)
+    action.add_argument("--job")
+    cmd=sub.add_parser("platform-pilot-accept",help="用已审核的试采清单启动冻结蒸馏")
+    cmd.add_argument("--manifest",type=Path,required=True)
+    cmd.add_argument("--config",type=Path,required=True)
+    cmd=sub.add_parser("platform-admission-status",help="列出试采和正式准入的计数与缺项")
+    cmd.add_argument("--platform",required=True,choices=["vip","taobao","jd","tmall"])
     cmd=sub.add_parser("platform-repair-propose",help="回放平台包修复建议并提交人工审核")
     cmd.add_argument("ticket")
     mode=cmd.add_mutually_exclusive_group(required=True)
@@ -277,6 +293,32 @@ def main(argv=None):
             cmd.add_argument("--references-from",type=Path)
     sub.add_parser("doctor")
     args=parser.parse_args(argv)
+    if args.command in {'platform-survey','platform-admission-review','platform-admission-status',
+                        'platform-tmall-offline-check','platform-pilot-accept'}:
+        from .platforms import admission_records, admission_review, offline_regression, pilot_acceptance, survey
+        from .platforms.registry import installed
+        package=installed()[getattr(args,'platform','vip')]
+        try:
+            if args.command=='platform-tmall-offline-check':
+                result=offline_regression.run()
+            elif args.command=='platform-survey':
+                result=survey.observe(args.data_dir,args.platform,args.url,args.profile_id)
+            elif args.command=='platform-admission-review':
+                if args.decision_file:
+                    result=admission_review.apply_decision(package,args.data_dir,json.loads(args.decision_file.read_bytes()),args.project)
+                else:
+                    result=admission_review.export(package,args.data_dir,args.job)
+            elif args.command=='platform-pilot-accept':
+                from .production import production_config
+                result=compact(pilot_acceptance.start(args.data_dir,args.project,args.manifest,production_config(args.config)))
+            else:
+                result={}
+            print(json.dumps(result | {'admission':admission_records.status(installed()[package.config.id])},ensure_ascii=False,indent=2))
+            return 0
+        except (AgentError,ValueError,OSError) as error:
+            print(json.dumps({'reason':getattr(error,'reason','error'),'error':str(error),'admission':admission_records.status(package)},
+                             ensure_ascii=False),file=sys.stderr)
+            return 1
     if args.command=='platform-pilot':
         from .platforms.accounts import choose
         from .platforms.admission import missing_evidence
@@ -284,7 +326,8 @@ def main(argv=None):
         from .platforms.registry import installed, LEGACY, resolve
         from .storage import digest
         try:
-            link=resolve(args.url)
+            if bool(args.url)==bool(args.pilot_url):raise AgentError('请提供一个试采商品链接')
+            link=resolve(args.url or args.pilot_url)
             package=installed()[link['platform']]
             if package.config.id==LEGACY:raise AgentError('天猫使用现有工作台复查和采集入口')
             if missing:=missing_evidence(package,pilot=True):raise AgentError('内部试采缺少'+'、'.join(missing))
@@ -292,8 +335,20 @@ def main(argv=None):
             directory=args.data_dir/'platform-pilots'/package.config.id/package.sha256/digest([link['canonical_id'],options['account_id']])
             options.update(seed_url=link['canonical_url'],asset_directory=str(directory))
             with ProductSession(options,pilot=True) as session:
-                result=package.factory()(options).collect_reference_set(session=session)
-            print(json.dumps({'manifest':str(directory/'reference-set.json'),'products':len(result['products']),
+                try:
+                    result=package.factory()(options).collect_reference_set(session=session)
+                except (AgentError,ValueError,OSError):
+                    if package.config.id=='vip':
+                        from .platforms.pilot_acceptance import capture
+                        capture(package,link,directory/'reference-set.json',failed=True)
+                    raise
+            admission_status={}
+            if package.config.id=='vip':
+                from .platforms.pilot_acceptance import capture
+                from .platforms.admission_records import status
+                row=capture(package,link,directory/'reference-set.json')
+                admission_status={'capture_id':row['capture_id'],'complete':row['complete'],'admission':status(package)}
+            print(json.dumps(admission_status | {'manifest':str(directory/'reference-set.json'),'products':len(result['products']),
                               'insufficient_products':result['insufficient_products']},ensure_ascii=False))
             return 0
         except (AgentError,ValueError,OSError) as error:

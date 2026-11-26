@@ -39,6 +39,7 @@ def validate_inputs(receipt: dict, read):
     """The same validation is used for local cache hits and independent archive loading."""
     reviewed=receipt.get('version')==2
     gallery_primary=receipt.get('version')==3
+    carousel=receipt.get('version')==4
     if reviewed:
         try:review=ReferenceSelection.model_validate(receipt.get('selection_review')).model_dump()
         except ValueError as error:raise AgentError('Invalid reviewed selection evidence') from error
@@ -47,12 +48,15 @@ def validate_inputs(receipt: dict, read):
             any(receipt.get(k)!=review[k] for k in ('product_id','source_url','primary_sha256','collection_sha256')) or
             [(r.get('source_order'),r.get('source_sha256')) for r in images]!=[(r['source_order'],r['source_sha256']) for r in review['images']]):
             raise AgentError('Reviewed selection differs from frozen source evidence')
-    elif receipt.get('version') not in {1,3} or len(receipt.get('images',[]))!=4:
+    elif receipt.get('version') not in {1,3,4} or len(receipt.get('images',[]))!=4:
         raise AgentError('Visual evidence requires four selected images per product')
     elif receipt.get('selection_policy')=='reviewed' or receipt.get('selection_review') is not None:
         raise AgentError('Reviewed selection requires version 2 evidence')
     if gallery_primary and (receipt.get('selection_version')!=5 or receipt.get('primary_basis')!='first_gallery_without_dom_main'
         or receipt['images'][0].get('source_order')!=1):raise AgentError('Invalid primary-gallery fallback provenance')
+    if carousel and (receipt.get('primary_basis')!='ordered_vip_carousel' or receipt.get('selection_version')!=6
+            or receipt['images'][0].get('source_order')!=1 or receipt['images'][1].get('source_order',0)<=1):
+        raise AgentError('Invalid ordered carousel provenance')
     ids=set();hashes=set()
     for number,row in enumerate(receipt['images'],1):
         if row['product_id']!=receipt['product_id'] or row['asset_id']!=f"{receipt['product_id']}:{number}" or row['asset_id'] in ids or row['source_sha256'] in hashes or row['role'] not in {'main','gallery','detail'}:
@@ -72,6 +76,7 @@ def validate_inputs(receipt: dict, read):
                 raise AgentError('Full-frame preview cannot be reproduced from source')
     if receipt.get('view_version') not in {None,2}:raise AgentError('Unsupported frozen image views')
     expected_roles=['gallery','gallery','detail','detail'] if gallery_primary else ['main','gallery','detail','detail']
+    if carousel:expected_roles=['main','main','detail','detail']
     if (reviewed and (receipt['images'][0]['role']!='main' or any(r['role']=='main' for r in receipt['images'][1:]))) or (not reviewed and [r['role'] for r in receipt['images']]!=expected_roles):
         raise AgentError('Visual evidence role coverage mismatch')
     if receipt['images'][0]['source_sha256']!=receipt['primary_sha256']:raise AgentError('Visual evidence main image differs from the product')
@@ -138,11 +143,17 @@ def prepare_inputs(store,job,product):
     if gallery_primary and (not source['gallery'] or source['gallery'][0]['role']!='gallery' or source['gallery'][0]['sha256']!=product['sha256']):
         raise NeedsInput('needs_evidence','First gallery does not match the frozen primary product image')
     seen={row['source_sha256'] for receipt in store.records(job,'visual_inputs') if receipt['product_id']!=product['id'] for row in receipt['images']}
+    carousel=(not requested and not review and source.get('platform')=='vip'
+        and config.get('platform_options',{}).get('platform_package_sha256')==source.get('platform_package_sha256')
+        and bool(source.get('platform_package_sha256')) and not any(r['role']=='gallery' for r in source['gallery']))
     groups=[(None,len(matches),matches)] if review else [(role,count,None) for role,count in [('primary' if gallery_primary else 'main',1),('gallery',1),('detail',2)]]
     for role,count,reviewed_matches in groups:
         start=len(selected)
         matches=reviewed_matches if review else [r for r in source['gallery'] if r['sha256'] not in seen and
             ((r['sha256']==product['sha256'] and r['role']=='gallery') if role=='primary' else r['role']==role)]
+        if carousel and role in ('main','gallery'):
+            matches=[r for r in source['gallery'] if r['role']=='main' and r['sha256'] not in seen
+                     and (r['sha256']==product['sha256'])==(role=='main')]
         if requested and not review:matches=[r for r in matches if r['sha256'] in requested]
         elif strategy=='spread' and len(matches)>count:
             if role=='detail':
@@ -158,7 +169,7 @@ def prepare_inputs(store,job,product):
             path=Path(row['path']).resolve()
             if not path.is_relative_to(receipt_path.parent) or not path.is_file() or file_hash(path)!=row['sha256']:
                 raise AgentError('Selected collection image changed or escaped its dataset')
-            if actual_role=='main' and row['sha256']!=product['sha256']:raise AgentError('Selected main image differs from product')
+            if actual_role=='main' and row['sha256']!=product['sha256'] and not (carousel and role=='gallery'):raise AgentError('Selected main image differs from product')
             if row['sha256'] in seen:continue
             seen.add(row['sha256']);data=path.read_bytes()
             with Image.open(BytesIO(data)) as image:
@@ -189,6 +200,7 @@ def prepare_inputs(store,job,product):
                             'provenance':'Collected page metadata; seller claims are not independently verified'}}
     if config.get('presentation_learning_version')==2:receipt['view_version']=2
     if review:receipt.update(version=2,selection_version=4,selection_review=review)
+    if carousel:receipt.update(version=4,selection_version=6,primary_basis='ordered_vip_carousel')
     if gallery_primary:receipt.update(version=3,selection_version=5,primary_basis='first_gallery_without_dom_main')
     if len(selected)!=(len(review['images']) if review else 4):raise NeedsInput('needs_evidence','Not enough distinct reviewed/main/gallery/detail images for visual learning')
     validate_inputs(receipt,read)

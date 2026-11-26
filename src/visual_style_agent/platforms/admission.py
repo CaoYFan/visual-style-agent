@@ -71,7 +71,11 @@ def missing_evidence(package, *, pilot=False):
     regressions=[r for r in records('tmall_regression',LEGACY) if r.get('passed') is True and r.get('order_reviewed') is True and r.get('run_id')]
     if platform=='taobao' and not any(r.get('same_alibaba_identity') is True for r in regressions):
         missing.append('阿里账号实页核对')
-    if not regressions:
+    offline_ok = False
+    if platform=='vip' and pilot and not regressions:
+        from .offline_regression import verified
+        offline_ok = any(verified(root,row) for row in reviewed(root,review.get('tmall_offline_regression')))
+    if not regressions and not offline_ok:
         missing.append('天猫真实回归')
     if not review.get('reviewer'):
         missing.append('人工审核')

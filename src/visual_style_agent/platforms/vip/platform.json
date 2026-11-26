@@ -1,7 +1,7 @@
 {
   "id": "vip",
   "display_name": "唯品会",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "live_env": "VSA_VIP_LIVE_ENABLED",
   "adapter": "ProductCollector",
   "match": [
@@ -71,5 +71,17 @@
   "repair_suite": [
     "test_platform_dom_product.py::test_w_p05_w_p07_archive_contract_and_resume",
     "test_platform_vip.py::test_w_v3_unknown_shop_stays_empty_and_candidates_stay_in_campaign"
-  ]
+  ],
+  "survey": {
+    "store_field": "campaign",
+    "store_types": [
+      "brand_campaign"
+    ],
+    "category_source": "page_breadcrumb",
+    "required_regions": [
+      "main",
+      "sku",
+      "detail"
+    ]
+  }
 }

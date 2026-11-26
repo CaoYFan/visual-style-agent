@@ -1,7 +1,7 @@
-() => {
+(options = {}) => {
   const text = selector => document.querySelector(selector)?.textContent.trim() || "";
   const source = img => img?.dataset.original || img?.getAttribute("src") || "";
-  const images = [], skipped = [];
+  const images = [], skipped = [], covers = [];
   const colors = new Map();
   const selected = new Set();
   for (const option of document.querySelectorAll("a.J-colorItem")) {
@@ -31,6 +31,7 @@
     for (const item of panel.querySelectorAll(".J-picSlider-items")) {
       if (item.querySelector(".small-image-play-icon,video")) {
         skipped.push("video_cover");
+        covers.push({url: source(item.querySelector("img")), label: colors.get(owner) || ""});
         continue;
       }
       const url = source(item.querySelector(".J-mer-smallImg"));
@@ -53,8 +54,58 @@
   const merchant = text(".J-merchant-name, .merchant-name, .J-shop-name");
   const campaign = text(".J-campaign-name, .J-special-name, .special-name");
   const unavailable = !document.querySelector(".J-mer-smallImg") && /商品已下架|档期已结束|专场已结束/.test(document.body.innerText);
+  const crumb = document.querySelector("#J_detail_crumbs, [aria-label='面包屑'], .breadcrumb");
+  const crumbs = crumb ? [...crumb.querySelectorAll("a, [itemprop=name]")].map(el => el.textContent.trim())
+    .filter(value => value && value !== "首页" && value !== text(".J_brandName") && value !== text(".pib-title-detail")) : [];
+  const survey_meta = {category: crumbs.at(-1) || "", breadcrumb: crumbs, merchant, campaign_name: campaign,
+    campaign: location.pathname.match(/(?:detail|product)-(\d+)-/)?.[1] || "",
+    main_count: ordered.filter(row => row.role === "main").length, video_count: covers.length, covers};
+  // Preserve only selector-bearing product DOM. Never serialize the page, account header or scripts.
+  if (options?.survey) {
+    const rules = ["#J_detail_crumbs", ".pib-title-detail", ".J_brandName", ".J-merchant-name", ".merchant-name",
+      ".J-shop-name", ".J-campaign-name", ".J-special-name", ".special-name", "a.J-colorItem", ".color-name",
+      "#J-img-content", "[data-vip-gallery]", ".J-picSlider-items", ".small-image-play-icon",
+      ".J-mer-smallImg", ".J-mer-bigImgZoom", ".slide-mid-pic", ".zoomWrapperImage", ".zoomWrapperImage img",
+      ".color-pic-wrapper", ".color-pic-wrapper img", "img.img-detail-images"];
+    const selector = rules.join(",");
+    const draft = document.implementation.createHTMLDocument("");
+    const clones = new Map();
+    for (const node of document.querySelectorAll(selector)) {
+      const copy = draft.createElement(node.matches("img") ? "img" : node.matches("a") ? "a" : "div");
+      for (const rule of rules.filter(rule => rule.startsWith(".") && !rule.includes(" "))) {
+        if (node.matches(rule)) copy.classList.add(rule.slice(1));
+      }
+      if (node.matches("a.J-colorItem")) {
+        copy.classList.add("J-colorItem");
+        if (node.matches(".color-selected,[aria-selected=true]")) copy.classList.add("color-selected");
+        if (/^J-colorItem-\d+$/.test(node.id)) copy.id = node.id;
+        copy.title = colors.get(node.id.replace("J-colorItem-", "")) || "";
+      }
+      if (node.matches("#J-img-content,#J_detail_crumbs")) copy.id = node.id;
+      if (node.matches("[data-vip-gallery]")) copy.dataset.vipGallery = "";
+      if (/^\d+$/.test(node.dataset.productId || "")) copy.dataset.productId = node.dataset.productId;
+      if (node.matches("img")) {
+        if (node.matches("img.img-detail-images")) copy.classList.add("img-detail-images");
+        const raw = source(node);
+        if (raw) {
+          const url = new URL(raw, location.href);
+          if (url.protocol === "https:" && options.hosts.some(host => url.hostname === host || url.hostname.endsWith("."+host)))
+            copy.setAttribute("src", url.origin + url.pathname);
+        }
+      } else if (node.matches(".pib-title-detail,.J_brandName,.J-merchant-name,.merchant-name,.J-shop-name,.J-campaign-name,.J-special-name,.special-name,.color-name")) {
+        copy.textContent = node.textContent.trim();
+      }
+      if (node.matches("#J_detail_crumbs")) for (const label of crumbs) {
+        const part = draft.createElement("a"); part.textContent = label; copy.append(part);
+      }
+      const parent = node.parentElement?.closest(selector);
+      (clones.get(parent) || draft.body).append(copy);
+      clones.set(node, copy);
+    }
+    survey_meta.fixture_html = "<!doctype html><meta charset=utf-8>" + draft.body.innerHTML;
+  }
   return {title: text(".pib-title-detail"), brand: text(".J_brandName"), shop: merchant || campaign,
-    shop_source: merchant ? "merchant_name" : campaign ? "campaign_name" : "", category: "", properties: {},
-    unavailable, skipped, images: ordered, group_error: grouped ? "" : "无法核对种子颜色对应的主图组",
+    shop_source: merchant ? "merchant_name" : campaign ? "campaign_name" : "", category: survey_meta.category, properties: {},
+    survey_meta, unavailable, skipped, images: ordered, group_error: grouped ? "" : "无法核对种子颜色对应的主图组",
     candidates: Array.from(document.querySelectorAll(".J_recommend_brandStore a[href]"), a => a.href)};
 }

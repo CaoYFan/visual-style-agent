@@ -60,6 +60,11 @@ def validate_learning_decision(row,decision):
 
 
 def commit_decision(store,job,row,decision):
+    pilot=store.job(job)['request'].get('pilot_admission')
+    if pilot:
+        confirmation=store.get(job,'pilot_review',row['id'])
+        if not confirmation or confirmation['decision']!=decision:
+            raise AgentError('请由审核人在准入审核页导出决定')
     previous=store.get(job,'learning_decisions',row['id'])
     if previous:
         if previous!=decision:raise AgentError('Conflicting repeated learning decision')

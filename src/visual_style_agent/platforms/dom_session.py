@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 from urllib.parse import urlsplit, urlunsplit
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as BrowserError, sync_playwright
 
 from ..collection_metrics import CollectionMetrics
 from .pacing import AccountPacing, effective_pacing, read_navigation_batch
@@ -21,8 +21,11 @@ from .registry import identify, installed, pinned
 
 
 class ProductSession(AccountPacing):
-    def __init__(self, options, *, pilot=False):
-        self.pilot = pilot
+    def __init__(self, options, *, pilot=False, mode=None):
+        if mode not in (None, 'survey'):
+            raise AgentError('未知的浏览器模式')
+        self.survey = mode == 'survey'
+        self.pilot = pilot or self.survey
         self.options = options
         self.package = pinned(options)
         self.identity = None
@@ -34,11 +37,13 @@ class ProductSession(AccountPacing):
         self.random=random.SystemRandom()
         self.slow_navigation_count=0
         self.batch_boundary=False
-        self.pacing=effective_pacing(self.package.config.model_extra.get('pacing',{}), options.get('pacing'), pilot=pilot)
+        self.pacing=effective_pacing(self.package.config.model_extra.get('pacing',{}), options.get('pacing'), pilot=self.pilot)
 
     def __enter__(self):
         cfg = self.package.config
-        if missing_evidence(self.package, pilot=self.pilot) or not self.pilot and os.environ.get(cfg.live_env) != '1':
+        if self.survey and (not cfg.model_extra.get('survey') or self.options.get('manual_product_recheck')):
+            raise AgentError('该平台或账号模式不支持单页勘察')
+        if not self.survey and (missing_evidence(self.package, pilot=self.pilot) or not self.pilot and os.environ.get(cfg.live_env) != '1'):
             raise NeedsInput('platform_not_admitted', cfg.display_name + '仍在勘察或尚未开放')
         try:
             directory = Path(self.options['profile_directory']).resolve()
@@ -86,11 +91,16 @@ class ProductSession(AccountPacing):
             self.stack.callback(self.context.close)
             self.probe = IdentityProbe(self.context, cfg)
             self.page = self.context.new_page()
+            if self.survey:
+                self.denied_navigation = None
+                self.page.route('**/*', self.survey_route)
             self.media_responses = {}
             self.page.on('response', self.observe_image)
             return self
         except BaseException as exc:
             self.stack.close()
+            if self.survey and isinstance(exc,BrowserError):
+                raise AgentError('专用 Chrome 无法启动，请核对浏览器是否正被占用') from None
             if isinstance(exc, AgentError) and 'Another task is running' in str(exc):
                 raise NeedsInput('resource_busy', '专用账号正被占用') from exc
             raise
@@ -192,6 +202,8 @@ class ProductSession(AccountPacing):
 
     def read(self, url):
         link = identify(url)
+        if getattr(self,'survey',False) and link != identify(self.options['seed_url']):
+            raise AgentError('勘察仅允许指定的单个商品链接')
         if not link or link['platform'] != self.package.config.id:
             raise ProductUnavailable('链接没有指向所选平台的商品')
         canonical = link['canonical_url']
@@ -205,7 +217,14 @@ class ProductSession(AccountPacing):
         self.media_responses.clear()
         start=time.monotonic()
         try:
-            response = self.page.goto(canonical, wait_until='domcontentloaded', timeout=45000)
+            try:
+                response = self.page.goto(canonical, wait_until='domcontentloaded', timeout=45000)
+            except BrowserError:
+                if getattr(self,'denied_navigation',None):
+                    self.pause(self.denied_navigation)
+                if getattr(self,'survey',False):
+                    raise AgentError('勘察商品页未能加载') from None
+                raise
         finally:
             self.record_navigation_duration(time.monotonic()-start)
             self.finish_navigation_batch()
@@ -218,7 +237,8 @@ class ProductSession(AccountPacing):
         if identify(self.page.url) != link:
             raise ProductUnavailable('商品已下架或跳转到其他页面')
         script = (self.package.path/'snapshot.js').read_text()
-        data = self.page.evaluate(script,self.package.config.media)
+        media = self.package.config.media | ({'survey':True} if getattr(self,'survey',False) else {})
+        data = self.page.evaluate(script,media)
         selector = self.package.config.model_extra.get('detail_anchor')
         if selector and not data.get('unavailable') and not any(r['role']=='detail' for r in data.get('images',[])):
             anchor=self.page.locator(selector).first
@@ -226,6 +246,15 @@ class ProductSession(AccountPacing):
                 anchor.scroll_into_view_if_needed(timeout=5000)
                 self.page.wait_for_timeout(1500)
                 self.check_risk()
-                data=self.page.evaluate(script,self.package.config.media)
+                data=self.page.evaluate(script,media)
         self.page_snapshot = canonical, data
         return data
+
+    def survey_route(self, route):
+        request = route.request
+        if request.is_navigation_request() and request.frame == self.page.main_frame:
+            if identify(request.url) != identify(self.options['seed_url']):
+                self.denied_navigation = ('login' if urlsplit(request.url).hostname ==
+                    urlsplit(self.package.config.risk['login_url']).hostname else 'platform_restricted')
+                return route.abort()
+        route.continue_()
