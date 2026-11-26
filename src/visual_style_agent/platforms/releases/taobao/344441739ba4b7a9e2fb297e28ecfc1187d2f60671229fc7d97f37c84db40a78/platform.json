@@ -1,0 +1,75 @@
+{
+  "id": "taobao",
+  "display_name": "淘宝 C 店",
+  "version": "0.1.0",
+  "live_env": "VSA_TAOBAO_LIVE_ENABLED",
+  "adapter": "ProductCollector",
+  "match": [
+    {
+      "host": "item.taobao.com",
+      "path": "/item\\.htm",
+      "query": "id"
+    },
+    {
+      "host": "h5.m.taobao.com",
+      "path": "/awp/core/detail\\.htm",
+      "query": "id"
+    }
+  ],
+  "short_links": [
+    "m.tb.cn"
+  ],
+  "canonical_url": "https://item.taobao.com/item.htm?id={product_id}",
+  "regions": {
+    "main": "主图轮播及缩略图顺序",
+    "detail": "商品图文详情",
+    "sku": "颜色和规格关联图",
+    "notice": "平台固定说明图"
+  },
+  "media": {
+    "hosts": [
+      "alicdn.com"
+    ],
+    "notice": "O1CN01XU1Y2d1Sk7fIMOkeU_!!6000000002284-2-tps-1125-1446",
+    "placeholder": "O1CN01xN0lYV1QN6FJYemEM_!!6000000001963-2-tps-790-300",
+    "original_pattern": "(\\.(?:jpe?g|png|webp))(?:(?:_q\\d+|_\\d+x\\d+)\\.jpg(?:_\\.webp)?|_\\.webp)$"
+  },
+  "capabilities": {
+    "session": "browser_profile",
+    "account_hold": true,
+    "store_discovery": true,
+    "variants": true
+  },
+  "limits": {
+    "max_images": 120,
+    "reference_count": 5
+  },
+  "risk": {
+    "login_url": "https://login.taobao.com/member/login.jhtml",
+    "domains": [
+      "taobao.com"
+    ],
+    "logged_in_probe": [
+      "tracknick",
+      "_nk_"
+    ]
+  },
+  "pacing": {},
+  "category_terms": [
+    "羊毛衫",
+    "针织衫",
+    "毛衫",
+    "毛衣",
+    "背心",
+    "吊带",
+    "套头衫",
+    "大衣",
+    "棉服",
+    "衬裙",
+    "裙子",
+    "上衣",
+    "连体衣"
+  ],
+  "shop_brand_fallback": true,
+  "detail_anchor": "text=图文详情"
+}

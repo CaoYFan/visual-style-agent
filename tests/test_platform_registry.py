@@ -11,7 +11,6 @@ from visual_style_agent.platforms import registry
     ('https://h5.m.taobao.com/awp/core/detail.htm?id=13','taobao','13'),
     ('https://item.jd.com/123.html?utm_source=test','jd','123'),
     ('https://item.m.jd.com/product/123.html','jd','123'),
-    ('https://haohuo.jinritemai.com/views/product/item2?id=14','douyin','14'),
     ('https://m.vip.com/product-12-34.html','vip','12-34')])
 def test_w_p02_product_routes(url,platform,ident):
     link=registry.identify(url)
@@ -20,9 +19,12 @@ def test_w_p02_product_routes(url,platform,ident):
 
 
 @pytest.mark.parametrize('url',['https://detail.tmall.com.evil.cn/item.htm?id=12','https://shop.jd.com/123.html',
-                                'https://live.douyin.com/123','https://jd.com/'])
+                                'https://live.douyin.com/123','https://haohuo.jinritemai.com/views/product/item2?id=14',
+                                'https://mobile.yangkeduo.com/goods.html?goods_id=12','https://jd.com/'])
 def test_w_p02_reject_non_products(url):
-    with pytest.raises(AgentError,match='unsupported_platform'):registry.resolve(url)
+    assert registry.identify(url) is None
+    with pytest.raises(AgentError,match='unsupported_platform') as exc:registry.resolve(url)
+    assert all(name not in str(exc.value) for name in ('抖音','拼多多'))
 
 
 def test_w_p03_revalidate_every_redirect():

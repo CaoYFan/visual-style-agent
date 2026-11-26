@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from .session import ChromiumSession
-from ...category_rules import apparel_family, diverse_catalog, sports_equipment
+from ..category_rules import apparel_family, diverse_catalog, sports_equipment
 from ...domain import AgentError, NeedsInput, ProductUnavailable
 from ...intake import normalized
 from ...storage import file_hash, single_task_lock, write_json

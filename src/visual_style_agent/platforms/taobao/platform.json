@@ -1,7 +1,7 @@
 {
   "id": "taobao",
   "display_name": "淘宝 C 店",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "live_env": "VSA_TAOBAO_LIVE_ENABLED",
   "adapter": "ProductCollector",
   "match": [
@@ -71,5 +71,9 @@
     "连体衣"
   ],
   "shop_brand_fallback": true,
-  "detail_anchor": "text=图文详情"
+  "detail_anchor": "text=图文详情",
+  "repair_suite": [
+    "test_platform_dom_product.py"
+  ],
+  "account_family": "alibaba"
 }

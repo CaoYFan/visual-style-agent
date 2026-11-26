@@ -68,8 +68,8 @@ def fp5(tmp_path, monkeypatch, *, pinned=False):
 
 
 def test_w_p01_tmall_migration_preserves_fp5(tmp_path,monkeypatch):
-    assert fp5(tmp_path,monkeypatch) == json.loads(BASELINE.read_bytes())
+    assert (json.dumps(fp5(tmp_path,monkeypatch), ensure_ascii=False, indent=2, sort_keys=True)+'\n').encode() == BASELINE.read_bytes()
 
 
 def test_w_p01_frozen_package_only_adds_provenance(tmp_path,monkeypatch):
-    assert fp5(tmp_path,monkeypatch,pinned=True) == json.loads(BASELINE.read_bytes())
+    assert (json.dumps(fp5(tmp_path,monkeypatch,pinned=True), ensure_ascii=False, indent=2, sort_keys=True)+'\n').encode() == BASELINE.read_bytes()

@@ -45,6 +45,8 @@ def validate_changes(base, candidate):
         match=re.fullmatch(r'fixtures/([a-z0-9-]+)/(?P<file>page\.html|expected\.json)',k)
         if not match or k in old:raise AgentError('修复越过允许范围或修改了旧夹具：'+k)
         fixtures.add(match[1])
+    if not set(base.config.repair_suite).issubset(candidate.config.repair_suite):
+        raise AgentError('修复必须保留原有回归测试集')
     if not fixtures or any(not {f'fixtures/{f}/page.html',f'fixtures/{f}/expected.json'}<=new.keys() for f in fixtures):
         raise AgentError('需要新的页面夹具和逐图期望输出')
     if (candidate.config.id!=base.config.id or candidate.spec!=base.spec or
@@ -80,13 +82,14 @@ def check_candidate(package):
         shutil.copytree(source/'visual_style_agent',target,ignore=shutil.ignore_patterns('__pycache__','releases'))
         shutil.rmtree(target/'platforms'/package.config.id)
         shutil.copytree(package.path,target/'platforms'/package.config.id)
-        suite=['test_platform_baseline.py','test_tmall_discovery.py','test_playwright_collection.py'] if package.config.id==registry.LEGACY else ['test_platform_dom_product.py'] if package.config.adapter else []
-        if not suite:raise AgentError('该平台尚未配置旧 Python 夹具回放')
+        suite=package.config.repair_suite
         tests=temp/'tests'
         tests.mkdir()
         (temp/'services').mkdir()
         (temp/'services'/'pi-runner').symlink_to(repo/'services'/'pi-runner',target_is_directory=True)
-        for name in [*suite,'test_queue.py','conftest.py']:shutil.copyfile(repo/'tests'/name,tests/name)
+        support = {'test_queue.py','conftest.py','test_platform_dom_product.py'}
+        for name in sorted(support | {case.partition('::')[0] for case in suite}):
+            shutil.copyfile(repo/'tests'/name,tests/name)
         # All credentials, profiles, project configuration and network addresses are outside the allowlist.
         reads=[temp,Path(sys.base_prefix).resolve(),Path(sys.prefix).resolve(),Path('/System'),Path('/usr'),Path('/Library/Apple'),repo/'services'/'pi-runner',Path(shutil.which('node')).resolve().parent.parent,Path('/opt/homebrew/opt'),Path('/opt/homebrew/Cellar')]
         rules=['(version 1)','(deny default)','(import "system.sb")','(allow process-fork)','(allow process-exec)','(allow file-map-executable)','(allow sysctl-read)',
@@ -98,7 +101,7 @@ def check_candidate(package):
         isolated=env | {'PYTHONPATH':str(temp/'src'),'TMPDIR':str(writable),'HOME':str(writable),'OPENSSL_CONF':'/dev/null','PYTEST_DISABLE_PLUGIN_AUTOLOAD':'1','PATH':str(Path(shutil.which('node')).resolve().parent)+':'+os.defpath}
         args=[sandbox,'-f',str(policy),sys.executable,'-B','-m','pytest','-q','-p','no:cacheprovider',
               *['tests/'+name for name in suite]]
-        if package.config.id!=registry.LEGACY:args.extend(['-k','archive_contract or brand_confirmation'])
+        if suite==['test_platform_dom_product.py']:args.extend(['-k','archive_contract or brand_confirmation'])
         command(args,isolated,temp)
     return {'dom_fixtures':int(dom),'python_suites':len(suite)}
 

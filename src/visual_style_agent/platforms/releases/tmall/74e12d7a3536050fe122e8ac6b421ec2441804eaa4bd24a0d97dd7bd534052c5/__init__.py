@@ -1,0 +1,1 @@
+"""Tmall collection package."""

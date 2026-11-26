@@ -64,6 +64,8 @@ def test_w_p10_w_p21_brand_confirmation_and_revised_dom(tmp_path):
     raw=raw_snapshot('taobao') | {'brand':'','title':'Other Brand 套头衫'}
     with pytest.raises(NeedsInput,match='品牌'):
         adapter.snapshot(link,raw)
+    record=json.loads((tmp_path/'.diagnostics'/f"{link['product_id']}.json").read_bytes())
+    assert record['brand']=='' and record['brand_status']=='品牌待确认'
     assert adapter.snapshot(link,raw | {'shop':'样本品牌店'})['identity_source']=='shop_name'
     with pytest.raises(NeedsInput,match='主图区为空'):
         adapter.snapshot(link,raw | {'images':[]})
@@ -184,3 +186,16 @@ def test_w_p16_cross_platform_brand_and_release(tmp_path,monkeypatch):
     monkeypatch.delenv(jd.config.live_env)
     blocked=supplements.merge(tmp_path,tmp_path,primary,requests,2)
     assert blocked['products']==[seed] and all(r['reason']=='平台未开放' for r in blocked['supplements'])
+
+
+def test_taobao_buyer_store_only_keeps_same_store_and_brand(tmp_path,monkeypatch):
+    adapter,seed=sample('taobao',tmp_path)
+    raw=raw_snapshot('taobao') | {'shop':'设计师买手集合店','shop_url':'https://shop123.taobao.com/'}
+    urls=[adapter.package.config.canonical_url.format(product_id=i) for i in (12,13,14)]
+    class Browser:
+        def read(self,url):
+            return raw | {'brand':'另一个品牌' if url==urls[0] else '品牌甲','candidates':urls,
+                          'shop_url':'https://shop456.taobao.com/' if url==urls[1] else raw['shop_url']}
+    monkeypatch.setattr(adapter,'collect_info',lambda info,ident,b:adapter.archive(info,ident,picture))
+    result=adapter.collect_reference_set(session=Browser())
+    assert result['canonical_ids']==['taobao:11','taobao:14']

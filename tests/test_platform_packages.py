@@ -31,8 +31,9 @@ def test_w_p09_w_p25_independent_profiles(tmp_path):
     for platform in ('jd','taobao'):
         ident=register(tmp_path,platform,'A')['profile_id']
         directory=profile(tmp_path,platform,ident)
-        write_json(directory/'account.json',{'label':'A','status':'ready','account_id':platform+':fixture'})
-        assert choose(tmp_path,platform)['account_id']==platform+':fixture'
+        account='alibaba-0123456789abcdef' if platform=='taobao' else platform+':fixture'
+        write_json(directory/'account.json',{'label':'A','status':'ready','account_id':account})
+        assert choose(tmp_path,platform)['account_id']==account
     assert choose(tmp_path,'jd')['profile_directory']!=choose(tmp_path,'taobao')['profile_directory']
     another=register(tmp_path,'jd','B')['profile_id']
     write_json(profile(tmp_path,'jd',another)/'account.json',{'label':'B','status':'paused'})
@@ -57,7 +58,7 @@ def test_all_new_platforms_inherit_tmall_account_pacing(tmp_path,monkeypatch):
     clock=[10000.]
     monkeypatch.setattr(time,'time',lambda:clock[0])
     monkeypatch.setattr(time,'sleep',lambda seconds:clock.__setitem__(0,clock[0]+seconds))
-    for platform in ('taobao','vip','jd','douyin'):
+    for platform in ('taobao','vip','jd'):
         pack=registry.installed()[platform]
         assert effective_pacing(pack.config.pacing)==baseline
         session=ProductSession(pack.stamp)

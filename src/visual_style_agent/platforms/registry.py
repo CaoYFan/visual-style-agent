@@ -53,11 +53,19 @@ class Manifest(BaseModel):
     media: dict
     limits: dict[str,int]
     capabilities: Capabilities
+    account_family: str | None = None
+    repair_suite: list[str] = Field(default_factory=lambda: ["test_platform_dom_product.py"], min_length=1)
 
     @model_validator(mode='after')
     def consistent(self):
         if set(self.regions)!=REGIONS or '{product_id}' not in self.canonical_url:
             raise ValueError('Invalid canonical URL or collection regions')
+        if any(not re.fullmatch(r'test_[a-z0-9_]+[.]py(?:::test_[a-z0-9_]+)?', name) for name in self.repair_suite):
+            raise ValueError('Invalid repair test filename')
+        if self.adapter and ':' in self.adapter:
+            module, _, name = self.adapter.partition(':')
+            if module != f'visual_style_agent.platforms.{self.id}.adapter' or not name.isidentifier():
+                raise ValueError('Adapter must belong to its platform package')
         for rule in self.match:
             if re.compile(rule.path).groups != (0 if rule.query else 1):
                 raise ValueError('Product route must have one unambiguous ID source')
@@ -76,7 +84,11 @@ class Package:
 
     @property
     def spec(self):
-        return self.config.legacy_adapter or f'visual_style_agent.platforms.{self.config.id}.adapter:{self.config.adapter}'
+        if self.config.legacy_adapter:
+            return self.config.legacy_adapter
+        if self.config.adapter and ':' in self.config.adapter:
+            return self.config.adapter
+        return f'visual_style_agent.platforms.{self.config.id}.adapter:{self.config.adapter}'
 
     def module(self, component):
         name = f'{__package__}.{self.config.id}'
@@ -96,7 +108,7 @@ class Package:
     def factory(self):
         if self.config.adapter is None:
             raise NeedsInput('platform_not_admitted', self.config.display_name+'尚未完成真实采集准入')
-        return getattr(self.module('adapter'),self.config.adapter)
+        return getattr(self.module('adapter'), self.config.adapter.rsplit(':',1)[-1])
 
 
 def files(path):
@@ -205,21 +217,36 @@ def resolve(value, *, fetch=request):
     raise AgentError('unsupported_platform: 未识别到商品详情页')
 
 
-def pinned(options, fallback=LEGACY):
-    package = installed().get(options.get('platform',fallback))
-    if package is None:raise NeedsInput('platform_package_unavailable','未知的采集平台')
-    if not any(k in options for k in FIELDS):return package
-    if all(options.get(k)==v for k,v in package.stamp.items()):return package
-    sha=options.get('platform_package_sha256','')
+def recorded_package(platform, sha=None):
+    current = installed().get(platform)
+    if current is None:
+        raise NeedsInput('platform_package_unavailable','未知的采集平台')
+    if sha is None or sha == current.sha256:
+        return current
     if isinstance(sha,str) and re.fullmatch('[0-9a-f]{64}',sha):
-        # Historical releases ship alongside the current package. Never import code from a task or user-provided path.
-        original=bundled()[package.config.id]
-        if all(options.get(k)==v for k,v in original.stamp.items()):return original
-        directory=ROOT/'releases'/package.config.id/sha
+        original = bundled()[platform]
+        if sha == original.sha256:
+            return original
+        directory = ROOT/'releases'/platform/sha
         if directory.is_dir():
-            historical=read_package(directory)
-            if all(options.get(k)==v for k,v in historical.stamp.items()):return historical
+            historical = read_package(directory)
+            if historical.config.id == platform and historical.sha256 == sha:
+                return historical
     raise NeedsInput('platform_package_unavailable','任务冻结的平台包缺失或内容哈希不符')
+
+
+def pinned(options, fallback=LEGACY):
+    package = recorded_package(options.get('platform',fallback), options.get('platform_package_sha256'))
+    if any(k in options for k in FIELDS[1:]) and not all(options.get(k)==v for k,v in package.stamp.items()):
+        raise NeedsInput('platform_package_unavailable','任务冻结的平台包缺失或内容哈希不符')
+    return package
+
+
+def discovery_path(platform, options):
+    package = pinned(options, fallback=platform)
+    if package.config.id == LEGACY:
+        return package.module('discovery').discovery_path(options)
+    return Path(options['asset_directory'])/'collection-progress.json'
 
 
 def collector(options):

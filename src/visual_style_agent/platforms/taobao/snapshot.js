@@ -20,6 +20,8 @@
   const shopLink = document.querySelector('[class^="shopNameWrap--"] a[href],a[href*=".taobao.com"][class^="shopName"]');
   return {title: text(document, '[class^="MainTitle--"]') || document.title, properties,
     brand: properties["品牌"] || "", shop, shop_url: shopLink?.href || "",
+    region_error: !images.some(r => r.role === "main") || !images.some(r => r.role === "detail") ?
+      "主图或详情选区缺少可核对的图位" : "",
     category: properties["产品类别"] || properties["品类"] || "", images,
     candidates: Array.from(document.querySelectorAll('a[href*="item.taobao.com/item.htm"]'), a => a.href)};
 }

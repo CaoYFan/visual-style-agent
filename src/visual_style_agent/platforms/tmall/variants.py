@@ -4,14 +4,11 @@ from itertools import zip_longest
 import re
 
 from ...domain import AgentError
+from ..contract import variant_id
 
 
 def rows(value, limit):
     return [row for row in value[:limit] if isinstance(row,dict)] if isinstance(value,list) else []
-
-
-def variant_id(value):
-    return str(value) if type(value) in (int,str) and re.fullmatch(r'[0-9]{1,30}',str(value)) else None
 
 
 def image_url(row):

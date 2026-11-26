@@ -26,7 +26,7 @@ def source_album(loaded):
 def product_sequence(source):
     from .platforms.contract import platform_notice
     sequence=source['design']['sequence']
-    excluded=[r['occurrence_id'] for r in sequence if platform_notice(r)]
+    excluded=[r['occurrence_id'] for r in sequence if platform_notice(r, source)]
     supplemental=set(source.get('variant_inventory',{}).get('supplemental_occurrence_ids',[]))
     return [r for r in sequence if r['occurrence_id'] not in supplemental and r['occurrence_id'] not in excluded],excluded
 

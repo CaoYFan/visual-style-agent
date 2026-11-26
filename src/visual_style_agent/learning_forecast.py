@@ -61,8 +61,8 @@ def workload(store,job,config):
         if config.image_set_version:
             seed_data=json.loads(Path(products[0]['asset']).with_suffix('.source.json').read_text())
             occurrences=seed_data.get('media_occurrences') or seed_data.get('gallery',[])
-            from .tmall_browser import PLATFORM_NOTICE_IMAGE
-            product_count=sum(not(r.get('role')=='notice' and PLATFORM_NOTICE_IMAGE in r.get('source_url','')
+            from .platforms.contract import platform_notice
+            product_count=sum(not(platform_notice(r, seed_data)
                 or seed_data.get('collection_dataset_version')==1 and r.get('order_evidence')=='variant_binding'
                 and r.get('role') in {'sku','skc'}) for r in occurrences)
             slot_bound=min(60,product_count)

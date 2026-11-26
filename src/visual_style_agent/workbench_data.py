@@ -547,15 +547,19 @@ class WorkbenchView:
         frozen = self.store.get(ident, "reference_sets", "complete") or {}
         bounded = directory.is_relative_to(job_root)
         if full_set and not frozen and bounded:
+            from .platforms import registry
+            options = config.get("platform_options", {}) | {"seed_url":request.get("seed", ""), "asset_directory":str(directory)}
+            platform = options.get("platform", registry.LEGACY)
             state = read_checkpoint(directory / "reference-set-progress.json", directory)
             seed = read_checkpoint(directory / ".reference-set-seed.json", directory).get("product")
             candidate_receipts = state.get("products", [])
-            if seed:
+            if platform != registry.LEGACY:
+                progress = read_checkpoint(registry.discovery_path(platform, options), directory)
+                candidate_receipts = [r['product'] for r in progress.get('products', []) if r.get('product')]
+            elif seed:
                 candidate_receipts = [seed, *candidate_receipts]
-                from .tmall_discovery import discovery_path
-                options = config.get("platform_options", {}) | {"seed_url":request.get("seed", ""), "asset_directory":str(directory)}
                 try:
-                    discovered = read_checkpoint(discovery_path(options), directory)
+                    discovered = read_checkpoint(registry.discovery_path(platform, options), directory)
                 except (AgentError, ValueError, TypeError):
                     discovered = {}
                 rejected = {row.get("id") for row in discovered.get("rejected", [])}

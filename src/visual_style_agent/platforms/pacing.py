@@ -52,16 +52,27 @@ class AccountPacing:
         if guard := self.options.get('collection_guard'):
             guard()
 
+    def batch_state_directory(self):
+        # Only accounts enrolled by the second Alibaba platform have a shared batch.
+        shared = self.account_directory/'navigation-batch'
+        return shared if shared != self.batch_directory and (shared/'batch.json').is_file() else self.batch_directory
+
+    def save_batch(self, state):
+        directory = self.batch_state_directory()
+        write_json(directory/'batch.json', state)
+        if directory != self.batch_directory:
+            write_json(self.batch_directory/'batch.json', state)
+
     def batch_rest_due(self):
-        state=read_navigation_batch(self.batch_directory)
+        state=read_navigation_batch(self.batch_state_directory())
         if state.get("pending"):
             duration=max(state.pop("rest_seconds",0),self.pacing.batch_rest_seconds)
             state.update(pending=False,rest_until=max(state["rest_until"],time.time()+duration))
-            write_json(self.batch_directory/"batch.json",state)
+            self.save_batch(state)
         return state.get("rest_until",0)
 
     def reserve_navigation_batch(self, now):
-        state=read_navigation_batch(self.batch_directory)
+        state=read_navigation_batch(self.batch_state_directory())
         position=state.get("count",0)+1
         self.batch_boundary=position==BATCH_NAVIGATION_LIMIT
         if self.batch_boundary:
@@ -69,7 +80,7 @@ class AccountPacing:
             state.update(count=0,pending=True,rest_seconds=duration,rest_until=max(state.get("rest_until",0),now+duration))
         else:
             state={"count":position}
-        write_json(self.batch_directory/"batch.json",state)
+        self.save_batch(state)
         return position
 
     def finish_navigation_batch(self):

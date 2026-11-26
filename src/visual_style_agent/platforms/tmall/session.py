@@ -13,6 +13,7 @@ from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 from .settings import CONFIG
+from ..alibaba_identity import account_identity
 from ..pacing import AccountPacing, LEGACY_PAGE_INTERVAL, read_navigation_batch
 from ...domain import AgentError, BrowserPacing, NeedsInput, PLATFORM_ACCESS_PAUSES, ProductUnavailable
 from ...storage import single_task_lock, write_json
@@ -101,14 +102,6 @@ def detect_identity(context, page=None):
         except Error:return None
         if isinstance(nick,str) and nick and "登录" not in nick:return account_identity(nick)
     return None
-
-
-def account_identity(nick):
-    nick=re.sub(r'\\u([0-9a-fA-F]{4})',lambda match:chr(int(match[1],16)),nick)
-    nick=nick.encode("utf-16","surrogatepass").decode("utf-16",errors="replace").strip()
-    if not nick or nick in {"null","undefined","游客"} or len(nick)>128 or any(ord(ch)<32 for ch in nick):return None
-    return {"account_id":"alibaba-"+hashlib.sha256(nick.encode()).hexdigest()[:16],
-            "nick_display":nick[0]+"***"+nick[-1] if len(nick)>2 else "***"}
 
 
 def account_store(options):

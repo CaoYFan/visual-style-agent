@@ -6,6 +6,10 @@ from ..domain import AgentError, NeedsInput
 from .registry import FIELDS, REGIONS
 
 
+def variant_id(value):
+    return str(value) if type(value) in (int,str) and re.fullmatch(r'[0-9]{1,30}',str(value)) else None
+
+
 def provenance(record):
     stamp={key:record[key] for key in FIELDS if key in record}
     if not stamp or set(stamp)=={'platform'}:return {}  # pre-package workbench receipt
@@ -33,9 +37,15 @@ def validate_product(source, rows):
         seen.add(row['occurrence_id'])
 
 
-def platform_notice(row):
+def platform_notice(row, source=None):
     if 'region' in row:return row['region']=='notice'
-    if row.get('source_role')!='notice':return False
-    from .registry import installed, LEGACY
-    # Historical blueprints also labeled merchant notices as notice.
-    return installed()[LEGACY].config.media['notice'] in row.get('source_url','')
+    if row.get('source_role',row.get('role'))!='notice':return False
+    from .registry import LEGACY, recorded_package
+    stamp = {k:record[k] for record in (source or {},row) for k in FIELDS if k in record}
+    package = recorded_package(stamp.get('platform',LEGACY), stamp.get('platform_package_sha256'))
+    if 'platform_package_version' in stamp and stamp['platform_package_version'] != package.config.version:
+        raise NeedsInput('platform_package_unavailable','平台包版本与冻结记录不符')
+    marker = package.config.media.get('notice')
+    if isinstance(marker,dict):
+        return bool(marker.get('order_evidence') and row.get('order_evidence') == marker['order_evidence'])
+    return bool(marker and marker in row.get('source_url',''))

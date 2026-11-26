@@ -1790,13 +1790,18 @@ function renderAccounts(platforms) {
   replace(select, platforms.filter(p => !p.legacy).map(p =>
     `<option value="${escape(p.id)}">${escape(p.name)}</option>`).join(''));
   if (selected) select.value = selected;
+  const showAccountHint = () => {
+    $('account-family-hint').hidden = platforms.find(p => p.id === select.value)?.account_family !== 'alibaba';
+  };
+  select.onchange = showAccountHint;
+  showAccountHint();
   const states = {ready:'就绪',needs_login:'待登录',needs_verification:'待核验',paused:'已暂停'};
   replace($('platform-accounts'),platforms.map(p => `<section class="section">
     <h2>${escape(p.name)} <small>v${escape(p.version)}</small></h2>
     <p>${p.legacy ? '沿用现有专用浏览器，在采集任务中登录和复查。' : p.missing.length ?
       '采集未开放，待完成'+escape(p.missing.join('、'))+'。' : '已通过接入验收。'}</p>
     ${p.accounts.map(a => `<div class="account-row"><strong>${escape(a.label)}</strong>
-      <span>${escape(a.reason || states[a.status] || a.status)}</span>
+      <span>${escape(a.reason || states[a.status] || a.status)}${a.shared_with_tmall ? ' · 已与天猫共用' : ''}</span>
       <button type="button" data-account-action="${a.login_open ? 'confirm' : 'login'}"
         data-platform="${escape(p.id)}" data-profile="${escape(a.profile_id)}">${a.login_open ? '已登录，核对身份' : '登录'}</button></div>`).join('')}
     </section>`).join(''));

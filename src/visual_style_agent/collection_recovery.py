@@ -179,11 +179,10 @@ def import_collection(scheduler,directory,config):
             raise AgentError('Historical seed checkpoint contains unknown scope fields')
         if binding['account_id']!=options.get('account_id'):
             raise AgentError('Historical collection and authorized configuration use different accounts')
-        from .tmall_discovery import discovery_path
         options={**options,**binding,'asset_directory':str(assets),'shared_collection_session':True}
         for key,value in binding.items():
             if value is None:options.pop(key,None)
-        discovery=discovery_path(options)
+        discovery=registry.discovery_path(options.get('platform',registry.LEGACY), options)
         catalog=discovery.with_suffix('.catalog.json')
         for path in (discovery,catalog):
             if not path.resolve().is_relative_to(assets):

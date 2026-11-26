@@ -441,9 +441,10 @@ class Service:
             if existing:
                 return 202,self.batch(existing['batch_id']) | {
                     'platform':package.config.id,'queue_position':queue_position(self.store,existing['id']),'duplicate':True}
-            profile = Path(os.environ.get('VSA_COLLECTOR_PROFILE') or os.environ.get('VSA_TMALL_PROFILE', '.browser-profiles/tmall-main')).resolve()
+            from .platforms.alibaba_identity import session_root, workbench_profile
+            profile = workbench_profile()
             options = REFERENCE_OPTIONS | {'account_id':None, 'profile_directory':str(profile), 'workbench_live':True,
-                'session_directory':str(self.store.root/'platform-sessions'), 'source_mode':'browser',
+                'session_directory':str(session_root(self.store.root)), 'source_mode':'browser',
                 'discovery_scope':'same_store', 'collection_dataset_version':1, 'pacing':BrowserPacing().model_dump()}
             if body.get('supplements'):
                 from .platforms.supplements import prepare

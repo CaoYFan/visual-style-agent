@@ -3,10 +3,10 @@ from contextlib import nullcontext
 import json
 from pathlib import Path
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from .. import http_assets
-from ..category_rules import apparel_family
+from .category_rules import apparel_family
 from ..collection_design import freeze_collection
 from ..domain import AgentError, NeedsInput, Product, ProductUnavailable
 from ..storage import atomic_write, file_hash, single_task_lock, write_json
@@ -25,6 +25,7 @@ class DOMProductCollector:
     def snapshot(self, link, raw):
         if raw.get('unavailable'):
             raise ProductUnavailable('商品已下架或档期已结束')
+        extraction_error = raw.get('group_error') or raw.get('region_error')
         media = self.package.config.media
         images = []
         def public_image(url):
@@ -37,12 +38,26 @@ class DOMProductCollector:
         for entry in raw['images']:
             url = public_image(entry['url'])
             original = public_image(entry.get('download_url', url))
-            if pattern := media.get('original_pattern'):
+            pattern = media.get('original_pattern')
+            original_evidence = {}
+            if media.get('original_from_zoom'):
+                original = url
+                original_evidence['original_evidence'] = 'original_unverified'
+                if entry.get('zoom_url') and entry.get('zoom_larger') is True:
+                    try:
+                        zoom = public_image(entry['zoom_url'])
+                    except (AgentError, ValueError):
+                        zoom = url
+                    thumb_key, zoom_key = (re.sub(pattern, '', urlsplit(u).path) for u in (url, zoom))
+                    if thumb_key == zoom_key and zoom != url:
+                        original = zoom
+                        original_evidence['original_evidence'] = 'page_zoom'
+            elif pattern:
                 original = re.sub(pattern, r'\1', original, flags=re.I)
-            if media.get('placeholder') and media['placeholder'] in url:
+            if isinstance(media.get('placeholder'),str) and media['placeholder'] and media['placeholder'] in url:
                 continue
-            role = 'notice' if media.get('notice') and media['notice'] in url else entry['role']
-            images.append({'url': url, 'download_url': original, 'role': role,
+            role = 'notice' if isinstance(media.get('notice'),str) and media['notice'] and media['notice'] in url else entry['role']
+            images.append({**original_evidence, 'url': url, 'download_url': original, 'role': role,
                            'label': entry.get('label', '')[:120],
                            'sku_id': str(entry['sku_id']) if re.fullmatch(r'[0-9]{1,30}', str(entry.get('sku_id',''))) else None,
                            'order_evidence': entry['order_evidence']})
@@ -64,12 +79,30 @@ class DOMProductCollector:
                   'brand': brand, 'identity_source': source, 'category': category, 'title': title,
                   'shop': shop, 'images': images, 'skipped': raw.get('skipped', []),
                   'properties': raw.get('properties', {}), 'candidates': candidates}
+        for key in ('shop_source','store_type','colors'):
+            if key in raw:
+                result[key] = raw[key]
+        if raw.get('shop_url'):
+            shop_url = urlsplit(raw['shop_url'])
+            if shop_url.hostname and shop_url.scheme in ('http','https') and not shop_url.username and not shop_url.password:
+                query = parse_qs(shop_url.query)
+                store_ids = [(key,values[0]) for key,values in query.items()
+                             if key.lower() in {'shopid','shop_id','venderid'} and len(values)==1 and values[0].isdecimal()]
+                result['shop_key'] = shop_url.hostname.lower() + shop_url.path.rstrip('/')
+                if store_ids:
+                    result['shop_key'] += '?' + '&'.join(k+'='+v for k,v in sorted(store_ids))
+        if not brand:
+            result.update(identity_source='unconfirmed', brand_status='品牌待确认')
+        if extraction_error:
+            result['region_error'] = extraction_error
         # Retain only page-derived product fields, including the evidence of a broken selector.
         write_json(self.directory/'.diagnostics'/(link['product_id']+'.json'), result)
+        if extraction_error:
+            raise NeedsInput('needs_platform_update', extraction_error)
         if not images or images[0]['role'] != 'main':
             raise NeedsInput('needs_platform_update', '主图区为空或首个图位不属于商品轮播')
         if not brand or not category:
-            raise NeedsInput('needs_evidence', '请确认商品的品牌和品类，页面可核对的身份字段不足')
+            raise NeedsInput('needs_evidence', '品牌待确认' if not brand else '品类待确认')
         return result
 
     def validate_url(self, url, *, session=None, preopened=False):
@@ -99,6 +132,9 @@ class DOMProductCollector:
         variants = {'source_observed': any(r['role']=='sku' for r in images), 'source_truncated': False,
                     'selected_sku_id': None, 'skus': [], 'skcs': []}
         proof = self.package.stamp | {key: info[key] for key in ('product_id','source_url','brand','category','shop','title','identity_source','properties')}
+        for key in ('shop_source','store_type','colors'):
+            if key in info:
+                proof[key] = info[key]
         proof.update(collection_dataset_version=1, media_scope='full', source='browser', page_sha256=file_hash(capture),
                      gallery=gallery, duplicate_sources=duplicates, media_occurrences=occurrences, variants=variants,
                      collection_status='partial', detected_media=len(images), missing_media=[], missing_modules=[],
@@ -119,6 +155,8 @@ class DOMProductCollector:
             checkpoint_original(self.directory, url, raw, original_sha, None)
             occurrences.append({'source_order':index,'role':entry['role'],'source_url':entry['url'],
                                 'order_evidence':entry['order_evidence'],'label':entry['label']})
+            if 'original_evidence' in entry:
+                occurrences[-1].update(original_evidence=entry['original_evidence'], download_url=url)
             if sha in hashes:
                 duplicates.append({'source_url':entry['url'],'role':entry['role'],'sha256':sha})
             else:
@@ -135,7 +173,7 @@ class DOMProductCollector:
                 sku_images.setdefault(entry['sku_id'],[]).append({'source_url':entry['url'],'path':asset['path'],'sha256':sha})
             write_json(path, proof)
         variants['skus']=[{'sku_id':ident,'images':rows,'image_urls':[r['source_url'] for r in rows],
-                           'missing_image':False,'unarchived_image_urls':[]} for ident,rows in sku_images.items()]
+                           'skc_id':None,'skc_binding_conflict':False,'missing_image':False,'unarchived_image_urls':[]} for ident,rows in sku_images.items()]
         primary = gallery[0]
         proof.update(collection_status='complete', asset_sha256=primary['sha256'], original_sha256=primary['original_sha256'])
         write_json(path, proof)
@@ -212,6 +250,8 @@ class DOMProductCollector:
             if not progress['products']:
                 seed=self.snapshot(seed_link,browser.read(seed_link['canonical_url']))
                 progress['seed']={k:seed[k] for k in ('shop','brand','product_id','candidates')}
+                if seed.get('shop_key'):
+                    progress['seed']['shop_key'] = seed['shop_key']
                 remember(self.collect_info(seed,'seed',browser))
             seed=progress['seed']
             known={r['product']['source_url'] for r in progress['products']}
@@ -221,13 +261,17 @@ class DOMProductCollector:
                 link = identify(url)
                 if url in known or url in progress['visited']:
                     continue
-                if self.package.config.model_extra.get('match_campaign') and link['product_id'].split('-')[0] != seed['product_id'].split('-')[0]:
+                campaign = self.package.config.model_extra.get('match_campaign',False)
+                if campaign and link['product_id'].split('-')[0] != seed['product_id'].split('-')[0]:
                     continue
                 try:
                     candidate = self.snapshot(link,browser.read(url))
                 except ProductUnavailable:
                     candidate=None
-                if candidate and seed['shop'] and candidate['shop']==seed['shop'] and candidate['brand'].casefold()==seed['brand'].casefold():
+                same_shop = candidate and (candidate['shop'] == seed['shop'] if candidate['shop'] and seed['shop'] else campaign)
+                if same_shop and seed.get('shop_key'):
+                    same_shop = seed['shop_key'] == candidate.get('shop_key')
+                if same_shop and candidate['brand'].casefold()==seed['brand'].casefold():
                     remember(self.collect_info(candidate,link['canonical_id'],browser))
                     known.add(url)
                 progress['visited'].append(url)

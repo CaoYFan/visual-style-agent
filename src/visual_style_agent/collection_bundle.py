@@ -32,7 +32,7 @@ def variant_inventory(snapshot):
 
 
 def validate_variant_inventory(inventory,assets,occurrences):
-    from .tmall_variants import variant_id
+    from .platforms.contract import variant_id
     expected=[r['occurrence_id'] for r in occurrences
               if r['order_evidence']=='variant_binding' and r['source_role'] in {'sku','skc'}]
     if expected!=inventory['supplemental_occurrence_ids']:

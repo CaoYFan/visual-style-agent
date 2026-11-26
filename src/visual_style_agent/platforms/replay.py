@@ -11,6 +11,7 @@ def replay(directory):
     fixtures=sorted((directory/'fixtures').glob('*/page.html'))
     if not fixtures:raise AgentError('平台包没有可执行的页面夹具')
     script=(directory/'snapshot.js').read_text().replace('__DOM_IMAGE_LIMIT__','200')
+    media=json.loads((directory/'platform.json').read_bytes())['media']
     with sync_playwright() as driver:
         browser=driver.chromium.launch(channel='chrome')
         try:
@@ -21,7 +22,7 @@ def replay(directory):
                 try:
                     page.set_content(fixture.read_text(),wait_until='domcontentloaded')
                     expected=json.loads(fixture.with_name('expected.json').read_bytes())
-                    rows=page.evaluate(script)['images']
+                    rows=page.evaluate(script,media)['images']
                     actual=[{'url':r['url'],'role':r['role']} for r in rows]
                     if not expected or not any(r['role']=='main' for r in expected) or actual!=expected:
                         raise AgentError('分区或顺序不符合期望：'+fixture.parent.name)

@@ -1,0 +1,30 @@
+[
+  {
+    "url": "https://img10.360buyimg.com/n5/s54x54_jfs/main.jpg",
+    "role": "main"
+  },
+  {
+    "url": "https://img10.360buyimg.com/n5/s54x54_jfs/main.jpg",
+    "role": "main"
+  },
+  {
+    "url": "https://img10.360buyimg.com/color.jpg",
+    "role": "sku"
+  },
+  {
+    "url": "https://img10.360buyimg.com/top.jpg",
+    "role": "detail"
+  },
+  {
+    "url": "https://img10.360buyimg.com/middle.jpg",
+    "role": "detail"
+  },
+  {
+    "url": "https://img10.360buyimg.com/bottom.jpg",
+    "role": "detail"
+  },
+  {
+    "url": "https://img10.360buyimg.com/notice.jpg",
+    "role": "notice"
+  }
+]

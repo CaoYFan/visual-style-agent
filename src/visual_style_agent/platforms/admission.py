@@ -41,19 +41,37 @@ def missing_evidence(package, *, pilot=False):
     missing = []
     surveyed = {row['product_id']:row for row in records('survey') if row.get('status')=='observed'
                 and isinstance(row.get('product_id'),str) and row.get('category') and row.get('store')}
+    platform = package.config.id
     if (len(surveyed)<10 or len({r['category'] for r in surveyed.values()})<2 or len({r['store'] for r in surveyed.values()})<2 or
-        package.config.id=='jd' and any(sum(r.get('store_type')==kind for r in surveyed.values())<5 for kind in ('direct','third_party'))):
+        platform=='taobao' and not any(r.get('store_type')=='brand_direct' for r in surveyed.values()) or
+        platform=='jd' and any(sum(r.get('store_type')==kind for r in surveyed.values())<5 for kind in ('direct','third_party'))):
         missing.append('真实页面勘察')
     if not any(r.get('order_reviewed') is True and r.get('reviewer') and r.get('platform_package_sha256')==package.sha256 for r in records('fixtures')):
         missing.append('人工定稿夹具')
     if not pilot:
-        stores={r['store'] for r in records('captures') if isinstance(r.get('store'),str) and r['store'] and
-                r.get('platform_package_sha256')==package.sha256 and r.get('order_reviewed') is True and r.get('complete') is True}
+        captures=[r for r in records('captures') if r.get('platform_package_sha256')==package.sha256
+                  and r.get('order_reviewed') is True and r.get('complete') is True]
+        def distinct(field, rows):
+            return {r[field] for r in rows if isinstance(r.get(field),str) and r[field].strip()}
+        stores=distinct('campaign' if platform=='vip' else 'store', captures)
         if len(stores)<3:
             missing.append('三套真实采集')
+        if platform=='jd':
+            if any(len(distinct('store',[r for r in captures if r.get('store_type')==kind]))<2 for kind in ('direct','third_party')):
+                missing.append('自营和第三方各两家实采')
+            originals = [r for r in records('originals') if r.get('platform_package_sha256')==package.sha256
+                         and r.get('larger') is True and r.get('matches_zoom') is True]
+            if len({sha for sha in distinct('image_sha256', originals) if len(sha)==64 and all(c in '0123456789abcdef' for c in sha)})<10:
+                missing.append('十张实页原图核对')
+            if not any(r.get('paused') is True and r.get('manual_recovery') is True and r.get('automatic_retries')==0
+                       and r.get('platform_package_sha256')==package.sha256 for r in records('risk_review')):
+                missing.append('真实受限暂停与人工恢复')
         if not any(r.get('passed') is True and r.get('platform_package_sha256')==package.sha256 and r.get('run_id') for r in records('acceptance')):
             missing.append('真实 Skill 验收')
-    if not any(r.get('passed') is True and r.get('order_reviewed') is True and r.get('run_id') for r in records('tmall_regression',LEGACY)):
+    regressions=[r for r in records('tmall_regression',LEGACY) if r.get('passed') is True and r.get('order_reviewed') is True and r.get('run_id')]
+    if platform=='taobao' and not any(r.get('same_alibaba_identity') is True for r in regressions):
+        missing.append('阿里账号实页核对')
+    if not regressions:
         missing.append('天猫真实回归')
     if not review.get('reviewer'):
         missing.append('人工审核')

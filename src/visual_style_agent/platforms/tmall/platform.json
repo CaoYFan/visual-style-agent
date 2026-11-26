@@ -1,7 +1,7 @@
 {
   "id": "tmall",
   "display_name": "天猫",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "live_env": "VSA_TMALL_LIVE_ENABLED",
   "adapter": "TmallPlatform",
   "match": [
@@ -77,5 +77,10 @@
   "lazy_load": {
     "scroll_to_text": "图文详情",
     "timeout_s": 12
-  }
+  },
+  "repair_suite": [
+    "test_platform_baseline.py",
+    "test_tmall_discovery.py",
+    "test_playwright_collection.py"
+  ]
 }

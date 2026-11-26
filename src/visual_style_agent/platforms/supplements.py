@@ -8,6 +8,7 @@ from ..domain import AgentError, NeedsInput, ProductUnavailable
 from ..intake import normalized
 from ..storage import digest, file_hash, write_json
 from .accounts import choose
+from .alibaba_identity import session_root, workbench_profile
 from .admission import missing_evidence
 from .contract import provenance, validate_product
 from .registry import LEGACY, installed, pinned, resolve
@@ -17,11 +18,11 @@ def selection(root, platform, ident=None):
     if platform!=LEGACY:
         return choose(root,platform,ident)
     from ..browser_session import session_status
-    directory=Path(os.environ.get('VSA_COLLECTOR_PROFILE') or os.environ.get('VSA_TMALL_PROFILE','.browser-profiles/tmall-main')).resolve()
+    directory=workbench_profile()
     binding=directory/'account-binding.json'
     if not binding.is_file():raise NeedsInput('login','请在天猫工作台核对专用账号')
     account=json.loads(binding.read_bytes()).get('account_id')
-    options={'account_id':account,'profile_directory':str(directory),'session_directory':str(Path(root)/'platform-sessions')}
+    options={'account_id':account,'profile_directory':str(directory),'session_directory':str(session_root(root))}
     if not account or session_status(options).get('status')!='authenticated':
         raise NeedsInput('login','请在天猫工作台核对专用账号')
     return options

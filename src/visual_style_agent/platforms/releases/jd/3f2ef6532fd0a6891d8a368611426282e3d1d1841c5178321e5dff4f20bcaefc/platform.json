@@ -1,20 +1,24 @@
 {
-  "id": "douyin",
-  "display_name": "抖音商城",
+  "id": "jd",
+  "display_name": "京东",
   "version": "0.1.0",
-  "live_env": "VSA_DOUYIN_LIVE_ENABLED",
+  "live_env": "VSA_JD_LIVE_ENABLED",
   "adapter": null,
   "match": [
     {
-      "host": "haohuo.jinritemai.com",
-      "path": "/views/product/item2",
-      "query": "id"
+      "host": "item.jd.com",
+      "path": "/([1-9][0-9]{0,19})\\.html"
+    },
+    {
+      "host": "item.m.jd.com",
+      "path": "/product/([1-9][0-9]{0,19})\\.html"
     }
   ],
   "short_links": [
-    "v.douyin.com"
+    "3.cn",
+    "u.jd.com"
   ],
-  "canonical_url": "https://haohuo.jinritemai.com/views/product/item2?id={product_id}",
+  "canonical_url": "https://item.jd.com/{product_id}.html",
   "regions": {
     "main": "主图轮播及缩略图顺序",
     "detail": "商品图文详情",
@@ -22,12 +26,14 @@
     "notice": "平台固定说明图"
   },
   "media": {
-    "hosts": []
+    "hosts": [
+      "360buyimg.com"
+    ]
   },
   "capabilities": {
     "session": "browser_profile",
     "account_hold": true,
-    "store_discovery": false,
+    "store_discovery": true,
     "variants": true
   },
   "limits": {
@@ -35,11 +41,13 @@
     "reference_count": 5
   },
   "risk": {
-    "login_url": "https://www.douyin.com/",
+    "login_url": "https://passport.jd.com/new/login.aspx",
     "domains": [
-      "douyin.com"
+      "jd.com"
     ],
-    "logged_in_probe": []
+    "logged_in_probe": [
+      "pin"
+    ]
   },
   "pacing": {}
 }

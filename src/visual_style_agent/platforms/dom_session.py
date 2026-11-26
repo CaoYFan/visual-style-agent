@@ -1,6 +1,5 @@
 """A dedicated Chrome session for packages that verify a rendered product page."""
 from contextlib import ExitStack
-import hashlib
 import json
 import os
 import random
@@ -11,12 +10,14 @@ from urllib.parse import urlsplit, urlunsplit
 from playwright.sync_api import sync_playwright
 
 from ..collection_metrics import CollectionMetrics
-from .pacing import AccountPacing, effective_pacing
+from .pacing import AccountPacing, effective_pacing, read_navigation_batch
 from ..domain import AgentError, NeedsInput, ProductUnavailable
 from ..storage import single_task_lock, write_json
+from ..browser_session import account_store, navigation_batch_directory
+from .alibaba_identity import linked_workbench_account, workbench_profile
 from .accounts import IdentityProbe
 from .admission import missing_evidence
-from .registry import identify, pinned
+from .registry import identify, installed, pinned
 
 
 class ProductSession(AccountPacing):
@@ -42,16 +43,33 @@ class ProductSession(AccountPacing):
         try:
             directory = Path(self.options['profile_directory']).resolve()
             base = Path(self.options['session_directory']).resolve()
-            if directory.parent != base or base.name != cfg.id:
-                raise AgentError('专用账号配置与平台不符')
+            # Account safety follows the installed service even for a job pinned before identity migration.
+            shared = installed()[cfg.id].config.account_family == 'alibaba'
             account = self.options['account_id']
-            self.account_directory = base/'accounts'/hashlib.sha256(account.encode()).hexdigest()
-            for lock in (self.account_directory, directory):
+            if shared and not account.startswith('alibaba-'):
+                raise NeedsInput('login','请重新核对淘宝账号')
+            profile_root = base/cfg.id if shared else base
+            if directory.parent != profile_root or profile_root.name != cfg.id:
+                raise AgentError('专用账号配置与平台不符')
+            self.account_directory = account_store(self.options)
+            self.batch_directory = self.account_directory/'navigation-batch'
+            if shared:
+                batch_options = self.options | {'profile_directory':str(workbench_profile()),
+                                                'workbench_live':bool(self.options.get('workbench_live') and linked_workbench_account(account))}
+                self.batch_directory = navigation_batch_directory(batch_options)
+            for lock in (self.batch_directory, self.account_directory, directory):
                 self.stack.enter_context(single_task_lock(lock, reentrant=False))
             state = json.loads((directory/'account.json').read_bytes())
             binding = json.loads((directory/'account-binding.json').read_bytes())
-            if state.get('status') != 'ready' or binding != {'platform': cfg.id, 'account_id': account} or state.get('account_id') != account:
+            allowed = {'ready','paused'} if self.options.get('manual_product_recheck') else {'ready'}
+            if state.get('status') not in allowed or binding != {'platform': cfg.id, 'account_id': account} or state.get('account_id') != account:
                 raise NeedsInput('login', '请核对专用账号的登录状态')
+            if shared:
+                # Enrol once under the account lock. Both Tmall entry points keep their former batch paths.
+                ledger = self.account_directory/'navigation-batch'/'batch.json'
+                if not ledger.exists():
+                    previous = read_navigation_batch(self.batch_directory)
+                    write_json(ledger,previous)
             risk_file=self.account_directory/'risk.json'
             risk=json.loads(risk_file.read_bytes()) if risk_file.is_file() else {}
             if (risk.get('restricted_until') or 0)>time.time():
@@ -60,7 +78,6 @@ class ProductSession(AccountPacing):
                 raise NeedsInput(risk.get('reason','login'),'账号需要复查原商品')
             self.directory = directory
             self.account_label = state['label']
-            self.batch_directory = self.account_directory/'navigation-batch'
             measurement=self.options.get('asset_directory') or self.account_directory
             self.metrics=self.stack.enter_context(CollectionMetrics(measurement,self.pacing.cdn_concurrency).attempt())
             self.metrics.configure_pacing(self.pacing.model_dump())
@@ -106,6 +123,10 @@ class ProductSession(AccountPacing):
         raise NeedsInput(reason, '专用账号需要人工复查')
 
     def confirm_access(self, canonical):
+        path = self.account_directory/'risk.json'
+        risk = json.loads(path.read_bytes()) if path.exists() else {}
+        if risk.get('status')=='paused' and risk.get('verification_url') and risk['verification_url']!=canonical:
+            raise NeedsInput('platform_restricted','请在原平台复查受限商品')
         due=time.time()+self.pacing.verification_cooldown_seconds
         state=self.navigation_activity()
         state.update(verification_cooldown_until=due,next_navigation_at=max(due,state.get('next_navigation_at',0)))
@@ -114,6 +135,10 @@ class ProductSession(AccountPacing):
         self.check_risk()
         if identify(self.page.url)!=identify(canonical):
             self.pause('platform_restricted')
+        state_path = self.directory/'account.json'
+        state = json.loads(state_path.read_bytes())
+        if state.get('status')=='paused':
+            write_json(state_path, state | {'status':'ready','reason':None})
         write_json(self.account_directory/'risk.json',{'status':'active','access_verified':True,
                                                       'verified_at':time.time(),'verification_url':canonical})
 
@@ -148,12 +173,17 @@ class ProductSession(AccountPacing):
         if self.response_gate:self.pause(self.response_gate)
         if urlsplit(page.url).hostname == urlsplit(self.package.config.risk['login_url']).hostname:
             self.pause('login')
-        gate = page.evaluate("""() => {
+        for key, reason in [('login_selector','login'), ('challenge_selector','platform_restricted')]:
+            selector = self.package.config.risk.get(key)
+            if selector and page.locator(selector).first.is_visible():
+                self.pause(reason)
+        gate = page.evaluate("""blocked => {
           const visible = el => !!el.getBoundingClientRect().width && !!el.getBoundingClientRect().height;
           if ([...document.querySelectorAll('iframe')].some(el=>visible(el) && /captcha|punish|verify|passport|login\\./i.test(el.src))) return true;
+          if (blocked.some(word => document.title.includes(word) || document.body.innerText.slice(0,3000).includes(word))) return true;
           return /安全验证|访问受限|访问被拒绝|验证码/.test(document.title) ||
             /请完成安全验证|当前访问受限|请拖动滑块/.test(document.body.innerText.slice(0,3000));
-        }""")
+        }""", self.package.config.risk.get("blocked_text", []))
         if gate:
             self.pause('platform_restricted')
         if self.probe.current() != self.options['account_id']:
@@ -188,7 +218,7 @@ class ProductSession(AccountPacing):
         if identify(self.page.url) != link:
             raise ProductUnavailable('商品已下架或跳转到其他页面')
         script = (self.package.path/'snapshot.js').read_text()
-        data = self.page.evaluate(script)
+        data = self.page.evaluate(script,self.package.config.media)
         selector = self.package.config.model_extra.get('detail_anchor')
         if selector and not data.get('unavailable') and not any(r['role']=='detail' for r in data.get('images',[])):
             anchor=self.page.locator(selector).first
@@ -196,6 +226,6 @@ class ProductSession(AccountPacing):
                 anchor.scroll_into_view_if_needed(timeout=5000)
                 self.page.wait_for_timeout(1500)
                 self.check_risk()
-                data=self.page.evaluate(script)
+                data=self.page.evaluate(script,self.package.config.media)
         self.page_snapshot = canonical, data
         return data

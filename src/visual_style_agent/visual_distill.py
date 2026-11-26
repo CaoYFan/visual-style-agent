@@ -208,7 +208,7 @@ def distill(collection, directory, model, *, revision=0, previous=None, feedback
         slots.append({'position':n,'purpose':layout['purpose'],'rule':rule_path})
     blueprint = {'main_image_count':data['main_image_count'],'slots':slots}
     freeze_file(root/'references/blueprint.json',blueprint)
-    from .tmall_discovery import apparel_family
+    from .platforms.category_rules import apparel_family
     families = {apparel_family(c) or c for c in rules['categories']}
     if '羽绒服' in families:families.add('外套')
     inferred = {c:rules['inference_method'] for c in ('外套','裤子','鞋','帽') if c not in families}
