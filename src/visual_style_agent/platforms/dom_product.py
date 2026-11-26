@@ -22,7 +22,7 @@ class DOMProductCollector:
         self.package = pinned(options, fallback=self.package_path.name)
         self.directory = Path(options.get('asset_directory', '.')).resolve()
 
-    def snapshot(self, link, raw):
+    def snapshot(self, link, raw, *, require_category=True):
         if raw.get('unavailable'):
             raise ProductUnavailable('商品已下架或档期已结束')
         extraction_error = raw.get('group_error') or raw.get('region_error')
@@ -101,7 +101,7 @@ class DOMProductCollector:
             raise NeedsInput('needs_platform_update', extraction_error)
         if not images or images[0]['role'] != 'main':
             raise NeedsInput('needs_platform_update', '主图区为空或首个图位不属于商品轮播')
-        if not brand or not category:
+        if not brand or (require_category and not category):
             raise NeedsInput('needs_evidence', '品牌待确认' if not brand else '品类待确认')
         return result
 

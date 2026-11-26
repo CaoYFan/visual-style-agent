@@ -66,10 +66,10 @@ def test_vt01_03_07_17(package, tmp_path):
         service.close()
 
 
-def survey_fixture(package,tmp_path,monkeypatch,*,recheck=False,blocked=False):
+def survey_fixture(package,tmp_path,monkeypatch,*,recheck=False,blocked=False,category='外套'):
     url=package.config.canonical_url.format(product_id='11-202')
     fixture=(package.path/'fixtures/multi-color/page.html').read_text()
-    fixture+='<div id="J_detail_crumbs"><a>首页</a><a>外套</a></div><form>COOKIE-PRIVATE user_id=private</form>'
+    fixture=fixture.replace('样本外套','样本商品')+f'<div id="J_detail_crumbs"><a>首页</a><a>{category}</a></div><form>COOKIE-PRIVATE user_id=private</form>'
     with sync_playwright() as driver:
         browser=driver.chromium.launch(channel='chrome')
         page=browser.new_page()
@@ -278,3 +278,13 @@ def test_operator_recheck_bound_to_original_and_live_confirmation(package,tmp_pa
         survey_fixture(package,tmp_path,monkeypatch,recheck=True,blocked=True)
     assert not (evidence.directory(package)/'review.json').exists()
     assert survey_fixture(package,tmp_path,monkeypatch,recheck=True)['status']=='observed'
+
+
+def test_survey_retains_missing_category_without_admitting_it(package,tmp_path,monkeypatch):
+    result=survey_fixture(package,tmp_path,monkeypatch,category='')
+    assert result['status']=='missing_breadcrumb' and result['counts']['main']==2
+    assert evidence.status(package)['products']==0
+    raw=raw_snapshot('vip') | {'category':'','title':'样本商品'}
+    collector=package.factory()(package.stamp | {'asset_directory':str(tmp_path)})
+    with pytest.raises(NeedsInput,match='品类待确认'):
+        collector.snapshot(registry.identify('https://detail.vip.com/detail-11-202.html'),raw)

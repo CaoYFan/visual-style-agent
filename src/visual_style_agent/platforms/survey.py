@@ -24,7 +24,7 @@ def observe(root, platform, url, profile=None, *, recheck=False):
     options = choose(root,platform,profile) | package.stamp | {'asset_directory':str(private),'seed_url':link['canonical_url']}
     with ProductSession(options,mode='survey_recheck' if recheck else 'survey') as session:
         raw = session.read(link['canonical_url'])
-        observed = package.factory()(options).snapshot(link,raw)
+        observed = package.factory()(options).snapshot(link,raw,require_category=recheck)
         meta = raw['survey_meta']
         if rules['store_field']=='campaign' and meta['campaign'] != key.partition('-')[0]:
             raise NeedsInput('needs_evidence','页面档期与商品地址不一致')
