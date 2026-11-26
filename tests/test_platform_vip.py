@@ -44,3 +44,29 @@ def test_w_v3_unknown_shop_stays_empty_and_candidates_stay_in_campaign(tmp_path,
     assert result['canonical_ids']==['vip:11-22','vip:11-55']
     proof=json.loads(Path(result['product_archives'][0]['manifest']).read_bytes())
     assert proof['shop']==proof['shop_source']==''
+
+
+def test_pilot_resumes_empty_recommendations_with_checked_campaign_links(tmp_path, monkeypatch):
+    from visual_style_agent.domain import AgentError
+    import pytest
+    adapter, seed = sample('vip',tmp_path)
+    urls = [adapter.package.config.canonical_url.format(product_id=f'11-{i}') for i in range(33,39)]
+    visits = []
+    class Browser:
+        def read(self,url):
+            visits.append(url)
+            return raw_snapshot('vip') | {'brand':'别的品牌' if url==urls[0] else '样本品牌','candidates':[]}
+    monkeypatch.setattr(adapter,'collect_info',lambda info,ident,b:adapter.archive(info,ident,picture))
+    assert adapter.collect_reference_set(session=Browser())['insufficient_products']
+    checkpoint=tmp_path/'collection-progress.json'
+    before=checkpoint.read_bytes()
+    with pytest.raises(AgentError,match='档期'):
+        adapter.collect_reference_set(session=Browser(),pilot_candidates=[urls[1].replace('11-','12-')])
+    assert checkpoint.read_bytes()==before
+    result=adapter.collect_reference_set(session=Browser(),pilot_candidates=[*urls,urls[1]])
+    assert not result['insufficient_products'] and len(result['products'])==6
+    assert [p['source_url'] for p in result['products']]==[seed['canonical_url'],*urls[1:]]
+    assert visits==[seed['canonical_url'],*urls]
+    assert json.loads(checkpoint.read_bytes())['seed']['candidates']==[]
+    assert adapter.collect_reference_set(session=Browser())==result
+    assert visits==[seed['canonical_url'],*urls]

@@ -113,6 +113,7 @@ def isolate_release(package,tmp_path,monkeypatch):
             return original | {'vip':registry.read_package(root/'releases/vip'/sha)}
         return original
     monkeypatch.setattr(registry,'installed',installed)
+    monkeypatch.setattr(pilots,'installed',installed)
 
 
 def test_vt05_08_09_15(package,tmp_path,monkeypatch):

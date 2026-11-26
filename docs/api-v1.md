@@ -247,7 +247,7 @@ Agent摘要及Run详情增加`codex_skill_exports`，每项含`name/entry/archiv
 
 `./agent platform-admission-review --platform vip` 输出本地审核页。指定审核人 caoyifan 逐件核对主图顺序、类目和识别依据，可修改类目，填写姓名并导出决定。使用 `./agent platform-admission-review --platform vip --import decision.json` 导入。全部待定稿样本获准后，Agent 回放夹具并冻结包含这些夹具的新包。勘察与有效离线基线可追溯到旧包，采集与 Skill 验收重新按新包绑定。审核页采用本机文件及手工署名，身份凭据由本机操作者管理。
 
-用 `./agent platform-pilot --url 商品链接` 分别试采每个档期，再导出审核页核对每件商品。完整且顺序已审核的三个不同档期计入正式准入。用 `./agent platform-pilot-accept --manifest 清单路径 --config 生产配置` 启动冻结蒸馏。任务和模型账本保存在数据目录的 `platform-pilot-runs/任务ID`，使用现有学习审核。运行 `./agent platform-admission-review --platform vip --job 任务ID` 导出 Skill 审核页并按前述方式导入。拒绝原因及批准结果绑定 Skill 哈希和任务编号。正式开放另需天猫真实回归、真实 Skill 验收及用户决定的开关。
+用 `./agent platform-pilot --url 商品链接` 分别试采每个档期，再导出审核页核对每件商品。唯品会种子推荐不足时，可在同一条命令后重复使用 `--candidate-url 商品链接` 补充同档期参考商品。Agent 从断点继续，保留种子原始推荐，按实页核对品牌与档期后才计入。完整且顺序已审核的三个不同档期计入正式准入。用 `./agent platform-pilot-accept --manifest 清单路径 --config 生产配置` 启动冻结蒸馏。任务和模型账本保存在数据目录的 `platform-pilot-runs/任务ID`，使用现有学习审核。运行 `./agent platform-admission-review --platform vip --job 任务ID` 导出 Skill 审核页并按前述方式导入。拒绝原因及批准结果绑定 Skill 哈希和任务编号。正式开放另需天猫真实回归、真实 Skill 验收及用户决定的开关。
 
 
 在本地数据目录配置独立的 platform-repair.json 后，空闲 Worker 会从已有故障快照提出一次修复建议。修复模型需要单独授权的文本预算和零出图额度。回放失败会留下结果，回放通过的候选进入人工审核。

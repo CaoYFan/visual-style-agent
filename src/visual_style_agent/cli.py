@@ -147,6 +147,7 @@ def main(argv=None):
     cmd=sub.add_parser("platform-pilot",help="用已审核的平台包和专用账号冻结一套内部验收样本")
     cmd.add_argument("url",nargs="?")
     cmd.add_argument("--url",dest="pilot_url")
+    cmd.add_argument("--candidate-url",action="append",default=[],help="补充一个已知的唯品会同档期参考商品，可重复")
     cmd.add_argument("--profile-id")
     sub.add_parser("platform-tmall-offline-check",help="核对天猫离线回归并登记证据")
     cmd=sub.add_parser("platform-survey",help="勘察一个商品页并冻结脱敏证据")
@@ -338,6 +339,7 @@ def main(argv=None):
             if bool(args.url)==bool(args.pilot_url):raise AgentError('请提供一个试采商品链接')
             link=resolve(args.url or args.pilot_url)
             package=installed()[link['platform']]
+            if args.candidate_url and package.config.id!='vip':raise AgentError('补充候选仅适用于唯品会试采')
             if package.config.id==LEGACY:raise AgentError('天猫使用现有工作台复查和采集入口')
             if missing:=missing_evidence(package,pilot=True):raise AgentError('内部试采缺少'+'、'.join(missing))
             options=choose(args.data_dir,package.config.id,args.profile_id) | package.stamp
@@ -345,7 +347,8 @@ def main(argv=None):
             options.update(seed_url=link['canonical_url'],asset_directory=str(directory))
             with ProductSession(options,pilot=True) as session:
                 try:
-                    result=package.factory()(options).collect_reference_set(session=session)
+                    candidate_args={'pilot_candidates':args.candidate_url} if args.candidate_url else {}
+                    result=package.factory()(options).collect_reference_set(session=session,**candidate_args)
                 except (AgentError,ValueError,OSError):
                     if package.config.id=='vip':
                         from .platforms.pilot_acceptance import capture

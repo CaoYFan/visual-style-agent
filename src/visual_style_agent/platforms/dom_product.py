@@ -239,8 +239,16 @@ class DOMProductCollector:
         result=self.collect_reference_set()
         return [p for p in result['products'] if p['id']!='seed']
 
-    def collect_reference_set(self, *, session=None):
+    def collect_reference_set(self, *, session=None, pilot_candidates=()):
         seed_link = identify(self.options['seed_url'])
+        extra = []
+        for url in pilot_candidates:
+            link = identify(url)
+            if (not link or seed_link['platform'] != 'vip' or link['platform'] != 'vip'
+                    or link['product_id'].partition('-')[0] != seed_link['product_id'].partition('-')[0]):
+                raise AgentError('试采补充链接须属于种子的唯品会档期')
+            if link['canonical_url'] != seed_link['canonical_url']:
+                extra.append(link['canonical_url'])
         target = self.options.get('discovery_count',5)+1
         checkpoint=self.directory/'collection-progress.json'
         with single_task_lock(self.directory/'.reference-set-lock', reentrant=False), (nullcontext(session) if session else ProductSession(self.options)) as browser:
@@ -249,6 +257,12 @@ class DOMProductCollector:
             else:
                 progress={'binding':{'seed_url':self.options['seed_url'],'account_id':self.options.get('account_id'),**self.package.stamp},
                           'products':[],'visited':[]}
+                write_json(checkpoint,progress)
+            if extra:
+                urls = list(dict.fromkeys([*progress.get('pilot_candidates', []), *extra]))
+                if len(urls) > 20:
+                    raise AgentError('单次试采最多保存 20 个补充候选')
+                progress['pilot_candidates'] = urls
                 write_json(checkpoint,progress)
             def remember(product):
                 source=Path(product['asset']).with_suffix('.source.json')
@@ -262,7 +276,13 @@ class DOMProductCollector:
                 remember(self.collect_info(seed,'seed',browser))
             seed=progress['seed']
             known={r['product']['source_url'] for r in progress['products']}
-            for url in seed['candidates'][:20]:
+            candidates = seed['candidates'][:20]
+            if progress.get('pilot_candidates'):
+                campaign_id = seed_link['product_id'].partition('-')[0]
+                seed_urls = [url for url in candidates if (item := identify(url)) and item['platform']=='vip'
+                             and item['product_id'].partition('-')[0]==campaign_id]
+                candidates = list(dict.fromkeys([*seed_urls, *progress['pilot_candidates']]))[:20]
+            for url in candidates:
                 if len(progress['products']) >= target:
                     break
                 link = identify(url)
