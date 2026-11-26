@@ -25,11 +25,11 @@
 
 | 编号 | 当前状态及缺项 |
 | --- | --- |
-| R-P00 天猫与阿里身份 | 待验。上轮天猫在原商品上返回访问受限，淘宝第二件外店样本跳回登录页。恢复后须先在原商品复查，人工核对同一账号在两端的身份及天猫输出。 |
+| R-P00 天猫与阿里身份 | 已于 11 月 26 日 13:25 复查原商品 679989090076 一次。页面显示已登录，身份与原天猫账号一致。平台仍返回 platform_restricted，未取得可验收的商品输出。13:28 人工完成淘宝登录后，两端可观测的阿里账号 ID 不同。淘宝原绑定仍待核验，天猫暂停记录保留。R-P00 未通过。 |
 | R-P01 淘宝 | 待验。缺品牌直营、非买手店及跨类目样本，需补至至少 10 件并对 3 家店完成实采和人工核序。 |
 | R-P02 唯品会 | 待验。已有 10 个不同商品 ID，分属精典泰迪的两个档期，仍缺第三个档期、可追溯的店铺来源和人工图位定稿。 |
 | R-P03 京东 | 待验。专用账号上轮登录时受限。需自营、第三方各 5 件勘察，覆盖至少两个类目，实采各至少两家店，并用 10 张实图核对放大图尺寸。 |
 | R-P04 京东风控 | 待验。离线页面已触发暂停。须在真实场景观察暂停并由人处理，记录恢复结果。 |
 | R-P05 真实 Skill | 待验。各平台须使用已审核 Skill 运行真实服务，审核人签署对应平台包哈希的验收记录。 |
 
-真实平台验证沿用用户此前的暂缓安排。本轮没有访问平台商品页或重新登录，淘宝、唯品会和京东的生产准入仍关闭。勘察记录见[淘宝](../src/visual_style_agent/platforms/taobao/references/page-survey.md)、[唯品会](../src/visual_style_agent/platforms/vip/references/page-survey.md)和[京东](../src/visual_style_agent/platforms/jd/references/page-survey.md)。
+经用户确认，已恢复 R-P00 的单次真实复查及两端身份核对。淘宝、唯品会和京东的生产准入仍关闭。勘察记录见[淘宝](../src/visual_style_agent/platforms/taobao/references/page-survey.md)、[唯品会](../src/visual_style_agent/platforms/vip/references/page-survey.md)和[京东](../src/visual_style_agent/platforms/jd/references/page-survey.md)。
