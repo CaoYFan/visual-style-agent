@@ -59,9 +59,14 @@ class ModelLedger:
         self.store=store;self.db=store.db
 
     def scopes(self,job):
-        run=self.db.execute('SELECT task_id,batch_id FROM runs WHERE id=?',(job,)).fetchone()
         member=self.db.execute('SELECT round_id FROM production_round_members WHERE job=?',(job,)).fetchone()
-        return [('run',job)]+([('task',run['task_id']),('batch',run['batch_id'])] if run else [])+([('round',member['round_id'])] if member else [])
+        return [('run',job)]+self.store.queue_budget_scopes(job)+([('round',member['round_id'])] if member else [])
+
+    def main_image_policy(self,job):
+        row=self.db.execute("SELECT json_extract(config,'$.skill_main_only') FROM jobs WHERE id=?",(job,)).fetchone()
+        if row is None:
+            row=self.db.execute("SELECT json_extract(config,'$.skill_main_only') FROM runs WHERE id=?",(job,)).fetchone()
+        return bool(row and row[0])
 
     def attach_round(self,job,parent=None):
         config=self.store.job(job)['config']
@@ -103,6 +108,7 @@ class ModelLedger:
         row=self.db.execute('SELECT config FROM jobs WHERE id=?',(job,)).fetchone()
         if not row:row=self.db.execute('SELECT config FROM runs WHERE id=?',(job,)).fetchone()
         limit=json.loads(row['config']).get('total_token_limit') if row else None
+        if self.main_image_policy(job):limit=None
         # Older jobs retain their frozen policy; never invent or reset historical usage.
         rows=self.db.execute("SELECT used,reserved FROM model_budget_accounts WHERE scope='run' AND id=? AND kind IN ('input_tokens','output_tokens')",(job,)).fetchall()
         used=sum(r['used'] for r in rows);reserved=sum(r['reserved'] for r in rows)
@@ -215,15 +221,20 @@ class ModelLedger:
         self.store.event(job,row['stage'],'unknown_reservation_reviewed',{'call_id':call,**review})
         return review
 
-    def reserve(self,job,call,stage,model,input_estimate,output_cap,policy,limits,*,image_amount=None,context_mode=False):
+    def reserve(self,job,call,stage,model,input_estimate,output_cap,policy,limits,*,image_amount=None,context_mode=False,output_reservation=None):
         from . import model_audit
         model_audit.require_reconciled(self.store,job)
+        main_only=self.main_image_policy(job)
         if image_amount is None and (type(input_estimate) is not int or input_estimate<0 or input_estimate>policy.per_request_input_tokens or type(output_cap) is not int or not 1<=output_cap<=128000):
             raise NeedsInput('model_budget_exceeded','Model request context/output exceeds its reservation bounds')
         if image_amount is None and model not in policy.prices:raise NeedsInput('model_budget_unknown','No explicit price for the selected model')
         if image_amount is None and policy.per_request_output_tokens is not None and output_cap>policy.per_request_output_tokens:
             raise NeedsInput('model_budget_exceeded','Output reservation exceeds the configured per-request ceiling')
-        amounts={'input_tokens':policy.per_request_input_tokens,'output_tokens':output_cap,'amount':price(policy.per_request_input_tokens,output_cap,policy.prices[model])} if image_amount is None else {'input_tokens':0,'output_tokens':0,'amount':nano(image_amount)}
+        if output_reservation is not None and (image_amount is not None or type(output_reservation) is not int
+                or not output_cap<=output_reservation<=(policy.per_request_output_tokens or output_cap)):
+            raise NeedsInput('model_budget_exceeded','Requested output reservation exceeds the configured per-request ceiling')
+        held_output=output_reservation if output_reservation is not None else output_cap
+        amounts={'input_tokens':policy.per_request_input_tokens,'output_tokens':held_output,'amount':price(policy.per_request_input_tokens,held_output,policy.prices[model])} if image_amount is None else {'input_tokens':0,'output_tokens':0,'amount':nano(image_amount)}
         identity={'stage':stage,'model':model,'currency':policy.currency,'prices':policy.prices[model].model_dump() if image_amount is None else {},'reserved':amounts}
         if image_amount is None:identity['requested_tokens']={'input_tokens':policy.per_request_input_tokens,'output_tokens':output_cap}
         if context_mode and image_amount is None:
@@ -231,7 +242,7 @@ class ModelLedger:
             if headroom:
                 if not self.store.get(job,'model_overrun_reviews',headroom['reviewed_call']) or type(headroom['tokens']) is not int or not output_cap<=headroom['tokens']<=128000:
                     raise AgentError('Invalid reviewed output headroom')
-                amounts['output_tokens']=headroom['tokens']
+                amounts['output_tokens']=max(amounts['output_tokens'],headroom['tokens'])
                 identity['output_headroom']=headroom
             amounts['input_tokens']=min(policy.per_request_input_tokens,input_estimate+max(4096,(input_estimate+3)//4))
             amounts['amount']=price(amounts['input_tokens'],amounts['output_tokens'],policy.prices[model])
@@ -275,7 +286,7 @@ class ModelLedger:
                 for kind,value in amounts.items():
                     account=self.db.execute('SELECT * FROM model_budget_accounts WHERE scope=? AND id=? AND kind=?',(scope,ident,kind)).fetchone()
                     if account['currency']!=policy.currency:raise AgentError('Budget currency cannot change')
-                    if account['used']+account['reserved']+value>account['ceiling']:
+                    if (not main_only or kind=='amount') and account['used']+account['reserved']+value>account['ceiling']:
                         raise NeedsInput('model_budget_exceeded',f'{scope} {kind} reservation exceeds remaining budget')
             category='model_requests' if image_amount is None else 'image_calls'
             self.round_count(job,category)
@@ -288,9 +299,10 @@ class ModelLedger:
                 for kind,value in amounts.items():self.db.execute('UPDATE model_budget_accounts SET reserved=reserved+? WHERE scope=? AND id=? AND kind=?',(value,scope,ident,kind))
         self.store.event(job,stage,'model_budget_reserved',{'call_id':call,'model':model,'currency':policy.currency,'reserved':amounts})
 
-    def settle(self,job,call,receipt,*,manual=False):
+    def settle(self,job,call,receipt,*,manual=False,manual_note=None):
         from . import model_audit
         model_audit.initialize(self.store,job)
+        main_only=self.main_image_policy(job)
         from .relay import validated_usage
         try:receipt=validated_usage(receipt)
         except AgentError:
@@ -298,7 +310,7 @@ class ModelLedger:
             receipt={}
         previous=self.db.execute('SELECT status FROM model_calls WHERE job=? AND id=?',(job,call)).fetchone()
         if manual and previous and previous['status']=='written_off':
-            return model_audit.reconcile_written_off(self.store,job,call,receipt)
+            return model_audit.reconcile_written_off(self.store,job,call,receipt,note=manual_note)
         problem=None
         with self.store.transaction():
             row=self.db.execute('SELECT * FROM model_calls WHERE job=? AND id=?',(job,call)).fetchone()
@@ -324,11 +336,13 @@ class ModelLedger:
                 problem='model_budget_unknown'
             else:
                 actual={'input_tokens':0 if image else receipt['prompt_tokens'],'output_tokens':0 if image else receipt['completion_tokens'],'amount':amount}
-                over=any(actual[k]>held[k] for k in actual)
+                over=(image or not main_only) and any(actual[k]>held[k] for k in actual)
                 for scope,ident in self.scopes(job):
                     for kind,value in actual.items():
                         self.db.execute('UPDATE model_budget_accounts SET reserved=reserved-?,used=used+? WHERE scope=? AND id=? AND kind=?',(held[kind],value,scope,ident,kind))
-                    over=over or bool(self.db.execute('SELECT 1 FROM model_budget_accounts WHERE scope=? AND id=? AND used+reserved>ceiling',(scope,ident)).fetchone())
+                    over=over or bool(self.db.execute("""SELECT 1 FROM model_budget_accounts
+                        WHERE scope=? AND id=? AND used+reserved>ceiling AND (kind='amount' OR ?=0)""",
+                        (scope,ident,main_only)).fetchone())
                 over=over or self.total_tokens(job)['overrun']
                 status='overrun' if over else 'settled'
                 self.db.execute('UPDATE model_calls SET status=?,receipt=? WHERE job=? AND id=?',(status,canonical(receipt),job,call))
@@ -337,6 +351,11 @@ class ModelLedger:
                 model_audit.annotate(self.store,job,call,cost=amount,
                     input_tokens=actual['input_tokens'],output_tokens=actual['output_tokens'],cached_tokens=receipt.get('cached_tokens',0),
                     cost_basis='supplier' if 'cost' in receipt else 'token_price',settled_at=__import__('time').time(),estimated='cost' not in receipt)
+                if manual_note:
+                    audit={'call_id':call,'note':manual_note,'receipt':receipt,'previous_status':row['status'],'status':status}
+                    model_audit.record(self.store,job,'model_manual_reconciliations',call,audit)
+                    self.db.execute('INSERT INTO events(job,stage,type,data) VALUES(?,?,?,?)',
+                        (job,row['stage'],'model_usage_manually_reconciled',canonical(audit)))
                 if over:problem='model_budget_exceeded'
             # Billing facts commit even when execution must stop.
         self.store.event(job,row['stage'],'model_budget_settled',{'call_id':call,'status':problem or 'settled','manual':manual})
@@ -388,3 +407,125 @@ class ModelLedger:
             if safe:self.db.execute("UPDATE model_calls SET status='settled' WHERE job=? AND status='overrun'",(job,))
             self.db.execute('INSERT INTO records VALUES(?,?,?,?)',(job,'model_budget_changes',action_key,canonical({'scope':scope,'id':ident,'limits':values})))
         self.store.event(job,'budget','model_budget_increased',{'scope':scope,'id':ident,'limits':values})
+
+
+def unknown_calls(store, jobs=None):
+    """Read unresolved calls across the specified attempts without changing the ledger."""
+    ledger=ModelLedger(store)
+    query="SELECT * FROM model_calls WHERE status='unknown' AND receipt IS NULL"
+    parameters=tuple(dict.fromkeys(j for j in jobs if j)) if jobs is not None else ()
+    if jobs is not None:
+        if not parameters:return []
+        query+=' AND job IN ('+','.join('?' for _ in parameters)+')'
+    results=[]
+    for row in store.db.execute(query,parameters):
+        reservation=json.loads(row['reservation'])
+        held=ledger.effective_reserved(row['job'],row['id'],reservation)
+        detail=store.get(row['job'],'model_call_details',row['id'],{})
+        if not detail.get('created_at'):
+            event=store.db.execute("""SELECT created_at FROM change_events WHERE run_id=?
+                AND event='model_budget_reserved' AND json_extract(data,'$.call_id')=? ORDER BY id LIMIT 1""",
+                (row['job'],row['id'])).fetchone()
+        else:event=None
+        results.append({'id':row['id'],'run_id':row['job'],'stage':row['stage'],'model':row['model'],'status':'unknown',
+            'created_at':detail.get('created_at') or (event[0] if event else None),'reserved_input':held['input_tokens'],
+            'reserved_output':held['output_tokens'],'reserved_nano':held['amount'],
+            'reserved_cost':str(Decimal(held['amount'])/1_000_000_000),'currency':reservation['currency']})
+    return sorted(results,key=lambda r:(r['created_at'] or 0,r['id']))
+
+
+def reconcile_unknown_call(store,job,call,note,receipt=None,*,no_charge=False,at_reserved=False):
+    from .relay import validated_usage
+    if not isinstance(note,str) or not note.strip() or len(note)>1000:
+        raise AgentError('Supply a note describing how the provider bill was verified')
+    note=note.strip()
+    if sum((receipt is not None,no_charge,at_reserved))!=1:
+        raise AgentError('Supply one verified receipt, no-charge confirmation or reservation estimate')
+    row=store.db.execute('SELECT * FROM model_calls WHERE job=? AND id=?',(job,call)).fetchone()
+    if not row:raise AgentError('Unknown model call')
+    run=store.db.execute('SELECT status FROM runs WHERE id=?',(job,)).fetchone()
+    if store.job(job)['status']=='running' or run and run['status'] in {'running','cancelling','queued'}:
+        raise AgentError('Let the run pause before reconciling its bill')
+    reservation=json.loads(row['reservation'])
+    if reservation.get('kind'):raise AgentError('This command reconciles text and vision calls')
+    if at_reserved:
+        from .model_audit import writeoff
+        prior=store.get(job,'model_manual_reconciliations',call,{})
+        if row['status']=='written_off' and prior.get('basis')=='reserved' and prior['note']==note:return prior
+        writeoff(store,job,call,input_tokens=None,note=note,operator='manual-reconciliation',at_reserved=True)
+        result=store.get(job,'model_manual_reconciliations',call)
+        if not result:raise AgentError('Call already has an estimate under a different policy')
+        return result
+    if no_charge:
+        receipt={'prompt_tokens':0,'completion_tokens':0,'cost':'0','billing_unit':reservation['currency']}
+    if not isinstance(receipt,dict) or set(receipt)-{'prompt_tokens','completion_tokens','cost','billing_unit','request_id'}:
+        raise AgentError('Invalid model reconciliation receipt fields')
+    if type(receipt.get('cost')) is int:receipt=receipt|{'cost':str(receipt['cost'])}
+    receipt=validated_usage(receipt|{'model':row['model']})
+    if not {'prompt_tokens','completion_tokens','cost','billing_unit'}<=receipt.keys() or receipt['billing_unit']!=reservation['currency']:
+        raise AgentError('Receipt must include token counts, cost and matching billing unit')
+    previous=store.get(job,'model_manual_reconciliations',call)
+    if previous and previous.get('receipt')==receipt and previous['note']==note:return previous
+    if row['status'] not in {'unknown','written_off'}:raise AgentError('Only an unresolved or estimated model call can be reconciled')
+    try:
+        ModelLedger(store).settle(job,call,receipt,manual=True,manual_note=note)
+    except NeedsInput:
+        # The supplier receipt is durable even when actual usage crossed a ceiling.
+        if not store.get(job,'model_manual_reconciliations',call):raise
+    return store.get(job,'model_manual_reconciliations',call)
+
+
+MAX_TOKEN_GRANT=10_000_000
+# AgentConfig.total_token_limit is bounded; a grant can never take a run past it.
+MAX_TOTAL_TOKENS=AgentConfig.model_fields['total_token_limit'].metadata[-1].le
+
+
+def grant_tokens(store,job,add,*,operator='workbench'):
+    """Raise a run paused at its whole-run token ceiling by an explicit, user-entered amount.
+
+    Usage, reservations and settled calls are kept. The job and queue configs both receive the new
+    ``total_token_limit``; learning stage ceilings keep twice the run ceiling so they never stop first,
+    and the task/batch token accounts are widened here. The run account is widened by the queued
+    ``model_budget`` command, which also resumes the run. Returns (receipt, run-scope limits).
+    """
+    from copy import deepcopy
+    if type(add) is not int or not 1<=add<=MAX_TOKEN_GRANT:raise AgentError(f'追加的 token 数必须是 1 到 {MAX_TOKEN_GRANT} 之间的整数')
+    with store.transaction():
+        run=store.db.execute('SELECT status,reason FROM runs WHERE id=?',(job,)).fetchone()
+        info=store.db.execute('SELECT status,reason,config FROM jobs WHERE id=?',(job,)).fetchone()
+        if not run or not info or (run['status'],info['status'],info['reason'])!=('waiting_input','waiting_input','model_budget_exceeded'):
+            raise AgentError('该任务当前没有因 token 上限暂停，或已在继续中。')
+        before=json.loads(info['config']);total=before.get('total_token_limit')
+        if total is None:raise AgentError('该任务没有整体 token 上限。')
+        new=total+add
+        if new>MAX_TOTAL_TOKENS:raise AgentError(f'单次蒸馏的整体 token 上限最多 {MAX_TOTAL_TOKENS:,}；当前 {total:,}，最多还能追加 {MAX_TOTAL_TOKENS-total:,}。')
+        updated=deepcopy(before);updated['total_token_limit']=new
+        policy=updated.get('learning_optimization')
+        if policy:
+            for name,cap in policy['budgets'].items():
+                if name!='render':cap['tokens']=max(cap['tokens'],2*new)
+        AgentConfig.model_validate(updated)
+        ledger=ModelLedger(store)
+        prices=(before.get('model_budget') or {}).get('prices') or {}
+        worst=max([Decimal(p['output_per_million']) for p in prices.values()]+[Decimal(p['input_per_million']) for p in prices.values()]+[Decimal(0)])
+        floor=nano(Decimal(new)*worst/1_000_000)
+        limits={}
+        for scope,ident in ledger.scopes(job):
+            rows={r['kind']:r['ceiling'] for r in store.db.execute('SELECT kind,ceiling FROM model_budget_accounts WHERE scope=? AND id=?',(scope,ident))}
+            if len(rows)!=3:continue
+            values={'input_tokens':max(rows['input_tokens'],new),'output_tokens':max(rows['output_tokens'],new),'amount':max(rows['amount'],floor)}
+            if scope=='run':
+                limits={'input_tokens':values['input_tokens'],'output_tokens':values['output_tokens'],
+                        'amount':format((Decimal(values['amount'])/1_000_000_000).quantize(Decimal('0.000000001')).normalize(),'f')}
+            elif scope in {'task','batch'}:
+                for kind,value in values.items():
+                    store.db.execute('UPDATE model_budget_accounts SET ceiling=? WHERE scope=? AND id=? AND kind=?',(value,scope,ident,kind))
+        if not limits:raise AgentError('该任务还没有可追加的 token 账户。')
+        store.db.execute('UPDATE jobs SET config=? WHERE id=?',(canonical(updated),job))
+        store.db.execute('UPDATE runs SET config=? WHERE id=?',(canonical(updated),job))
+        usage=ledger.total_tokens(job)
+        receipt={'before':total,'added':add,'after':new,'operator':operator,'used':usage['used'],'reserved':usage['reserved'],
+                 'usage_and_reservations_retained':True,'at':__import__('time').time()}
+        store.db.execute('INSERT INTO records VALUES(?,?,?,?)',(job,'token_grants',digest(receipt),canonical(receipt)))
+        store.db.execute('INSERT INTO events(job,stage,type,data) VALUES(?,?,?,?)',(job,'budget','token_limit_increased',canonical(receipt)))
+    return receipt,limits

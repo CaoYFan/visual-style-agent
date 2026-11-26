@@ -96,7 +96,11 @@ def collect_only(store, run, *, session=None):
         if not capture_complete(store, ident):
             with store.node(ident, 'collect_set', 'graph', {'seed':store.job(ident)['request']['seed']}):
                 tools = Tools(store, ident, config)
-                result = tools.platform.collect_reference_set(session=session) if session is not None else tools.platform.collect_reference_set()
+                if session is not None:
+                    session.options.update(collection_job=ident,collection_notice_store=store)
+                    result=tools.platform.collect_reference_set(session=session)
+                else:
+                    result=tools.platform.collect_reference_set()
                 products = [Product.model_validate(product).model_dump() for product in result['products']]
                 directory = tools.collection_directory.resolve()
                 manifest = directory / 'reference-set.json'
@@ -129,7 +133,7 @@ def collect_imported(store,run,record):
         raise NeedsInput('collection_checkpoint','Historical source report changed; no collection was started')
     options={'session_directory':str(store.root/'platform-sessions')} | run['config']['platform_options'] | attempt_options(
         store,run['id'],record['directory'])
-    options.update(collection_guard=lambda:store.check_cancel(run['id']),collection_job=run['id'])
+    options.update(collection_guard=lambda:store.check_cancel(run['id']),collection_job=run['id'],collection_notice_store=store)
     existing=store.get(run['id'],'reference_sets','complete')
     if not existing:
         result=TmallPlatform(options).collect_reference_set()

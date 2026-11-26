@@ -4,6 +4,7 @@ import json
 import base64
 from io import BytesIO
 import os
+import re
 import selectors
 import subprocess
 import time
@@ -12,8 +13,14 @@ from pathlib import Path
 
 from PIL import Image
 
-from .domain import AgentConfig, AgentError, NeedsInput, TASK_SCHEMAS
+from .domain import AgentConfig, AgentError, ModelProfile, NeedsInput, TASK_SCHEMAS
+from .frozen_platform import FROZEN_ADAPTER, uses_frozen_handoff
 from .storage import Store, canonical, digest, file_hash
+
+
+def output_truncated(response):
+    return bool(response and (response['stop_reason']=='length' or
+        (response.get('diagnostics') or {}).get('finish_reason')=='length'))
 
 
 class PiRuntime:
@@ -136,6 +143,8 @@ class PiRuntime:
                 resources.append(view | {'preview_sha256':preview_hash})
             return images,resources
         assets=[]
+        if task=='visual_measure':
+            assets.extend(a | {'role':'observation','asset_id':a['image_id']} for a in payload['sources'])
         if task=='evaluate_style':
             assets.append(payload['reference_asset']|{'role':'style_reference'})
             assets.extend(asset|{'role':'output'} for asset in payload['outputs'])
@@ -180,10 +189,14 @@ class PiRuntime:
                     data=BytesIO();image.save(data,format="JPEG",quality=85)
                 encoded=data.getvalue()
             images.append({"type":"image","data":base64.b64encode(encoded).decode(),"mimeType":"image/jpeg"})
-            resources.append({"role":asset["role"],"source_sha256":asset.get('source_sha256',asset['sha256']),"preview_sha256":asset['sha256'] if asset.get('selected') else digest(images[-1])} | ({k:asset[k] for k in ['asset_id','product_id','crop','view','source_size']} if asset.get('selected') else {}))
+            resources.append(({'asset_id':asset['asset_id']} if task=='visual_measure' else {}) | {"role":asset["role"],"source_sha256":asset.get('source_sha256',asset['sha256']),"preview_sha256":asset['sha256'] if asset.get('selected') else digest(images[-1])} | ({k:asset[k] for k in ['asset_id','product_id','crop','view','source_size']} if asset.get('selected') else {}))
         return images,resources
 
     def run(self, key: str, task: str, payload: dict) -> dict:
+        owner=getattr(self.tools,'pipeline_owner',None)
+        if owner:
+            from .pipeline_workers import authorize
+            authorize(self.store,self.job,owner,task)
         profile=self.profile(task)
         policy=self.store.get(self.job,'model_execution_recovery','current')
         previous=self.store.db.execute('SELECT status FROM stages WHERE job=? AND key=?',(self.job,key)).fetchone()
@@ -199,6 +212,13 @@ class PiRuntime:
                     if not policy:raise AgentError('Completed recovery stage lost its frozen policy')
                     break
         actual_key=f"{key}-execution-{policy['revision']}" if policy else key
+        replacement=self.store.get(self.job,'model_text_replacement','current')
+        if (replacement and profile is self.config.text_model and not (previous and previous['status']=='succeeded')
+                and (task not in {'synthesize','author'} or payload.get('optimization_chunk'))):
+            if replacement['version']!=1 or replacement['original_model']!=profile.model_id:
+                raise AgentError('Frozen text replacement differs from the original model')
+            actual_key+='-text-replacement-v1'
+            profile=ModelProfile.model_validate(replacement['profile'])
         with self.store.node(self.job,actual_key,"model",payload,task=task,model_id=profile.model_id) as node:
             try:
                 if self.config.learning_optimization:
@@ -216,13 +236,15 @@ class PiRuntime:
     def profile(self,task):
         if self.config.text_model:
             if self.config.learning_optimization and task=='organize_collection':return self.config.text_model
-            return self.config.vision_model if task in {"observe","observe_collection","observe_palette","organize_collection","analyze_target","plan","evaluate","evaluate_style","evaluate_set"} else self.config.text_model
+            return self.config.vision_model if task in {"visual_measure","observe","observe_collection","observe_palette","organize_collection","analyze_target","plan","evaluate","evaluate_style","evaluate_set"} else self.config.text_model
         return self.config
 
     def _paid_collection_response(self,key,payload,input_hash,model,task='observe_collection'):
         stage=self.store.db.execute('SELECT input_hash FROM stages WHERE job=? AND key=?',(self.job,key)).fetchone()
         call=self.store.db.execute('SELECT * FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(self.job,key)).fetchone()
         saved=self.store.get(self.job,'provider_responses',call['id']) if call else None
+        retry=self.store.get(self.job,'model_output_headroom',key,{})
+        if call and retry.get('source_call_id')==call['id']:return None
         if not (stage and stage['input_hash']==input_hash and call and call['status']=='settled' and call['receipt']
             and saved and saved['stage']==key and saved['model']==model and saved['stop_reason']=='stop'):return None
         if task in {'observe_collection','observe_palette'}:
@@ -234,10 +256,12 @@ class PiRuntime:
             for view in payload.get('source_crops',[]):verify_detail_view(view,next(f for f in payload['frames'] if f['asset_id']==view['asset_id']))
         try:previous_result=json.loads(saved['text'])
         except ValueError:return None
-        if task=='evaluate' and self.config.learning_optimization:
+        if task in {'evaluate','observe','observe_collection'} and self.config.learning_optimization:
             from .learning_optimization import local_repair
-            previous_result,repairs,_=local_repair(task,previous_result,payload)
-            if repairs:self.store.put(self.job,'paid_response_normalizations',call['id'],{'response_sha256':digest(saved),'repairs':repairs})
+            repaired,repairs,failed=local_repair(task,previous_result,payload)
+            if repairs and not failed:
+                previous_result=repaired
+                self.store.put(self.job,'paid_response_normalizations',call['id'],{'response_sha256':digest(saved),'repairs':repairs})
         try:result=self.validate_result(task,previous_result,payload)
         except (AgentError,ValueError) as error:
             pending=self.store.get(self.job,'model_validation_feedback',key)
@@ -258,13 +282,26 @@ class PiRuntime:
         return result
 
     def validate_result(self,task,result,payload):
+        compiler_chunk=task=='synthesize' and payload.get('optimization_chunk')
+        if compiler_chunk and isinstance(result,dict):
+            declarations=[name for name in ('missing_dimensions','missing_layers') if name not in result]
+            rows=result.get('rules',[])
+            if isinstance(rows,list):
+                declarations += [f'rules[{i}].{field}' for i,row in enumerate(rows) if isinstance(row,dict)
+                                 for field in ('dimension','layer') if field not in row]
+            if declarations:raise NeedsInput('learning_incomplete','Missing coverage fields: '+', '.join(declarations))
         result=TASK_SCHEMAS[task].model_validate(result).model_dump()
         if task=='plan_set':
-            from .image_sets import validate_plan
+            from .image_sets import validate_main_plan,validate_plan
             from .skills import load_skill
             artifact=self.store.get(self.job,'skill_artifacts',payload['skill_hash'])
             if not artifact:raise AgentError('Set plan uses an unregistered fixed skill')
-            return validate_plan(result,load_skill(artifact),payload.get('occurrence_ids'))
+            loaded=load_skill(artifact)
+            if payload.get('album_mode'):
+                from .skill_albums import album_skill
+                loaded=album_skill(loaded)
+            if payload.get('main_slots_version')==1:return validate_main_plan(result,loaded,payload['sequence'],allow_blocked=bool(payload.get('album_mode')))
+            return validate_plan(result,loaded,payload.get('occurrence_ids'))
         if task=='evaluate_set':
             from .image_sets import validate_group
             return validate_group(result,payload)
@@ -273,14 +310,17 @@ class PiRuntime:
             apply_patch(payload['style'],result,[{'id':i} for i in payload['style']['support_products']],payload['feedback_items'])
             return result
         if task=='refine_style':
-            from .learning_refinement import apply_delta,normalize_delta_evidence
+            from .learning_refinement import apply_delta,apply_reference_delta,normalize_delta_evidence
             summaries={d['product_id']:d for d in payload.get('collections',[])}
             designs=[d for d in self.store.records(self.job,'collection_designs') if d['product']['id'] in summaries
                 and summaries[d['product']['id']]=={'product_id':d['product']['id'],'counts':d['counts'],
                     'variants':d.get('variants',[]),'variant_relationships':d.get('variant_relationships')}]
             raw_hash=digest(result)
             result,aliases=normalize_delta_evidence(result,payload['observations'],designs)
-            apply_delta(payload['style'],result,[{'id':o['product_id']} for o in payload['observations']])
+            products=[{'id':o['product_id']} for o in payload['observations']]
+            apply_delta(payload['style'],result,products)
+            if payload.get('compilation_contract',{}).get('purpose')=='round_style_delta':
+                apply_reference_delta(payload['style'],result,products,payload['comparison'])
             if aliases:self.store.put(self.job,'learning_evidence_aliases',raw_hash,{'response_sha256':raw_hash,
                 'aliases':aliases,'normalized_sha256':digest(result)})
             return result
@@ -299,6 +339,9 @@ class PiRuntime:
             if payload.get('presentation_contract') and result.get('presentation') is None:
                 raise AgentError('Observation must include garment occupancy, model placement and label layout for every preview')
             return validate_observation(result,payload['product'],payload.get('visual_inputs'))
+        if task=='compare':
+            from .validation import validate_comparison
+            return validate_comparison(result,{'id':payload['observation']['product_id']},payload['style'])
         if task=='plan':
             if payload.get('presentation_contract'):
                 from .presentation import validate_plan
@@ -310,9 +353,17 @@ class PiRuntime:
             elif result.get('presentation') is None:result.pop('presentation',None)
         if task in {'initialize','revise','synthesize'}:
             from .skills import validate_style
+            if task=='synthesize' and payload.get('optimization_chunk'):
+                if any(r['dimension']!=payload['optimization_chunk'] for r in result['rules']):
+                    raise AgentError('Compiler chunk returned another dimension')
+                expected={'missing_dimensions':sorted({'product','lighting','layout','detail','outfit'}-{r['dimension'] for r in result['rules']}),
+                          'missing_layers':sorted({'brand_visual','category','task_recipe'}-{r['layer'] for r in result['rules']})}
+                mismatches=[f'{name} must be {values}' for name,values in expected.items() if set(result[name])!=set(values)]
+                if mismatches:raise NeedsInput('learning_incomplete','Incomplete coverage declaration: '+', '.join(mismatches))
             ids=set(payload['style']['support_products']) if 'style' in payload else {payload['observation']['product_id']}
             if task=='revise':ids.add(payload['comparison']['product_id'])
-            return validate_style(result,[{'id':ident} for ident in ids])
+            assets={row['asset_id'] for ident in ids for row in (self.store.get(self.job,'visual_inputs',ident) or {}).get('images',[])}
+            return validate_style(result,[{'id':ident} for ident in ids],assets)
         if task=='evaluate' and payload.get('quality_contract'):
             from .validation import validate_evaluation
             value=validate_evaluation(result,payload['plan'],payload['quality_contract'],allow_planned_crops=bool(self.config.image_set_version),brief=payload.get('brief',''))
@@ -344,7 +395,15 @@ class PiRuntime:
     def _run(self, key: str, task: str, payload: dict, validation_feedback: dict | None=None,execution_policy=None) -> dict:
         self.store.check_cancel(self.job)
         if self.config.learning_only and task in {"analyze_target","plan","plan_set","generate","evaluate","evaluate_style","evaluate_set"}:raise AgentError("Learning-only forbids production stages")
+        frozen_learning=self.config.learning_only and self.config.platform_adapter==FROZEN_ADAPTER
         original_profile=self.profile(task);profile=original_profile
+        replacement=key.endswith('-text-replacement-v1') and original_profile is self.config.text_model
+        if replacement:
+            policy=self.store.get(self.job,'model_text_replacement','current')
+            if not policy or policy['profile']!=self.config.vision_model.model_dump():
+                raise AgentError('Replacement model differs from the frozen priced profile')
+            profile=ModelProfile.model_validate(policy['profile'])
+            profile=profile.model_copy(update={'provider_options':profile.provider_options|{'stream':True}})
         compact=task=='refine_style' or task in {'synthesize','author'} and (bool(self.config.learning_optimization) or self.config.learning_compilation_version==1 or bool(execution_policy and execution_policy['revision']==3))
         timeout=self.config.limits.timeout_seconds
         if execution_policy:
@@ -393,7 +452,16 @@ class PiRuntime:
         if self.config.learning_optimization:
             from .learning_optimization import response_schema
             identity['learning_optimization']=digest(self.config.learning_optimization.model_dump(exclude={'budgets','unknown_settlement','forecast'}))
-            identity['production_schema']=digest(response_schema(task))
+            contract=response_schema(task)
+            compiled=self.store.db.execute("SELECT id FROM model_calls WHERE job=? AND stage=? AND status='settled' ORDER BY rowid LIMIT 1",(self.job,key)).fetchone() if self.store.db.execute("SELECT 1 FROM stages WHERE job=? AND key=? AND status='succeeded'",(self.job,key)).fetchone() else None
+            if compiled:
+                frozen_schema=(self.store.get(self.job,'model_request_inputs',compiled[0]) or {}).get('response_schema')
+                if frozen_schema and frozen_schema==contract:frozen_schema=None
+                old_schema=json.loads(json.dumps(contract))
+                old_label=old_schema.get('$defs',{}).get('LabelLayout',{}).get('properties',{})
+                old_label.pop('font_style',None)
+                if frozen_schema==old_schema:contract=old_schema
+            identity['production_schema']=digest(contract)
             identity['production_prompt']=file_hash(self.project/'services/pi-runner/stage-contract.mjs')
         model_payload=payload
         if compact:
@@ -424,8 +492,9 @@ class PiRuntime:
                 prior=self.store.get(self.job,'model_request_inputs',first['id']) if first else None
                 if not first or (prior or {}).get('payload',{}).get('target_product_policy',{}).get('version')==1:
                     from .quality import product_evaluation_context
-                    model_payload=product_evaluation_context(model_payload,self.config.label_content)
-                    identity['quality_context']='independent_target_product_v2';identity['quality_approved_labels']=self.config.label_content
+                    labels=payload.get('album_overlay_copy',self.config.label_content)
+                    model_payload=product_evaluation_context(model_payload,labels)
+                    identity['quality_context']='independent_target_product_v2';identity['quality_approved_labels']=labels
         if profile.provider_module and task in {'plan','evaluate','evaluate_style'}:identity['tool_policy']='self_contained_production_v1'
         if payload.get('controlled_selection') or payload.get('controlled_selection_hash'):identity['tool_policy']='controlled_self_contained_v1'
         if task=='observe' and payload.get('presentation_contract',{}).get('version')==2:
@@ -438,12 +507,13 @@ class PiRuntime:
             # identity. Unsafe sharing claims become uncertainties, not accepted facts.
             recovered=self._paid_collection_response(key,payload,digest(identity),profile.model_id,task)
             if recovered is not None:return recovered
-            bound=1024 if payload.get('source_previews') and len(payload['source_previews'])==1 else 4096
+            bound=1024 if payload.get('source_previews') and len(payload['source_previews'])==1 and not payload.get('carousel_layout_assets') else 4096
             options=dict(profile.provider_options);options['max_tokens']=min(options.get('max_tokens',4096),bound)
             profile=profile.model_copy(update={'provider_options':options})
             identity['provider_options']=options;identity['collection_context_projection']=3 if payload.get('product_reference') else 2 if payload.get('source_previews') else 1
             model_payload={k:payload[k] for k in ('snapshot_sha256','product_id')}|{
                 'frames':[{k:r[k] for k in ('asset_id','source_role','tile')} for r in payload['frames']]}
+            if payload.get('carousel_layout_assets'):model_payload['carousel_layout_assets']=payload['carousel_layout_assets']
             if payload.get('source_previews'):
                 model_payload['frames']=[{k:r[k] for k in ('asset_id','source_role')} for r in payload['frames']]
                 model_payload['image_binding']='Each image resource independently names its source asset_id; never infer IDs by counting contact-sheet tiles.'
@@ -454,6 +524,7 @@ class PiRuntime:
         # quality_focus) so paid responses keep the same frozen input identity.
         if task=='organize_collection':
             cap=8192 if payload.get('design',{}).get('palette') else 4096
+            if stage_settings and stage_settings.max_tokens>8000:cap=stage_settings.max_tokens
             options=dict(profile.provider_options);options['max_tokens']=min(options.get('max_tokens',4096),cap)
             profile=profile.model_copy(update={'provider_options':options})
             identity['provider_options']=options;identity['collection_structure_projection']=3 if payload.get('design',{}).get('palette') else 2
@@ -464,6 +535,26 @@ class PiRuntime:
             if design.get('palette'):model_payload['confirmed_palette']=design['palette']['variants']
         validation_payload=model_payload if model_payload.get('compilation_contract') else payload
         input_hash=digest(identity)
+        compact_visual_retry=False
+        if task.startswith('visual_'):
+            if task=='visual_measure':
+                model_payload = {k:v for k,v in payload.items() if k!='sources'} | {'images':[{'image_id':a['image_id'],'size':a['size']} for a in payload['sources']]}
+            existing = self.store.db.execute('SELECT id,status,receipt FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(self.job,key)).fetchone()
+            if existing and not self.store.cached_stage(self.job,key,input_hash):
+                recovered=self._paid_collection_response(key,payload,input_hash,profile.model_id,task)
+                if recovered is not None:return recovered
+                saved=self.store.get(self.job,'provider_responses',existing['id'],{})
+                stage=self.store.db.execute('SELECT input_hash FROM stages WHERE job=? AND key=?',(self.job,key)).fetchone()
+                if (existing['status']=='settled' and existing['receipt'] and stage and stage[0]==input_hash
+                        and saved.get('model')==profile.model_id and saved.get('stage')==key):
+                    if not output_truncated(saved):
+                        raise NeedsInput('model_output_invalid','供应商调用已结算，但返回内容未通过结构化校验')
+                    attempt=self.store.get(self.job,'model_call_details',existing['id'],{}).get('attempt',0)
+                    if not stage_settings or not 1<=attempt<=stage_settings.max_retries:
+                        raise NeedsInput('model_output_truncated','供应商确认输出达到上限，已停止本图组')
+                    compact_visual_retry=True
+                    validation_feedback={'error':'上份输出超长。用单行紧凑 JSON，文本字段使用简短词组，保留全部必填测量。','previous_result':None}
+                else:raise NeedsInput('model_budget_unknown','已提交的 Worker 调用缺少可回放结果，须先对账')
         if task in {'organize_collection','refine_style'}:
             recovered=self._paid_collection_response(key,validation_payload,input_hash,profile.model_id,task)
             if recovered is not None:return recovered
@@ -513,16 +604,49 @@ class PiRuntime:
             if task=="generate":
                 self.tools.confirm_generated(key,payload,result)
             return result
-        if self.config.learning_optimization:
-            # A crash after receipt persistence must not pay for the same answer
-            # again. A recorded truncation resumes the smaller-block strategy.
-            latest=self.store.db.execute('SELECT id,status FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(self.job,key)).fetchone()
-            saved_response=self.store.get(self.job,'provider_responses',latest['id']) if latest else None
-            if latest and latest['status']=='settled' and saved_response and saved_response['stop_reason']=='length':
-                raise NeedsInput('model_output_truncated','stage_output_truncated')
-            if validation_feedback is None:
+        automatic_retry = bool(frozen_learning and uses_frozen_handoff(self.config) and self.config.model_budget)
+        retry = self.store.get(self.job,'model_output_headroom',key) if automatic_retry else None
+        if automatic_retry:
+            previous_call=self.store.db.execute('SELECT id,status FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(self.job,key)).fetchone()
+            if previous_call and previous_call['status']=='overrun':
+                from .model_recovery import output_retry
+                retry=output_retry(self.store,self.job,key,input_hash,self.config,previous_call['id'])
+            if retry and (retry['input_hash']!=input_hash or retry['model']!=profile.model_id):
+                raise AgentError('Automatic output retry input or model changed')
+            if retry and previous_call and previous_call['id']!=retry['source_call_id']:
+                if previous_call['status'] in {'unknown','reserved','written_off'}:
+                    raise NeedsInput('model_budget_unknown','The automatic retry outcome requires reconciliation')
                 recovered=self._paid_collection_response(key,validation_payload,input_hash,profile.model_id,task)
                 if recovered is not None:return recovered
+                raise NeedsInput('model_call_overrun','自动重试已使用，请检查保存的回执和响应。')
+            if retry:
+                profile=profile.model_copy(update={'provider_options':profile.provider_options|{'max_tokens':retry['tokens']}})
+        if self.config.learning_optimization:
+            # A crash after receipt persistence must not pay for the same answer
+            # again. A truncation can use the existing retry at the approved
+            # per-call ceiling, or fall back to smaller compiler blocks.
+            latest=self.store.db.execute('SELECT id,status,receipt FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(self.job,key)).fetchone()
+            saved_response=self.store.get(self.job,'provider_responses',latest['id']) if latest else None
+            if (not retry and not compact_visual_retry and latest and latest['status']=='settled' and latest['receipt'] and saved_response
+                    and (saved_response['stop_reason']=='length' or frozen_learning and output_truncated(saved_response))):
+                if saved_response['stage']!=key or saved_response['model']!=profile.model_id:
+                    raise AgentError('Truncated response is outside the frozen model stage')
+                details=self.store.get(self.job,'model_call_details',latest['id'],{})
+                maximum=self.config.model_budget.per_request_output_tokens
+                current=profile.provider_options.get('max_tokens',4096)
+                if (not frozen_learning or original_profile is not self.config.text_model or profile.model_id!='glm-5.3'
+                        or not maximum or maximum<=current or details.get('max_tokens')!=current
+                        or not 1<=details.get('attempt',0)<=stage_settings.max_retries):
+                    raise NeedsInput('model_output_truncated','stage_output_truncated')
+                profile=profile.model_copy(update={'provider_options':profile.provider_options|{'max_tokens':maximum,'stream':True}})
+                self.store.event(self.job,key,'model_output_retry',{'prior_call_id':latest['id'],'input_hash':input_hash,
+                    'before':current,'after':maximum,'stream':True})
+            if validation_feedback is None or task=='synthesize' and model_payload.get('optimization_chunk'):
+                recovered=self._paid_collection_response(key,validation_payload,input_hash,profile.model_id,task)
+                if recovered is not None:
+                    if pending and pending['input_hash']==input_hash and pending['status']=='pending':
+                        self.store.put(self.job,'model_validation_feedback',key,pending|{'status':'resolved'})
+                    return recovered
                 pending=self.store.get(self.job,'model_validation_feedback',key)
                 if task=='evaluate_style' and pending and pending['input_hash']==input_hash and pending['status']=='pending':validation_feedback=pending['feedback']
         # A fully received, paid response can survive an accounting pause.
@@ -535,9 +659,6 @@ class PiRuntime:
             if not stage or stage['input_hash']!=input_hash or call['status']!='settled' or digest(json.loads(call['receipt']))!=review['receipt_hash'] or digest(json.loads(call['reservation']))!=review['reservation_hash'] or not saved or saved['stage']!=key or saved['model']!=profile.model_id or saved['stop_reason']!='stop' or validation_feedback is not None:
                 raise AgentError('Paid response is not safely recoverable')
             result=self.validate_result(task,json.loads(saved['text']),validation_payload)
-            if task=='compare':
-                from .validation import validate_comparison
-                result=validate_comparison(result,{'id':payload['observation']['product_id']},payload['style'])
             if result['is_mock']!=(self.config.execution=='mock'):raise AgentError('Model result provenance mismatch')
             self.store.stage_done(self.job,key,result)
             self.store.put(self.job,'model_response_recoveries',call['id'],{'stage':key,'input_hash':input_hash,'response_hash':digest(saved),'receipt_hash':review['receipt_hash']})
@@ -564,8 +685,17 @@ class PiRuntime:
         role="vision" if self.config.text_model and original_profile is self.config.vision_model else "text" if self.config.text_model else None
         if role=="text" and images:raise AgentError("Text Agent cannot receive image inputs")
         if images and profile.model_location=="remote" and not self.config.allow_remote_assets:raise NeedsInput("asset_policy","Remote visual inputs require explicit authorization")
-        if self.config.execution=='custom' and os.environ.get('VSA_RELAY_LIVE_ENABLED')=='1' and profile.provider_module and Path(profile.provider_module).resolve()==(self.project/'services/pi-runner/providers/relay-chat.mjs').resolve() and not self.config.model_budget:
-            raise NeedsInput('model_budget_unknown','Live Relay calls require explicit token limits, currency, prices and monetary ceilings')
+        if self.config.execution=='custom' and profile.provider_module and Path(profile.provider_module).resolve()==(self.project/'services/pi-runner/providers/relay-chat.mjs').resolve():
+            if os.environ.get('VSA_RELAY_LIVE_ENABLED')!='1':
+                raise NeedsInput('provider_disabled','relay_live_disabled: Relay calls were disabled before submission')
+            if not self.config.model_budget:
+                raise NeedsInput('model_budget_unknown','Live Relay calls require explicit token limits, currency, prices and monetary ceilings')
+            if not os.environ.get('VSA_RELAY_API_KEY','').strip():
+                raise NeedsInput('authorization','relay_key_missing: Relay credentials are unavailable before submission')
+        if replacement and not self.store.get(self.job,'model_switch_confirmations',digest(policy)):
+            from .model_recovery import model_switch_proposal
+            model_switch_proposal(self.store,self.job,self.config.model_dump(),policy)
+            raise NeedsInput('model_switch','请确认蒸馏模型变更和预计用量费用。')
         self.start()
         self.store.stage_started(self.job,key,input_hash,task)
         output_cap=profile.provider_options.get('max_tokens',4096)
@@ -573,6 +703,12 @@ class PiRuntime:
             if self.config.model_budget.per_request_output_tokens<output_cap:raise NeedsInput('model_budget_exceeded','Requested output exceeds its reservation ceiling')
             if not self.config.learning_optimization:output_cap=self.config.model_budget.per_request_output_tokens
         if task in {'observe_collection','observe_palette','organize_collection'}:output_cap=min(output_cap,profile.provider_options.get('max_tokens',4096))
+        output_reservation=None
+        if (not retry and role=='text' and profile.model_id=='glm-5.3' and uses_frozen_handoff(self.config)
+                and self.config.model_budget and self.config.model_budget.per_request_output_tokens):
+            # The relay has billed reasoning tokens beyond the requested completion cap.
+            # Hold the authorized per-call ceiling without increasing max_tokens on the wire.
+            output_reservation=self.config.model_budget.per_request_output_tokens
         self.send({"type":"start","protocol_version":1,"stage_run_id":key,"task":task,"payload":model_payload,
                    "budget_namespace":uuid4().hex if self.config.model_budget else None,
                    "learning_optimization":bool(self.config.learning_optimization),
@@ -587,7 +723,7 @@ class PiRuntime:
                    "max_tool_calls":self.config.limits.stage_tools,
                    "timeout_seconds":timeout})
         deadline=time.monotonic()+timeout+5
-        denied=None
+        denied=None;last_response=None
         while True:
             self.store.check_cancel(self.job)
             record=self.read(deadline)
@@ -616,8 +752,18 @@ class PiRuntime:
                                 from .learning_optimization import check_stage_budget
                                 estimate=record.get('input_estimate')
                                 bounded=min(self.config.model_budget.per_request_input_tokens,estimate+max(4096,(estimate+3)//4))
-                                check_stage_budget(self.store,self.job,self.config,task,key,bounded,record.get('output_cap'),attempt=attempt)
-                            ledger.reserve(self.job,call,key,profile.model_id,record.get('input_estimate'),record.get('output_cap'),self.config.model_budget,self.config.limits,context_mode=bool(self.config.learning_optimization) or bool(execution_policy) or compact or task in {'observe_collection','observe_palette','organize_collection'})
+                                try:
+                                    check_stage_budget(self.store,self.job,self.config,task,key,bounded,output_reservation or record.get('output_cap'),attempt=attempt,model=profile.model_id)
+                                except NeedsInput as error:
+                                    if retry:raise NeedsInput('model_call_overrun',str(error)) from error
+                                    raise
+                            try:
+                                ledger.reserve(self.job,call,key,profile.model_id,record.get('input_estimate'),record.get('output_cap'),self.config.model_budget,self.config.limits,
+                                                                    output_reservation=output_reservation,context_mode=bool(self.config.learning_optimization) or bool(execution_policy) or compact or task in {'observe_collection','observe_palette','organize_collection'})
+                            except NeedsInput as error:
+                                if retry and error.reason=='model_budget_exceeded':
+                                    raise NeedsInput('model_call_overrun',str(error)) from error
+                                raise
                             from .model_audit import annotate
                             from .learning_optimization import category as budget_category
                             resolutions=[]
@@ -656,16 +802,26 @@ class PiRuntime:
             elif kind=="event":
                 event=record["event"]
                 if event['type']=='message_end' and event.get('message',{}).get('role')=='assistant' and event.get('model_call_id'):
-                    self.store.put(self.job,'provider_responses',event['model_call_id'],{
+                    last_response={
                         'stage':key,'model':profile.model_id,'stop_reason':event['message'].get('stopReason'),
                         'diagnostics':event['message'].get('relay_diagnostics'),
-                        'text':'\n'.join(part['text'] for part in event['message'].get('content',[]) if part.get('type')=='text')})
+                        'text':'\n'.join(part['text'] for part in event['message'].get('content',[]) if part.get('type')=='text')}
+                    self.store.put(self.job,'provider_responses',event['model_call_id'],last_response)
                     from .model_audit import annotate
+                    code=event['message'].get('errorMessage')
+                    provider_error={'provider_error_code':code} if isinstance(code,str) and re.fullmatch(r'relay_[a-z0-9_]{1,64}',code) else {}
                     annotate(self.store,self.job,event['model_call_id'],finish_reason=event['message'].get('stopReason'),
-                        latency_ms=round((time.monotonic()-(deadline-timeout-5))*1000))
+                        latency_ms=round((time.monotonic()-(deadline-timeout-5))*1000),**provider_error)
                 receipt=event.get("message",{}).get("relay_usage") if event["type"]=="message_end" else None
                 if self.config.model_budget and event['type']=='message_end' and event.get('message',{}).get('role')=='assistant' and event.get('model_call_id'):
-                    ledger.settle(self.job,event['model_call_id'],receipt or {})
+                    try:
+                        ledger.settle(self.job,event['model_call_id'],receipt or {})
+                    except NeedsInput as error:
+                        if not automatic_retry or error.reason!='model_budget_exceeded':raise
+                        from .model_recovery import output_retry
+                        output_retry(self.store,self.job,key,input_hash,self.config,event['model_call_id'])
+                        self.close()
+                        return self._run(key,task,payload,validation_feedback,execution_policy=execution_policy)
                     if self.config.learning_optimization:
                         from .learning_forecast import check_burn
                         from .learning_optimization import category as budget_category
@@ -689,6 +845,12 @@ class PiRuntime:
                         for row in self.store.db.execute('SELECT id FROM model_calls WHERE job=? AND stage=?',(self.job,key)):
                             from .model_audit import annotate
                             annotate(self.store,self.job,row['id'],error_class='L3',validation_result=error)
+                        if frozen_learning and not retry and output_truncated(last_response):
+                            return self._run(key,task,payload,validation_feedback,execution_policy=execution_policy)
+                        if task.startswith('visual_') and output_truncated(last_response):
+                            if compact_visual_retry:raise NeedsInput('model_output_truncated','紧凑重试仍达到输出上限')
+                            return self._run(key,task,payload,validation_feedback,execution_policy=execution_policy)
+                    if retry:raise NeedsInput('model_call_overrun','自动重试未成功：'+error)
                     if error in {'stage_empty_response','stage_invalid_json'} and task in {'synthesize','author','refine_style'} and model_payload.get('compilation_contract') and validation_feedback is None:
                         feedback={'error':error+'; return a concise complete JSON object, not reasoning or commentary','previous_result':None}
                         self.store.put(self.job,'model_validation_feedback',key,{'input_hash':input_hash,'status':'pending','feedback':feedback})
@@ -708,23 +870,22 @@ class PiRuntime:
                         record['result']=repaired
                     result=self.validate_result(task,record['result'],validation_payload)
                 except (AgentError,ValueError) as error:
+                    if retry:raise NeedsInput('model_call_overrun','自动重试未通过输出校验：'+str(error)[:500]) from error
                     for call_row in self.store.db.execute('SELECT id FROM model_calls WHERE job=? AND stage=?',(self.job,key)):
                         from .model_audit import annotate
                         annotate(self.store,self.job,call_row['id'],validation_result='failed',error_class='L2',validation_error=str(error)[:1000])
                     # One bounded correction with explicit validator feedback. The
                     # original result and bill remain; all new calls need grants.
                     quality=task=='evaluate_style' or task=='evaluate' and bool(payload.get('quality_contract'))
-                    if task not in {'observe','observe_collection','observe_palette','organize_collection','initialize','revise','synthesize','refine_style','patch_style','plan','plan_set','evaluate_set'} and not (task=='author' and model_payload.get('compilation_contract')) and not quality or (task=='observe' and not self.config.learning_images):raise
+                    if task not in {'observe','observe_collection','observe_palette','organize_collection','initialize','compare','revise','synthesize','refine_style','patch_style','plan','plan_set','evaluate_set'} and not (task=='author' and model_payload.get('compilation_contract')) and not quality or (task=='observe' and not self.config.learning_images):raise
                     feedback={'error':str(error)[:1000],'previous_result':record['result']}
                     self.store.put(self.job,'model_validation_feedback',key,{'input_hash':input_hash,'status':'pending','feedback':feedback})
                     if validation_feedback is not None:
+                        if isinstance(error,NeedsInput) and error.reason=='learning_incomplete':raise
                         if quality:raise NeedsInput('quality_evidence','Quality evidence is invalid after one bounded correction; inspect the saved image and receipts') from error
                         raise
                     self.store.event(self.job,key,'model_validation_retry',{'error':str(error)[:1000]})
                     return self._run(key,task,payload,feedback,execution_policy=execution_policy)
-                if task=='compare':
-                    from .validation import validate_comparison
-                    result=validate_comparison(result,{'id':payload['observation']['product_id']},payload['style'])
                 if result["is_mock"] != (self.config.execution=="mock"):
                     raise AgentError("Model result provenance mismatch")
                 if task=="generate":
@@ -756,3 +917,4 @@ class PiRuntime:
             self.selector.close()
             self.stderr.close()
             self.process=None
+            self.buffer=b""

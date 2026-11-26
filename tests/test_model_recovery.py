@@ -172,6 +172,67 @@ export function createStream(args){return relay(args,async(_url,opts)=>{
     finally:a.close()
 
 
+def test_frozen_text_replacement_keeps_completed_stages_and_unknown_reservation(tmp_path,monkeypatch):
+    from test_production_learning import optimization
+    from visual_style_agent.frozen_platform import FROZEN_ADAPTER
+    from visual_style_agent.model_recovery import configure_text_replacement,confirm_model_switch
+
+    monkeypatch.setenv('VSA_RELAY_LIVE_ENABLED','1');monkeypatch.setenv('VSA_RELAY_API_KEY','OFFLINE_FIXTURE')
+    provider=tmp_path/'transport.mjs'
+    provider.write_text('import {createStream as relay} from '+json.dumps((PROJECT/'services/pi-runner/providers/relay-chat.mjs').as_uri())+';'+'''
+export function createStream(args){return relay(args,async(_url,options)=>{
+    const body=JSON.parse(options.body);
+    if(body.messages.some(m=>Array.isArray(m.content)&&m.content.some(p=>p.type==='image_url')))throw Error('Text model got an image');
+    const message={role:'assistant',content:JSON.stringify({product_id:'ref',reason:body.model,is_mock:false})};
+    const usage={prompt_tokens:30,completion_tokens:10,total_tokens:40};
+    if(body.model==='glm-5.3')return Response.json({model:body.model,choices:[{index:0,finish_reason:'stop',message}],usage});
+    if(body.model!=='qwen3.5-omni-plus'||!body.stream||body.reasoning_effort)throw Error('Wrong fallback profile');
+    const row={model:body.model,choices:[{index:0,finish_reason:'stop',delta:message}],usage};
+    return new Response('data: '+JSON.stringify(row)+'\\n\\ndata: [DONE]\\n\\n',{headers:{'content-type':'text/event-stream'}});
+});}
+''')
+    seed='https://detail.tmall.com/item.htm?id=100'
+    products=[{'id':i,'source_url':url,'brand':'Test','category':'coat','series':'test','asset':str(tmp_path/(i+'.png')),
+               'sha256':i,'is_mock':False} for i,url in [('seed',seed),('ref','https://detail.tmall.com/item.htm?id=101')]]
+    manifest=tmp_path/'reference-set.json';manifest.write_text(json.dumps({'status':'collected','products':products}))
+    text=ModelProfile(model_id='glm-5.3',provider_module=str(provider),model_location='local')
+    vision=text.model_copy(update={'model_id':'qwen3.5-omni-plus'})
+    rates={'input_per_million':'1','output_per_million':'2'}
+    budget=policy(prices={text.model_id:rates,vision.model_id:rates})
+    config=AgentConfig(execution='custom',learning_only=True,image_adapter='disabled',limits=Limits(image_calls=0),
+        platform_adapter=FROZEN_ADAPTER,platform_options={'reference_manifest':str(manifest)},
+        text_model=text,vision_model=vision,model_budget=budget,learning_optimization=optimization())
+    agent=Agent(tmp_path/'data',PROJECT);job=agent.create(config,seed=seed)
+    runtime=PiRuntime(agent.store,job,config,PROJECT,Tools(agent.store,job,config))
+    payload={'candidates':[{'id':'ref'}]};ledger=ModelLedger(agent.store)
+    try:
+        original=agent.store.job(job)['config']
+        assert runtime.run('completed','choose',payload)['reason']==text.model_id
+        ledger.reserve(job,'unresolved','incomplete',text.model_id,100,1024,budget,config.limits,context_mode=True)
+        with pytest.raises(NeedsInput):ledger.settle(job,'unresolved',{})
+        agent.store.stage_started(job,'incomplete','legacy-input','choose')
+        agent.store.status(job,'waiting_input','model_budget_unknown')
+        proposal=configure_text_replacement(agent.store,job,'Use the already priced Qwen model for unfinished text work')
+        ledger.allow_unknown(job,'unresolved','Continue with the old hold retained')
+        before=ledger.total_tokens(job)
+        assert runtime.run('completed','choose',payload)['reason']==text.model_id
+        with pytest.raises(NeedsInput) as pending:
+            runtime.run('incomplete','choose',payload)
+        assert pending.value.reason=='model_switch'
+        assert agent.store.job(job)['reason']=='model_switch'
+        assert len(ledger.snapshot(job)['calls'])==2
+        with agent.store.transaction():
+            confirm_model_switch(agent.store,job,proposal['hash'])
+        assert runtime.run('incomplete','choose',payload)['reason']==vision.model_id
+        assert runtime.run('incomplete','choose',payload)['reason']==vision.model_id
+        assert agent.store.job(job)['config']==original
+        assert ledger.total_tokens(job)['reserved']==before['reserved']
+        assert [(c['stage'],c['model'],c['status']) for c in ledger.snapshot(job)['calls']]==[
+            ('completed',text.model_id,'settled'),('incomplete',text.model_id,'unknown'),
+            ('incomplete-text-replacement-v1',vision.model_id,'settled')]
+    finally:runtime.close();agent.close()
+
+
 @pytest.mark.parametrize('tamper',[None,'payload','response'])
 def test_paid_output_overrun_recovers_exact_response_without_rebilling(tmp_path,monkeypatch,tamper):
     from visual_style_agent.model_recovery import acknowledge_output_overrun
@@ -212,6 +273,67 @@ export function createStream(args){return relay(args,async()=>new Response(JSON.
                 assert rows[1]['reservation']['reserved']['output_tokens']==1000 and rows[1]['status']=='settled'
         finally:runtime.close()
     finally:a.close()
+
+
+@pytest.mark.parametrize('truncated',[False,True])
+def test_frozen_handoff_reserves_reasoning_headroom_without_raising_the_wire_limit(tmp_path,monkeypatch,truncated):
+    from test_production_learning import optimization
+    from visual_style_agent.frozen_platform import FROZEN_ADAPTER
+    from visual_style_agent.storage import file_hash,write_json
+
+    monkeypatch.setenv('VSA_RELAY_LIVE_ENABLED','1');monkeypatch.setenv('VSA_RELAY_API_KEY','OFFLINE_FIXTURE')
+    provider=tmp_path/'transport.mjs'
+    provider.write_text('import {createStream as relay} from '+json.dumps((PROJECT/'services/pi-runner/providers/relay-chat.mjs').as_uri())+';'
+        +'const truncate='+json.dumps(truncated)+';'+'''
+export function createStream(args) {return relay(args,async(_url,options)=>{
+    const body=JSON.parse(options.body);
+    if (truncate && body.max_tokens===4096) return Response.json({model:body.model,
+      choices:[{index:0,finish_reason:'length',message:{role:'assistant',content:' '}}],
+      usage:{prompt_tokens:100,completion_tokens:4096,total_tokens:4196}});
+    if(body.max_tokens!==(truncate?20000:4096))throw Error('Provider output cap changed unexpectedly');
+    const result={is_mock:false,validation_status:'unvalidated',support_products:['seed'],
+      missing_dimensions:['product','lighting','detail','outfit'],missing_layers:['category','task_recipe'],
+      rules:[{id:'layout',layer:'brand_visual',dimension:'layout',instruction:'Keep the observed spacing',
+        evidence:['seed'],type:'visual_style',scope:'product_specific'}]};
+    if(body.stream!==truncate)throw Error('Only the retry should stream');
+    const message={role:'assistant',content:JSON.stringify(result)};
+    const usage={prompt_tokens:100,completion_tokens:8619,total_tokens:8719};
+    if(truncate) {
+      if(body.stream_options?.include_usage!==true)throw Error('The stream must include the usage receipt');
+      const row={model:body.model,choices:[{index:0,finish_reason:'stop',delta:message}],usage};
+      return new Response('data: '+JSON.stringify(row)+'\\n\\ndata: [DONE]\\n\\n',{headers:{'content-type':'text/event-stream'}});
+    }
+    return Response.json({model:body.model,choices:[{index:0,finish_reason:'stop',message}],usage});
+});}
+''')
+    seed='https://detail.tmall.com/item.htm?id=100'
+    products=[{'id':ident,'source_url':url,'brand':'Test','category':'coat','series':'test',
+               'asset':str(tmp_path/(ident+'.png')),'sha256':ident,'is_mock':False}
+              for ident,url in [('seed',seed),('reference','https://detail.tmall.com/item.htm?id=101')]]
+    manifest=tmp_path/'reference-set.json';write_json(manifest,{'status':'collected','products':products})
+    profile=ModelProfile(model_id='glm-5.3',provider_module=str(provider),model_location='local')
+    budget=policy(per_request_output_tokens=20000)
+    budget.prices[profile.model_id]=budget.prices['mock-style-v1']
+    config=AgentConfig(execution='custom',learning_only=True,image_adapter='disabled',limits=Limits(image_calls=0),
+        platform_adapter=FROZEN_ADAPTER,platform_options={'reference_manifest':str(manifest),'reference_manifest_sha256':file_hash(manifest)},
+        text_model=profile,vision_model=profile.model_copy(update={'model_id':'unused-vision'}),
+        model_budget=budget,learning_optimization=optimization())
+    agent=Agent(tmp_path/'data',PROJECT)
+    job=agent.create(config,seed=seed)
+    runtime=PiRuntime(agent.store,job,config,PROJECT,Tools(agent.store,job,config))
+    try:
+        runtime.run('seed-initialize','initialize',{'observation':{'product_id':'seed'}})
+        ledger=ModelLedger(agent.store);calls=ledger.snapshot(job)['calls']
+        assert len(calls)==1+int(truncated) and all(c['status']=='settled' for c in calls)
+        assert ledger.total_tokens(job)['used']==8719+4196*int(truncated)
+        assert [c['reservation']['requested_tokens']['output_tokens'] for c in calls]==([4096,20000] if truncated else [4096])
+        assert all(c['reservation']['reserved']['output_tokens']==20000 for c in calls)
+        audit=[event for event in agent.store.events(job) if event['type']=='model_output_retry']
+        assert len(audit)==int(truncated)
+        before=agent.store.counters(job)
+        runtime.run('seed-initialize','initialize',{'observation':{'product_id':'seed'}})
+        assert agent.store.counters(job)==before
+    finally:runtime.close();agent.close()
 
 
 def test_known_output_overrun_cannot_acknowledge_an_aggregate_breach_or_unknown_bill(legacy):
@@ -290,3 +412,108 @@ def test_style_contract_correction_remains_bounded_and_does_not_approve_missing_
         assert len(validations)==2 and a.store.counters(j)['model_requests']==2
         assert not a.store.db.execute("SELECT 1 FROM stages WHERE job=? AND key='style' AND status='succeeded'",(j,)).fetchone()
     finally:runtime.close();a.close()
+
+
+def test_model_reconcile_cli_settles_only_from_an_explicit_receipt(legacy,tmp_path):
+    from visual_style_agent.cli import main
+    agent,job,ledger,_,_=legacy
+    ledger.allow_unknown(job,'legacy:1','Keep the unknown reservation until the statement arrives')
+    waiver=agent.store.get(job,'model_usage_waivers','legacy:1')
+    counters=agent.store.counters(job)
+    args=['--data-dir',str(agent.root),'model-reconcile',job,'--call','legacy:1']
+    receipt=tmp_path/'receipt.json'
+    receipt.write_text(json.dumps({'prompt_tokens':-1,'completion_tokens':0,'cost':'0','billing_unit':'CNY'}))
+    assert main(args+['--note','Checked statement','--receipt',str(receipt)])==2
+    assert main(args+['--note',' ','--no-charge'])==2
+    assert ledger.snapshot(job)['calls'][0]['status']=='unknown'
+    receipt.write_text(json.dumps({'prompt_tokens':25,'completion_tokens':10,'cost':'0.000025','billing_unit':'CNY','request_id':'supplier-1'}))
+    verified=args+['--note','Matched the request to the provider statement','--receipt',str(receipt)]
+    assert main(verified)==main(verified)==0
+    row=ledger.snapshot(job)['calls'][0]
+    assert row['status']=='settled' and row['receipt']['request_id']=='supplier-1'
+    assert row['continuation']==waiver and agent.store.counters(job)==counters
+    audit=agent.store.records(job,'model_manual_reconciliations')
+    assert len(audit)==1 and audit[0]['receipt']==row['receipt']
+    assert sum(e['type']=='model_usage_manually_reconciled' for e in agent.store.events(job))==1
+
+
+@pytest.mark.parametrize('outcome', ['success','again','unknown','total'])
+def test_frozen_handoff_automatically_retries_only_known_output_overrun(tmp_path,monkeypatch,outcome):
+    from test_production_learning import optimization
+    from visual_style_agent.frozen_platform import FROZEN_ADAPTER
+    from visual_style_agent.storage import file_hash
+
+    monkeypatch.setenv('VSA_RELAY_LIVE_ENABLED','1');monkeypatch.setenv('VSA_RELAY_API_KEY','OFFLINE_FIXTURE')
+    provider=tmp_path/'relay-fixture.mjs'
+    provider.write_text('import {createStream as relay} from '+json.dumps((PROJECT/'services/pi-runner/providers/relay-chat.mjs').as_uri())+';'+"""
+export function createStream(args){return relay(args,async(_url,options)=>{
+    const body=JSON.parse(options.body);
+    const mode=body.model.split('-').at(-1);
+    const first=body.max_tokens===256;
+    if(!first&&body.max_tokens!==600)throw Error('Unexpected retry output limit');
+    const message={role:'assistant',content:JSON.stringify({product_id:'ref',reason:'matched',is_mock:false})};
+    const completion_tokens=first?300:mode==='again'?601:10;
+    const usage={prompt_tokens:40,completion_tokens,total_tokens:40+completion_tokens};
+    return Response.json({model:body.model,choices:[{index:0,finish_reason:'stop',message}],
+      ...(mode==='unknown'?{}:{usage})});
+});}
+""")
+    seed='https://detail.tmall.com/item.htm?id=100'
+    products=[{'id':i,'source_url':url,'brand':'Test','category':'coat','series':'test','asset':str(tmp_path/(i+'.png')),
+               'sha256':i,'is_mock':False} for i,url in [('seed',seed),('ref','https://detail.tmall.com/item.htm?id=101')]]
+    manifest=tmp_path/'reference-set.json';manifest.write_text(json.dumps({'status':'collected','products':products}))
+    profile=ModelProfile(model_id='qwen-fixture-'+outcome,provider_module=str(provider),model_location='local')
+    budget=policy(per_request_input_tokens=8192,per_request_output_tokens=20000,
+                  prices={profile.model_id:{'input_per_million':'1','output_per_million':'2'}})
+    opt=optimization(stages={'choose':{'max_tokens':256}})
+    config=AgentConfig(execution='custom',learning_only=True,image_adapter='disabled',limits=Limits(image_calls=0),
+        total_token_limit=4500 if outcome=='total' else 2_000_000,platform_adapter=FROZEN_ADAPTER,
+        platform_options={'reference_manifest':str(manifest),'reference_manifest_sha256':file_hash(manifest)},
+        text_model=profile,vision_model=profile,model_budget=budget,learning_optimization=opt)
+    agent=Agent(tmp_path/'data',PROJECT);job=agent.create(config,seed=seed)
+    runtime=PiRuntime(agent.store,job,config,PROJECT,Tools(agent.store,job,config))
+    payload={'candidates':[{'id':'ref'}]};ledger=ModelLedger(agent.store)
+    try:
+        if outcome=='success':
+            assert runtime.run('choice','choose',payload)['product_id']=='ref'
+            assert runtime.run('choice','choose',payload)['product_id']=='ref'
+        else:
+            with pytest.raises(NeedsInput) as error:runtime.run('choice','choose',payload)
+            assert error.value.reason==('model_budget_unknown' if outcome=='unknown' else 'model_call_overrun')
+        calls=ledger.snapshot(job)['calls']
+        assert len(calls)==(2 if outcome in {'success','again'} else 1)
+        if outcome in {'success','again'}:
+            retry=agent.store.get(job,'model_output_headroom','choice')
+            assert retry['tokens']==600 and retry['source_call_id']==calls[0]['id']
+            assert calls[0]['status']=='settled' and calls[0]['receipt']['completion_tokens']==300
+        else:
+            assert not agent.store.get(job,'model_output_headroom','choice')
+        assert not ledger.total_tokens(job)['overrun']
+    finally:runtime.close();agent.close()
+
+
+@pytest.mark.parametrize('mode',['estimate','no_charge'])
+def test_explicit_unknown_settlement_is_auditable_without_another_model_request(legacy,mode):
+    from visual_style_agent.model_budget import reconcile_unknown_call,unknown_calls
+
+    a,j,ledger,_,_=legacy
+    calls=unknown_calls(a.store,[j])
+    assert len(calls)==1 and calls[0]['id']=='legacy:1'
+    assert calls[0]['run_id']==j and calls[0]['reserved_input']==900000 and calls[0]['created_at']>0
+    counters=a.store.counters(j)
+    kwargs={'at_reserved':mode=='estimate','no_charge':mode=='no_charge'}
+    record=reconcile_unknown_call(a.store,j,'legacy:1','Reference statement unavailable; user decision',**kwargs)
+    assert record==reconcile_unknown_call(a.store,j,'legacy:1','Reference statement unavailable; user decision',**kwargs)
+    row=ledger.snapshot(j)['calls'][0]
+    assert not unknown_calls(a.store,[j]) and counters==a.store.counters(j)
+    if mode=='estimate':
+        assert record['estimated'] and record['basis']=='reserved'
+        assert row['receipt'] is None and row['status']=='written_off'
+        assert record['amounts']['amount']==calls[0]['reserved_nano']
+        actual={'prompt_tokens':4,'completion_tokens':5,'cost':'0.00002','billing_unit':'CNY'}
+        corrected=reconcile_unknown_call(a.store,j,'legacy:1','Matched a late supplier receipt',actual)
+        assert corrected['status']=='settled'
+        assert ledger.snapshot(j)['calls'][0]['receipt']['cost']=='0.00002'
+    else:
+        assert row['status']=='settled' and row['receipt']['cost']=='0'
+    assert counters==a.store.counters(j)

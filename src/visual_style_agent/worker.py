@@ -30,10 +30,17 @@ class Worker:
         items=snapshot["items"]
         if snapshot.get("skill_artifact"):
             artifact=snapshot["skill_artifact"]
+            source_id=snapshot.get('effect_source_run')
+            seed=snapshot.get('effect_seed')
+            if source_id and not seed:seed=agent.store.job(source_id)['request']['seed']
+            if snapshot.get('target_sha256'):
+                if file_hash(Path(snapshot['target']))!=snapshot['target_sha256']:
+                    raise AgentError('Frozen effect target changed')
             agent.create(AgentConfig.model_validate({'collection_design_version':None}|run["config"]),mode=run["mode"],brief=run["brief"],
+                **({'seed':seed} if seed else {}),
                 target=snapshot.get("target"),job_id=run["id"],managed=True,
                 skill_archive=artifact["archive"],skill_hash=artifact["sha256"],
-                request_extra={"queue_run":run["id"],"learning_scope":snapshot["scope"],"batch_inputs":[],**({'budget_parent':snapshot['budget_parent']} if snapshot.get('budget_parent') else {})})
+                request_extra={"queue_run":run["id"],"learning_scope":snapshot["scope"],"batch_inputs":[],**({'effect_source_run':source_id} if source_id else {}),**({'budget_parent':snapshot['budget_parent']} if snapshot.get('budget_parent') else {}),**({'album_generation':snapshot['album_generation']} if snapshot.get('album_generation') else {})})
             return None
         for item in items:
             if item["kind"]=="image" and file_hash(Path(item["value"]))!=item["asset_sha256"]:
@@ -63,9 +70,21 @@ class Worker:
             job_id=run["id"],managed=True,request_extra={"queue_run":run["id"],"learning_scope":snapshot["scope"],"batch_inputs":mapped})
         return None
 
+    def auto_distill(self):
+        """Hand the first completed collection to distillation (one at a time); see collection_handoff."""
+        from .collection_handoff import auto_tick
+        from .links import Ingress
+        store=self.scheduler.store
+        try:self.last_auto=auto_tick(store,Ingress(store),self.scheduler,self.root)
+        except (AgentError,ValueError,OSError) as error:
+            # Never block queued work; the reason stays visible to operators.
+            self.last_auto={'action':'error','error':str(error)[:300]}
+        return self.last_auto
+
     def once(self, *, claimed=None, collection_session=None, workspace_locked=False):
         from .model_maintenance import sweep
         sweep(self.scheduler.store)
+        if claimed is None:self.auto_distill()
         run=claimed if claimed is not None else self.scheduler.claim(self.owner)
         if not run:
             if not self.collection_links:return None
@@ -81,6 +100,8 @@ class Worker:
         if run['owner']!=self.owner:raise LeaseLost('This worker did not claim the run')
         if collection_session is not None and not run['config'].get('collection_only'):
             raise AgentError('Verified browser sessions can only continue collection-only runs')
+        from .notify_desktop import notify_run
+        notify_run(self.scheduler.store,run)
         stop=threading.Event()
         def beat():
             scheduler=Scheduler(self.root,self.scheduler.policy)
@@ -96,7 +117,10 @@ class Worker:
             # Bridge the old standalone CLI's execution lock. Intake remains independent of this lock.
             with single_task_lock(self.root,reentrant=workspace_locked):
                 historical=agent.store.get(run['id'],'collection_recovery','import')
-                if run['config'].get('collection_only'):
+                if run.get('stage_owner'):
+                    from .pipeline_workers import execute
+                    result=execute(agent,run,collection_session)
+                elif run['config'].get('collection_only'):
                     from .collection_recovery import collect_only
                     result=collect_only(agent.store,run,session=collection_session)
                 elif historical:
@@ -115,6 +139,7 @@ class Worker:
                     elif kind=='refine_learning':result=agent.refine_learning(run['id'],**payload)
                     elif kind=='learning_decision':result=agent.decide_learning(run['id'],**payload)
                     elif kind=='image_set_decision':result=agent.decide_image_set(run['id'],**payload)
+                    elif kind=='album_copy':result=agent.run(run['id'],resume=payload,resume_reason='album_copy_review')
                     elif kind=='model_budget':result=agent.run(run['id']) if command.get('applied') else agent.model_budget_action(run['id'],**payload)
                     elif kind=="notify":
                         from .review import deliver
@@ -155,9 +180,7 @@ class Worker:
         finally:
             stop.set();heartbeat.join(timeout=2);agent.close()
         finished=self.scheduler.finish(run["id"],self.owner,run["token"],result)
-        if run['config'].get('production_workflow_version')==2:
-            from .notify_desktop import notify_run
-            notify_run(finished,result.get('waiting'))
+        notify_run(self.scheduler.store,finished,result.get('waiting'),result.get('model_budget'))
         return finished
 
     def drain(self, max_runs: int=100):

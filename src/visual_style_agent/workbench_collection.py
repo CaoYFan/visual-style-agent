@@ -42,12 +42,13 @@ def queued(store):
         or r['check_status']=='pending' and (not r['run_id'] or store.get(r['id'],CONTROL,'check'))]
 
 
-def existing_item(store, url):
+def existing_item(store, url, pipeline=None):
     return store.db.execute(ROWS+''' AND json_extract(i.data,'$.value')=?
+        AND json_extract(b.request,'$.config.platform_options.visual_pipeline') IS ?
         AND i.status IN ('validating','needs_identity','grouped')
         AND (r.status IS NULL OR r.status NOT IN ('failed','cancelled'))
         AND NOT EXISTS (SELECT 1 FROM records WHERE job=i.id AND kind='collection_control' AND key='stop')
-        ORDER BY c.created_at,i.id LIMIT 1''',(url,)).fetchone()
+        ORDER BY c.created_at,i.id LIMIT 1''',(url,pipeline)).fetchone()
 
 
 def queue_position(store, ident):
@@ -217,6 +218,9 @@ def check_one(worker, collection_worker):
             result=verdict(error)
             guard()
             with store.transaction():save_result(store,row,result,None,collection_worker.scheduler)
+        if result['status'] in {'invalid','error'}:
+            from .notify_desktop import notify_links
+            notify_links(store,row['batch_id'],'custom')
         return True,{'item_id':item,**result}
     except (Cancelled,LeaseLost):
         return True,None
@@ -409,8 +413,10 @@ def save_result(store,row,result,session,scheduler):
         scheduler.cancel(run['id'])
         record(store,run['id'],CONTROL,'hidden',{'item':item})
         store.db.execute("UPDATE batch_items SET status='validating',run_id=NULL WHERE id=?",(item,))
+    from .production import TMALL_REFERENCE_COUNT
     submission=json.loads(row['request'])
-    submission['config']['reference_count']=4
+    # 种子 + 同店参考共六款，与生产蒸馏的商品数一致。
+    submission['config']['reference_count']=TMALL_REFERENCE_COUNT
     submission['config']['platform_options'].update(workbench_live=True,account_id=account,discovery_scope='same_store')
     identity=result['identity'] | {'product_id':'tmall:'+result['identity']['product_id']}
     data=BatchItem.model_validate(json.loads(row['data']) | identity).model_dump()

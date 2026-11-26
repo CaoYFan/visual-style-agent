@@ -43,7 +43,7 @@ def production_preflight(config: AgentConfig,environ=None):
             output_cap=config.model_budget.per_request_output_tokens or max(
                 (cap for p in [config.text_model,config.vision_model] if p
                  for cap in [p.provider_options.get('max_tokens',4096)] if type(cap) is int),default=4096)
-            if type(output_cap) is int and output_cap>=config.total_token_limit:
+            if not config.skill_main_only and type(output_cap) is int and output_cap>=config.total_token_limit:
                 missing.append('model_budget.output_reservation_exceeds_total_token_limit')
             for profile in [config.text_model,config.vision_model]:
                 if profile and profile.model_id not in config.model_budget.prices:missing.append('model_budget.prices.'+profile.model_id)
@@ -75,7 +75,13 @@ def production_request(url,config,*,brief='',target=None,product_info=None):
     if target and len(values)>1:raise AgentError('Provide each brand target after its learning review when submitting multiple URLs')
     if not v2 and config.execution=='mock' and any(urlsplit(value).scheme!='mock' for value in values):raise AgentError('Offline production demos require an explicit mock:// link; real URLs require a custom configuration')
     if v2:
-        if config.reference_count not in (5,6):raise AgentError('v2 requires six or seven products including the seed')
+        frozen=config.platform_adapter=='visual_style_agent.frozen_platform:FrozenPlatform'
+        if frozen:
+            # An already collected set fixes the count; it must match the manifest exactly.
+            from .frozen_platform import FrozenPlatform
+            products=len(FrozenPlatform(config.platform_options).products)
+            if config.reference_count!=products-1 or products<5:raise AgentError('Frozen distillation must use every collected product (at least five)')
+        elif config.reference_count not in (5,6):raise AgentError('v2 requires six or seven products including the seed')
         effective=config.model_dump()
         if 'total_token_limit' not in config.model_fields_set:effective['total_token_limit']=2_000_000
         effective.update(learning_only=not target,require_learning_review=not target,controlled_production=False)

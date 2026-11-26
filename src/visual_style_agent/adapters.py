@@ -116,9 +116,10 @@ class MockImageBackend:
 
 class ScopedPlatform:
     """Map submitted identities to a run without changing a real adapter's brand claims."""
-    def __init__(self, base, scope: dict, inputs: list[dict], is_mock: bool):
+    def __init__(self, base, scope: dict, inputs: list[dict], is_mock: bool, *, brand_level=False):
         self.base,self.scope,self.is_mock=base,scope,is_mock
         self.inputs={item["id"]:item for item in inputs}
+        self.brand_level=brand_level
 
     def discover(self, seed: dict):
         provided=[{"id":i["id"],"brand":seed["brand"],"category":seed["category"],"series":self.scope["series"]}
@@ -150,7 +151,8 @@ class ScopedPlatform:
             if product["id"]!=identity:raise AgentError("Adapter returned a different submitted product")
             product=product | {"id":product_id}
             if item and self.is_mock:product["source_url"]=item["value"]
-        if normalized(product["brand"]) not in {normalized(v) for v in self.scope["brand_aliases"]} or normalized(product["category"])!=self.scope["category"]:
+        if (normalized(product["brand"]) not in {normalized(v) for v in self.scope["brand_aliases"]}
+                or (item or not self.brand_level) and normalized(product["category"])!=self.scope["category"]):
             raise ProductUnavailable("Collected product disagrees with the queued brand/category identity")
         return product
 
@@ -160,6 +162,7 @@ class Tools:
         self.store, self.job, self.config = store, job, config
         self.directory = store.root / "jobs" / job
         request=store.job(job)["request"]
+        self.pipeline_owner=request.get('pipeline_owner') or ('collection' if config.collection_only and config.platform_options.get('visual_pipeline')==1 else None)
         scope=request.get("learning_scope")
         platform_options=config.platform_options | {"seed_url":store.job(job)["request"]["seed"],
                                                      "asset_directory":str(self.directory/"assets"),
@@ -173,11 +176,16 @@ class Tools:
             platform_options["discovery_count"]=config.reference_count
             if config.collection_only:platform_options['collection_auth_check']=True
             if request.get('shared_collection_session'):
-                platform_options.update(shared_collection_session=True, collection_guard=lambda: store.check_cancel(job), collection_job=job)
+                platform_options.update(shared_collection_session=True, collection_guard=lambda: store.check_cancel(job), collection_job=job, collection_notice_store=store)
         self.collection_directory=Path(platform_options['asset_directory'])
-        self.platform = load_adapter(config.platform_adapter, platform_options,
-                                     lambda: MockPlatform(self.directory / "assets", platform_options))
-        if scope:self.platform=ScopedPlatform(self.platform,scope,request["batch_inputs"],config.execution=="mock")
+        self.platform = None
+        if self.pipeline_owner not in {'distill','acceptance','generation'} and not (request.get('effect_source_run') and request.get('skill_artifact')):
+            self.platform = load_adapter(config.platform_adapter, platform_options,
+                                         lambda: MockPlatform(self.directory / "assets", platform_options))
+        if scope and self.platform is not None:
+            from .frozen_platform import FROZEN_ADAPTER
+            self.platform=ScopedPlatform(self.platform,scope,request["batch_inputs"],config.execution=="mock",
+                brand_level=config.platform_adapter==FROZEN_ADAPTER and config.platform_options.get('discovery_scope')=='same_store')
         image_options=dict(config.image_options)
         if config.image_adapter in {"visual_style_agent.relay_images:RelayImages","visual_style_agent.yingchu_images:YingchuImages"}:image_options["allow_remote_assets"]=config.allow_remote_assets
         self.images = None if config.learning_only or config.collection_only else load_adapter(config.image_adapter, image_options, MockImageBackend)
@@ -191,6 +199,7 @@ class Tools:
             if file_hash(Path(cached["asset"])) != cached["sha256"]:
                 raise AgentError("Collected asset hash mismatch")
             return cached
+        if self.platform is None:raise AgentError('Effect runs use frozen Skill evidence and cannot collect products')
         result = Product.model_validate(self.platform.collect(product_id)).model_dump()
         if result["id"] != product_id:
             raise AgentError("Platform returned the wrong product identity")
@@ -241,6 +250,9 @@ class Tools:
             return result
 
     def _generate(self, stage: str, payload: dict):
+        if self.pipeline_owner:
+            from .pipeline_workers import authorize
+            authorize(self.store,self.job,self.pipeline_owner,'render')
         if self.config.learning_only:raise AgentError("Image generation is disabled for learning-only runs")
         self.store.check_cancel(self.job)
         self.validate_generation_inputs(payload)

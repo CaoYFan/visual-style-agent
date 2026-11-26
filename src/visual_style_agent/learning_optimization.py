@@ -12,9 +12,11 @@ RETRY_RATE_LIMIT=0.2
 
 
 def category(task,key=''):
-    if task in {'observe_collection','observe_palette','organize_collection'}:return 'collection_analysis'
+    if task in {'visual_load','visual_answer','visual_grade','visual_boundary'}:return 'eval'
+    if task in {'visual_measure','observe_collection','observe_palette','organize_collection'}:return 'collection_analysis'
     if task in {'evaluate','evaluate_style','evaluate_set'}:return 'eval'
     if task=='generate':return 'render'
+    if task=='refine_style' and key.startswith('round-') and '-revise-delta' in key:return 'distill'
     if key.startswith('skill-author-') and key.split('-')[2].isdigit() and int(key.split('-')[2])>1:return 'revise'
     if task in {'refine_style','patch_style'} or key.startswith(('learning-revise','learning-delta','learning-reobserve','learning-add-')):return 'revise'
     return 'distill'
@@ -78,7 +80,7 @@ def call_stage(store,row,meta):
     return category(meta.get('task') or (stage['task'] if stage else ''),row['stage'])
 
 
-def check_stage_budget(store,job,config,task,key,input_tokens,output_tokens,*,attempt=1):
+def check_stage_budget(store,job,config,task,key,input_tokens,output_tokens,*,attempt=1,model=None):
     from .model_budget import nano,price
     policy=config.learning_optimization
     if not policy:return
@@ -90,13 +92,14 @@ def check_stage_budget(store,job,config,task,key,input_tokens,output_tokens,*,at
         items=forecast['stages'][name]['items']
         if not any(item['task']==task for item in items):raise NeedsInput('learning_forecast_input','Task is not included in the frozen whole-stage forecast: '+task)
     profile=config.vision_model if task in {'observe','observe_collection','observe_palette','analyze_target','plan','evaluate','evaluate_style','evaluate_set'} else config.text_model
-    model=profile.model_id if profile else config.model_id
+    model=model or (profile.model_id if profile else config.model_id)
     amount=price(input_tokens,output_tokens,config.model_budget.prices[model]) if config.model_budget else 0
     estimate={'stage':name,'input_tokens':input_tokens,'output_tokens':output_tokens,'amount':amount,'requests':1,
         'basis':'bounded_request_context_plus_stage_max_tokens','policy_sha256':digest(policy.model_dump()),
         'limits':cap.model_dump()}
     store.put(job,'learning_stage_estimates',digest({'key':key,'attempt':attempt}),estimate)
-    if usage['tokens']+input_tokens+output_tokens>cap.tokens or usage['requests']+1>cap.requests or usage['amount']+amount>nano(cap.amount):
+    if (not config.skill_main_only and usage['tokens']+input_tokens+output_tokens>cap.tokens
+            or usage['requests']+1>cap.requests or usage['amount']+amount>nano(cap.amount)):
         raise NeedsInput('stage_budget_exceeded',name+' estimate exceeds its independent budget; an explicit stage grant is required')
     review=store.get(job,'stage_retry_rate_reviews',name)
     if review and attempt==2:grant_known_missing_checks(store,job,task,key)
@@ -195,6 +198,11 @@ def local_repair(task,result,payload):
         if not isinstance(row,dict):continue
         ident=row.get('asset_id')
         if ident not in expected or ident in seen:repairs.append({'asset_id':ident,'action':'drop_unknown_or_duplicate'});continue
+        if (task=='observe_collection' and row.get('product_scope') in ('other_product','non_product')
+                and (row.get('colors') or row.get('is_color_card')) and isinstance(row.get('uncertain'),list)):
+            row['uncertain'].append('模型将画面判为非目标商品，该画面的配色不计入目标商品色卡。')
+            row.update(colors=[],is_color_card=False,arrangement='',multiple_variants=None)
+            repairs.append({'asset_id':ident,'action':'discard_non_target_color_claim'})
         if 'arrangement' not in row and len(row.get('colors',[]))<=1:row['arrangement']='';repairs.append({'asset_id':ident,'action':'default_arrangement'})
         if row.get('role') in {'closeup','close-up','close_up'}:row['role']='detail';repairs.append({'asset_id':ident,'action':'normalize_role'})
         try:frame_schema.model_validate(row)

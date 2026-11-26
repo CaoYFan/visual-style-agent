@@ -18,6 +18,44 @@ from visual_style_agent.tmall_browser import SNAPSHOT_JS,TmallBrowser
 TARGET='https://detail.tmall.com/item.htm?id=100'
 
 
+def test_offline_custom_run_does_not_write_desktop_alert(tmp_path,monkeypatch):
+    monkeypatch.setenv('VSA_DESKTOP_NOTIFY_DIR',str(tmp_path))
+    run={'id':'offline-run','status':'waiting_input','reason':'learning_review','config':{'execution':'custom'}}
+    from visual_style_agent.storage import Store
+    store=Store(tmp_path/'data')
+    monkeypatch.setenv('VSA_DESKTOP_NOTIFY_ENABLED','1')
+    try:notify_desktop.notify_run(store,run)
+    finally:store.close()
+    assert not list(tmp_path.glob("VSA-*.html"))
+
+
+@pytest.mark.parametrize('reason,event',[
+    ('learning_review','learning_review'),('model_budget_unknown','model_budget_unknown'),
+    ('model_output_truncated','model_output_truncated'),('stage_retry_exhausted','stage_retry_exhausted'),
+    ('stage_forecast_exceeded','stage_forecast_exceeded'),('stage_budget_exceeded','stage_budget_exceeded'),
+    ('stage_cost_deviation','stage_cost_deviation'),
+])
+def test_distillation_notice_names_the_actual_wait_reason(monkeypatch,reason,event):
+    alerts=[]
+    monkeypatch.setattr(notify_desktop,'desktop_notice',lambda ident,kind,**kwargs:alerts.append(kind))
+    run={'id':'live-run','status':'waiting_input','reason':reason,'config':{'execution':'custom'}}
+    notify_desktop.notify_run(None,run,None)
+    assert alerts==[event]
+
+
+def test_notice_distinguishes_single_call_from_accumulated_budget(monkeypatch):
+    alerts=[]
+    monkeypatch.setattr(notify_desktop,'desktop_notice',lambda ident,kind,**kwargs:alerts.append(kind))
+    run={'id':'live-run','status':'waiting_input','reason':'model_budget_exceeded','config':{'execution':'custom'}}
+    budget={'total_tokens':{'overrun':False},'accounts':[{'used':6,'reserved':0,'ceiling':10}],
+            'calls':[{'status':'overrun','receipt':{'completion_tokens':6},
+                      'reservation':{'reserved':{'input_tokens':0,'output_tokens':4}}}]}
+    notify_desktop.notify_run(None,run,None,budget)
+    budget['accounts'][0]['ceiling']=5
+    notify_desktop.notify_run(None,run,None,budget)
+    assert alerts==['model_call_overrun','budget_exhausted']
+
+
 @pytest.mark.parametrize('scenario',['recovered','wrong_product','hard_limit','reappears','closed','headless','api_only'])
 def test_m2_manual_verification_is_read_only_and_fails_closed(tmp_path,monkeypatch,scenario):
     clock=[1000];actions=[];guards=[]

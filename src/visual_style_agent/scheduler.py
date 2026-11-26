@@ -21,6 +21,11 @@ class Scheduler:
     def close(self):
         self.store.close()
 
+    def pending_images(self, ident, owner):
+        statuses={'running'} if owner=='generation' else {'running','failed'}
+        return [op for op in self.store.records(ident,'image_operations')
+                if op['status'] in statuses and not op.get('retry_authorized')]
+
     def run(self, ident: str):
         row=self.store.db.execute("SELECT * FROM runs WHERE id=?",(ident,)).fetchone()
         if not row:raise AgentError("Unknown queued run")
@@ -30,6 +35,8 @@ class Scheduler:
         result['config'].setdefault('collection_design_version',None)
         result['config'].setdefault('learning_refinement_version',None)
         result["usage"]=self.store.counters(ident)
+        from .pipeline_workers import stage_owner
+        result['stage_owner']=stage_owner(result)
         return Run.model_validate(result).model_dump()
 
     def tasks(self):
@@ -103,7 +110,7 @@ class Scheduler:
                         job=self.store.db.execute("SELECT * FROM jobs WHERE id=?",(run["id"],)).fetchone()
                         status="queued";reason="worker_recovered"
                         config=json.loads(run["config"])
-                        pending=[op for op in self.store.records(run["id"],"image_operations") if op["status"] in {"running","failed"} and not op.get("retry_authorized")]
+                        pending=self.pending_images(run['id'],json.loads(run['snapshot'] or '{}').get('stage_owner'))
                         if run["status"]=="cancelling" or self.store.get(run["id"],"control","cancel"):
                             status,reason="cancelled","user_cancelled"
                         elif pending and config["execution"]!="mock":
@@ -120,6 +127,9 @@ class Scheduler:
                             status,reason="queued","command_recovered"
                         elif job and job["status"] in {"waiting_input","waiting_confirmation","completed","cancelled","failed"}:
                             status,reason=job["status"],job["reason"]
+                        snapshot=json.loads(run['snapshot'] or '{}')
+                        if (snapshot.get('stage_owner') or config['platform_options'].get('visual_pipeline')==1) and status=='completed':
+                            status,reason='queued','worker_recovered'
                         self.store.db.execute("UPDATE runs SET status=?,reason=?,owner=NULL,lease_until=NULL WHERE id=?",(status,reason,run["id"]))
                         if job and status!="queued":
                             self.store.db.execute("UPDATE jobs SET status=?,reason=? WHERE id=?",(status,reason,run["id"]))
@@ -202,7 +212,7 @@ class Scheduler:
             if status not in {"waiting_input","waiting_confirmation","failed","completed","cancelled"}:
                 status,reason="failed","Workflow returned a nonterminal execution state"
             deferred=reason=="resource_busy"
-            pending=[op for op in self.store.records(ident,"image_operations") if op["status"] in {"running","failed"} and not op.get("retry_authorized")]
+            pending=self.pending_images(ident,run.get('stage_owner'))
             command=None
             if pending and not deferred and run["config"]["execution"]!="mock" and status not in {"cancelled","completed"}:
                 command=poll_command(pending[0])
@@ -244,6 +254,8 @@ class Scheduler:
                 self.store.db.execute("UPDATE runs SET command=? WHERE id=?",(canonical(run["command"]),ident))
             elif command:self.store.db.execute("UPDATE runs SET command=? WHERE id=?",(canonical(command),ident))
             self.store.db.execute("DELETE FROM leases WHERE run_id=? AND owner=? AND token=?",(ident,owner,token))
+            from .pipeline_workers import finish
+            finish(self.store,run,result,status,reason)
         return self.run(ident)
 
     def priority(self, ident: str, value: int):
@@ -401,7 +413,17 @@ class Scheduler:
             elif kind=="resume":
                 if status!="waiting_input":raise AgentError("Only a waiting run can resume")
                 legacy_learning=reason=='learning_review' and run['config'].get('learning_only') and not self.store.get(ident,'waiting','current',{}).get('review_id')
-                if reason not in PLATFORM_ACCOUNT_PAUSES | {"model_error","stage_timeout","pi_process_exit","execution_error","budget_exceeded","platform_budget","platform_timeout","platform_connection"} and not legacy_learning:
+                from .frozen_platform import FROZEN_ADAPTER
+                issues=(self.store.get(ident,'learning_quality','1') or {}).get('issues',[]) if reason=='learning_quality' else []
+                scope_recovery=(run['config'].get('learning_only') and run['config']['platform_adapter']==FROZEN_ADAPTER
+                                and issues and all(issue['error']=='single_product_general' for issue in issues))
+                proposal=self.store.get(ident,'model_switch','current') if reason=='model_switch' else None
+                approved_switch=proposal and self.store.get(ident,'model_switch_confirmations',proposal['hash'])
+                waiting=self.store.get(ident,'waiting','current',{})
+                before_submission=(reason in {'provider_disabled','authorization'} and
+                    (waiting.get('message') or '').startswith(('relay_live_disabled:', 'relay_key_missing:')))
+                album_quality=reason=='quality_evidence' and bool(run['snapshot'].get('album_generation'))
+                if reason not in PLATFORM_ACCOUNT_PAUSES | {"model_error","stage_timeout","pi_process_exit","execution_error","budget_exceeded","platform_budget","platform_timeout","platform_connection"} and not (legacy_learning or scope_recovery or approved_switch or before_submission or album_quality):
                     raise AgentError("Supply the required input, references or reconciliation before resuming")
                 if reason=="budget_exceeded":
                     config=AgentConfig.model_validate(run["config"])
@@ -413,7 +435,7 @@ class Scheduler:
                         if stage and stage[0]=="succeeded":continue
                         ceiling=config.limits.stage_requests if counter["kind"].endswith(":model_requests") else config.limits.stage_tools
                         if counter["used"]>=ceiling:raise AgentError("Increase the exhausted stage budget before resuming")
-                    for scope,key in (("batch",run["batch_id"]),("task",run["task_id"])):
+                    for scope,key in self.store.queue_budget_scopes(ident):
                         if any(b["used"]>=b["limit"] for b in self.budget(scope,key).values()):
                             raise AgentError("Increase the aggregate budget before resuming")
             elif kind=="references" and reason!="needs_evidence":raise AgentError("Run is not awaiting references")
@@ -427,6 +449,11 @@ class Scheduler:
             elif kind=='image_set_decision':
                 from .image_sets import validate_review_decision
                 validate_review_decision(self.store,ident,payload['review_id'],payload['decision'])
+            elif kind=='album_copy':
+                from .skill_layers import confirm_detected_copy
+                preview=self.store.get(ident,'album_copy_review','current')
+                if reason!='album_copy_review' or not preview:raise AgentError('该任务当前没有待核对的识别文案。')
+                confirm_detected_copy(preview,payload)
             elif kind=='model_budget' and reason not in {'model_budget_unknown','model_budget_exceeded'} and not cancelled_model_reconcile:raise AgentError('Run is not awaiting model budget reconciliation')
             elif kind=="reconcile" and reason not in {"uncertain_external","image_pending","image_timeout","image_auth","image_failed","provider_disabled"} and status!="cancelled":raise AgentError("Run is not awaiting reconciliation")
             elif kind not in {"input","references","budget","decision","reconcile","notify",'learning_decision','model_budget','refine_learning'}:raise AgentError("Unknown queue action")
@@ -445,8 +472,14 @@ class Scheduler:
             if kind=='model_budget':
                 from .domain import CostLimits
                 from .relay import validated_usage
-                if set(payload)-{'scope','limits','call_id','receipt'}:raise AgentError('Unknown model budget action fields')
-                if payload.get('scope') is not None:
+                if 'allow_unknown_call' in payload:
+                    call=payload['allow_unknown_call'];note=payload.get('note')
+                    if (set(payload)!={'allow_unknown_call','note'} or reason!='model_budget_unknown'
+                            or not isinstance(call,str) or not isinstance(note,str) or not note.strip() or len(note)>1000
+                            or not self.store.db.execute("SELECT 1 FROM model_calls WHERE job=? AND id=? AND status='unknown'",(ident,call)).fetchone()):
+                        raise AgentError('Supply the unknown call identity and explicit continuation reason')
+                elif set(payload)-{'scope','limits','call_id','receipt'}:raise AgentError('Unknown model budget action fields')
+                elif payload.get('scope') is not None:
                     if payload.get('scope') not in {'run','task','batch'} or payload.get('call_id') is not None or payload.get('receipt') is not None:raise AgentError('Supply exactly one model budget action')
                     CostLimits.model_validate(payload.get('limits'))
                 else:

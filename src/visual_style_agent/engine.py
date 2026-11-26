@@ -191,7 +191,9 @@ class Agent:
         return str(dest)
 
     def _graph(self, job: str, checkpoint, crash_after_round: int | None, hard_crash: bool=False):
-        frozen_config=self.store.job(job)["config"]
+        frozen_job=self.store.job(job)
+        frozen_config=frozen_job['config']
+        album_generation=frozen_job['request'].get('album_generation')
         config=AgentConfig.model_validate({'collection_design_version':None,'learning_refinement_version':None}|frozen_config)
         tools=Tools(self.store,job,config)
         pi=PiRuntime(self.store,job,config,self.project,tools)
@@ -201,9 +203,8 @@ class Agent:
             return pi.run(key,task,payload)
 
         def in_reference_scope(product,origin):
-            store_scope=(config.collect_full_reference_set and config.platform_adapter=='visual_style_agent.tmall:TmallPlatform'
-                and config.platform_options.get('discovery_scope')=='same_store')
-            return product['brand']==origin['brand'] and (store_scope or product['category']==origin['category'])
+            # The learned style is brand-level; mixing categories is intended so no single category dominates.
+            return product['brand']==origin['brand']
 
         def collect_set(s):
             if config.platform_adapter!='visual_style_agent.tmall:TmallPlatform' or not hasattr(tools.platform,'collect_reference_set'):
@@ -268,11 +269,23 @@ class Agent:
                         "skill_revision":loaded["revision"],"source_evidence":loaded["learning_evidence"]}
 
         def reference(s):
+            from .frozen_platform import uses_frozen_handoff
             index=s["round"]+1
+            replacement=self.store.get(job,'model_text_replacement','current')
+            if replacement:
+                committed=self.store.db.execute('SELECT data FROM rounds WHERE job=? AND idx=?',(job,index)).fetchone()
+                if committed:
+                    record=json.loads(committed[0]);product=tools.collect(record['product_id'])
+                    if record['input_style_hash']!=digest(s['style']) or not in_reference_scope(product,s['products'][0]):
+                        raise AgentError('Committed reference round differs from its frozen input')
+                    products=s['products']+[product]
+                    return s|{'products':products,'style':validate_style(record['output_style'],products),'round':index}
             plan=self.store.get(job,"round_plans",str(index))
             if not plan:
                 self.store.check_cancel(job)
-                all_candidates=(self.store.records(job,"supplied_candidates")+tools.platform.discover(s["products"][0]))[:config.candidate_limit]
+                frozen=uses_frozen_handoff(config) or bool(replacement)
+                discovered=tools.platform.discover(s["products"][0])
+                all_candidates=discovered if frozen else (self.store.records(job,"supplied_candidates")+discovered)[:config.candidate_limit]
                 used={p["id"] for p in s["products"]}
                 excluded={r["id"] for r in self.store.records(job,"unavailable")}
                 candidates=[];seen=set();rejections=[]
@@ -285,15 +298,19 @@ class Agent:
                     if not in_reference_scope(candidate,origin):
                         rejections.append({"id":ident,"reason":"brand_or_category_mismatch"});continue
                     candidates.append(candidate)
-                candidates.sort(key=lambda p:p.get("series")!=origin.get("series"))
+                if not frozen:candidates.sort(key=lambda p:p.get("series")!=origin.get("series"))
                 revision=self.store.get(job,"reference_refresh",str(index),{}).get("revision",0)
                 plan={"candidates":candidates,"rejections":rejections,"revision":revision}
+                if frozen:plan['selection']='frozen_order'
                 self.store.put(job,"round_plans",str(index),plan)
             candidates=list(plan["candidates"])
             attempt=0
             while candidates:
                 suffix=f"-revision-{plan['revision']}" if plan.get("revision") else ""
-                choice=model(f"round-{index}-choose-{attempt}{suffix}","choose",{"candidates":candidates})
+                if plan.get('selection')=='frozen_order':
+                    choice={'product_id':candidates[0]['id'],'reason':'Follow the frozen collection order',
+                            'is_mock':config.execution=='mock'}
+                else:choice=model(f"round-{index}-choose-{attempt}{suffix}","choose",{"candidates":candidates})
                 candidate=next((p for p in candidates if p["id"]==choice["product_id"]),None)
                 if not candidate:
                     raise AgentError("Model selected a product outside allowed candidates")
@@ -315,8 +332,29 @@ class Agent:
                 analyze_collection(self.store,job,product,model,version=config.collection_design_version)
             observation=validate_observation(model(f"round-{index}-observe","observe",{"product":product}),product,self.store.get(job,'visual_inputs',product['id']))
             comparison=validate_comparison(model(f"round-{index}-compare","compare",{"style":s["style"],"observation":observation}),product,s["style"])
-            style=model(f"round-{index}-revise","revise",{"style":s["style"],"comparison":comparison,"observation":observation})
             products=s["products"]+[product]
+            revise_key=f"round-{index}-revise"
+            prior=self.store.db.execute("SELECT status FROM stages WHERE job=? AND key=?",(job,revise_key)).fetchone()
+            delta_version=config.platform_options.get('reference_rule_delta')
+            if (replacement or delta_version==1) and not (prior and prior['status']=='succeeded'):
+                from .learning_compilation import compact_frame
+                from .learning_refinement import apply_reference_delta
+                current={k:v for k,v in observation.items() if k!='presentation'}
+                current['presentation']=[compact_frame(f) for f in observation.get('presentation',[])]
+                deletion_policy=('保留前面各商品的规则，remove_rules 返回空数组。修改须保留旧证据并引用当前商品。'
+                    if delta_version==1 else '仅在本轮证据明确推翻规则时删除，删除理由和修改的证据须指向实际商品。')
+                delta=model(revise_key+'-delta','refine_style',{'style':s['style'],
+                    'observations':[{'product_id':p['id']} for p in s['products']]+[current],
+                    'comparison':comparison,'compilation_contract':{'version':1,'purpose':'round_style_delta',
+                    'instruction':'只返回 StyleDelta。依据本轮商品可见证据，最多给出三条真正新增或需要实质改写的规则。'
+                    '其余既有规则保持不变，纯证据追加由 Python 完成。没有新规则可返回空数组。'
+                    +deletion_policy+
+                    '同店素材可跨品类，只提炼画面组织、光影、人物或排版。已采颜色、SKU 和规格不能推出其他款同色同材质。'}})
+                style,changes=apply_reference_delta(s['style'],delta,products,comparison)
+                self.store.put(job,'reference_delta_applications',revise_key,
+                    {'delta_sha256':digest(delta),'style_sha256':digest(style),'changes':changes})
+            else:
+                style=model(revise_key,"revise",{"style":s["style"],"comparison":comparison,"observation":observation})
             style=validate_style(style,products)
             for rule in style["rules"]:
                 if rule["id"] in comparison["supported"] and product["id"] not in rule["evidence"]:
@@ -489,16 +527,45 @@ class Agent:
             target_asset={"path":s["target"],"sha256":file_hash(Path(s["target"]))} if s.get("target") else None
             geometry_request=({'geometry_request':'In facts, describe the visible target garment bounding box as a clearly labeled visual estimate in normalized image coordinates (x,y,width,height), excluding hands, shoes and background. This is image framing, not physical sizing. Keep uncertainty explicit. Later set planning adapts upper-body reference layouts to the target lower-body garment.'} if config.image_set_version else {})
             analysis=model(f"generation-{s['review_revision']}-target","analyze_target",
-                           {"target_asset":target_asset,"mode":s["mode"],"brief":s["brief"],**geometry_request})
+                           {"target_asset":target_asset,"mode":s["mode"],"brief":s["brief"],**geometry_request,
+                            **({'read_visible_selling_points':True} if album_generation and album_generation['overlays']['use_detected'] else {})})
             return s | {"target_asset":target_asset,"target_analysis":analysis}
 
         def set_plan(s):
-            from .image_sets import create_plan
+            from .image_sets import create_main_plan, create_plan
             loaded=load_skill(s['artifact'],tools.directory/'loaded'/s['artifact']['sha256'])
             from PIL import Image
             with Image.open(s['target_asset']['path']) as target_image:target_size=list(target_image.size)
-            plan=create_plan(self.store,job,loaded,model,s['target_analysis'],s['brief'],target_geometry={'image_size':target_size},canvas={'width':config.width,'height':config.height})
-            return s|{'image_set_plan':plan,'image_set_index':0}
+            if album_generation:
+                from .skill_albums import album_plan
+                from .skill_layers import confirm_detected_copy,detected_copy
+                request=album_generation
+                analysis=s['target_analysis']
+                manual=request['overlays']['selling_points']
+                detected=[point for point in detected_copy(analysis.get('visible_selling_points',[]),s['target_asset']['sha256'])
+                          if point['text'] not in manual] if request['overlays']['use_detected'] else []
+                if detected and request['overlays'].get('review_detected'):
+                    preview={'points':detected,'source_sha256':s['target_asset']['sha256'],'album_sha256':request['album_sha256']}
+                    preview=preview|{'hash':digest(preview)}
+                    self.store.put(job,'album_copy_review','current',preview)
+                    decision=interrupt({'reason':'album_copy_review','hash':preview['hash'],'message':'请核对识别到的商品卖点。'})
+                    kept,edited=confirm_detected_copy(preview,decision)
+                    analysis=analysis|{'visible_selling_points':kept}
+                    request=request|{'overlays':request['overlays']|{'selling_points':manual+edited}}
+                plan=album_plan(self.store,job,loaded,model,s['target_asset'],analysis,s['brief'],
+                                target_size,(config.width,config.height),request,tools.directory/'loaded'/s['artifact']['sha256'])
+                return s|{'image_set_plan':plan,'image_set_index':0,'image_set_batch':None}
+            if config.skill_main_only:
+                plan=create_main_plan(self.store,job,loaded,model,s['target_asset'],s['target_analysis'],s['brief'],target_size,(config.width,config.height))
+                return s|{'image_set_plan':plan,'image_set_index':0,'image_set_batch':None}
+            batch=None
+            if config.image_set_batches:
+                from .image_sets import plan_batches
+                # Albums without a separate main-image run keep the single whole-set review.
+                if plan_batches(loaded):batch=s.get('image_set_batch') or config.image_set_batches[0]
+            plan=create_plan(self.store,job,loaded,model,s['target_analysis'],s['brief'],target_geometry={'image_size':target_size},canvas={'width':config.width,'height':config.height},batch=batch)
+            start=len(s['image_set_plan']['slots']) if batch and s.get('image_set_plan') else 0
+            return s|{'image_set_plan':plan,'image_set_index':start,'image_set_batch':batch}
 
         def set_select(s):
             slot=s['image_set_plan']['slots'][s['image_set_index']]
@@ -553,9 +620,41 @@ class Agent:
             return s|{'decision':decision,'set_redo':decision['slots'],'set_feedback':decision.get('feedback',''),
                 'review_revision':s['review_revision']+1,'image_set_index':0}
 
+        def batch_review(s):
+            # Stop after a non-final album batch; the next batch is planned only after the user continues.
+            from .image_sets import BATCHES,BATCH_LABELS,BATCH_REVIEW,create_set_review,commit_set_review,export_set,plan_batches
+            from .codex_skill import accept_store_skill,export_store_skill
+            from .image_sets import register_sources
+            skill=export_store_skill(self.store,job,s['artifact'])
+            loaded=load_skill(s['artifact'],tools.directory/'loaded'/s['artifact']['sha256'])
+            batches=plan_batches(loaded)
+            register_sources(self.store,job,loaded,tools.directory/'loaded'/s['artifact']['sha256'])
+            name=s['image_set_batch'];following=BATCHES[BATCHES.index(name)+1]
+            # Frozen in the immutable review; live usage and the forecast are read at decision time.
+            info={'name':name,'label':BATCH_LABELS[name],'next':following,'next_label':BATCH_LABELS[following],
+                  'occurrences':len(batches[name]),'next_occurrences':len(batches[following])}
+            row=create_set_review(self.store,job,s['set_report'],s['review_revision'],s['artifact']['sha256'],skill,batch=info)
+            decision=interrupt({'reason':BATCH_REVIEW,'review_id':row['id'],'hash':row['hash'],'batch':name,
+                'message':BATCH_LABELS[name]+'已生成，等待确认是否继续'})
+            if not isinstance(decision,dict) or decision.get('_image_set_review')!=row['id']:
+                raise NeedsInput(BATCH_REVIEW,'Use the image-set decision endpoint with the current batch review hash')
+            decision={k:v for k,v in decision.items() if k!='_image_set_review'}
+            commit_set_review(self.store,job,row,decision)
+            if decision['action']=='continue':return s|{'decision':decision,'set_redo':{},'image_set_batch':following}
+            if decision['action']=='approve':
+                accept_store_skill(self.store,job,skill)
+                export_set(self.store,job)
+            if decision['action']!='changes':return s|{'decision':decision,'set_redo':{}}
+            if s['review_revision']>config.max_redo_rounds:return s|{'decision':decision,'set_redo':{},'redo_limit_reached':True}
+            return s|{'decision':decision,'set_redo':decision['slots'],'set_feedback':decision.get('feedback',''),
+                'review_revision':s['review_revision']+1,'image_set_index':0}
+
         def generate(s):
             # Fresh load and fresh pi stage context: never pass learning state into generation.
             loaded=load_skill(s["artifact"],tools.directory/"loaded"/s["artifact"]["sha256"])
+            if album_generation:
+                from .skill_albums import album_skill
+                loaded=album_skill(loaded)
             prefix=f"generation-{s['review_revision']}-attempt-{s['attempt']}"
             if s.get('current_slot'):prefix+='-slot-'+s['current_slot']['id']
             selection=None
@@ -612,6 +711,14 @@ class Agent:
                 base=tools.confirm_generated(prefix+"-image",payload,base)
                 operation=self.store.get(job,'image_operations',prefix+'-image')
             images=base
+            album_overlay={}
+            overlay_layers=(s.get('current_slot') or {}).get('overlay_layers') or []
+            if album_generation and overlay_layers:
+                from .skill_layers import compose_album
+                images,overlay_receipt=compose_album(self.store,job,prefix,base,overlay_layers)
+                album_overlay={'album_composition_id':overlay_receipt['id'],'base_outputs':base['outputs'],
+                               'overlay_receipt':overlay_receipt}
+                plan={**plan,'presentation':{**plan['presentation'],'labels':[layer['label'] for layer in overlay_layers if layer['kind']=='text']}}
             if selection:
                 from .composition import compose
                 with self.store.node(job,prefix+'/composition','tool',{'selection_hash':selection['hash'],'base':base}) as node:
@@ -623,19 +730,33 @@ class Agent:
             quality_contract=contract(s.get('target_asset'),images['outputs'],s['target_analysis']['preserve'],plan.get('presentation'))
             self.store.put(job,'generation_runs',prefix,{'id':prefix,'skill_hash':loaded['sha256'],
                 'outputs':images['outputs'],'plan':plan,'is_mock':images['is_mock'],'execution_validated':False,
-                'image_operation':operation['operation_id'] if operation else None,
+                'image_operation':operation['operation_id'] if operation else None,**album_overlay,
                 **({'composition_id':composition['id'],'base_outputs':base['outputs'] if base else [],'controlled_selection':selection} if selection else {}),
                 'evaluation':{'passed':False,'issues':['质检尚未完成，请查看节点或补充证据。'],
                               'findings':[],'checks':[],'is_mock':images['is_mock']},
                 'quality_pending':True})
-            evaluation=validate_evaluation(model(prefix+"-evaluate","evaluate",{"outputs":images["outputs"],
+            evaluation_input={"outputs":images["outputs"],
                 "target_asset":s.get("target_asset"),"target_analysis":s["target_analysis"],"rule_ids":plan["rule_ids"],
                 "loaded":loaded,"plan":plan,"quality_contract":quality_contract,
                 **({'controlled_selection_hash':selection['hash']} if selection else {}),
-                "mode":s["mode"],"brief":s["brief"],"feedback":s.get("feedback","")}),plan,quality_contract,allow_planned_crops=bool(config.image_set_version),brief=s['brief'])
+                **({'album_overlay_copy':[layer['label']['text'] for layer in overlay_layers if layer['kind']=='text']} if album_overlay else {}),
+                "mode":s["mode"],"brief":s["brief"],"feedback":s.get("feedback","")}
+            stage=prefix+'-evaluate'
+            evaluation=None
+            if album_generation:
+                from .skill_albums import failed_fidelity_evidence
+                evaluation=failed_fidelity_evidence(self.store,job,stage,images['is_mock'])
+            if evaluation is None:
+                try:
+                    evaluation=validate_evaluation(model(stage,'evaluate',evaluation_input),plan,quality_contract,
+                                                   allow_planned_crops=bool(config.image_set_version),brief=s['brief'])
+                except NeedsInput as error:
+                    if not album_generation or error.reason!='quality_evidence':raise
+                    evaluation=failed_fidelity_evidence(self.store,job,stage,images['is_mock'])
+                    if evaluation is None:raise
             result={"id":prefix,"skill_hash":loaded["sha256"],"outputs":images["outputs"],"plan":plan,
                     "evaluation":evaluation,"is_mock":images["is_mock"],"execution_validated":not images["is_mock"] and evaluation["passed"],
-                    "image_operation":operation['operation_id'] if operation else None,
+                    "image_operation":operation['operation_id'] if operation else None,**album_overlay,
                     "target_analysis":s["target_analysis"],"learning_source":"archive" if s.get("source_evidence") else "job",
                     "task_inputs":{"mode":s["mode"],"brief":s["brief"],"target_hash":file_hash(Path(s["target"])) if s.get("target") else None}}
             if config.image_set_version:
@@ -668,7 +789,8 @@ class Agent:
                 weights={'composition':25,'background':15,'lighting':10,'detail':10,'labels':20,'model':20}
                 style_payload={'reference_asset':set_reference,'outputs':images['outputs'],
                     'style_card':{'weights':weights,'allowed_layout_adaptations':plan['presentation']['adaptations'],
-                        'label_policy':'No approved text: check that source text, logos and claims were omitted; this is an intentional adaptation.' if not config.label_content else 'Compare only approved label content and the frozen label geometry.',
+                        'label_policy':'Compare the frozen target overlay content and geometry when present. Source-specific content is intentionally replaced.' if album_overlay else
+                        'No approved text: check that source text, logos and claims were omitted; this is an intentional adaptation.' if not config.label_content else 'Compare only approved label content and the frozen label geometry.',
                         'model_policy':'Compare actual people count, placement, facing, pose and crop with the final planned presentation. Do not require the source face or gender to become target identity; an empty planned models list requires no people.',
                         'target_product_facts':s['target_analysis']['facts'],
                         'transfer_scope':'Compare transferable framing, detail hierarchy and light treatment. Differences in the reference garment identity, fabric, color or unrelated accessories are not target defects. Approved crop/layout changes and omission of unauthorized text are intentional adaptations.'},'presentation':plan['presentation']}
@@ -740,7 +862,7 @@ class Agent:
                     result=fn(state);node.result=result
                     return result
             return invoke
-        for name,fn in {"collect_set":collect_set,"set_plan":set_plan,"set_select":set_select,"set_advance":set_advance,"set_finish":set_finish,'set_review':set_review,
+        for name,fn in {"collect_set":collect_set,"set_plan":set_plan,"set_select":set_select,"set_advance":set_advance,"set_finish":set_finish,'set_review':set_review,'batch_review':batch_review,
                         "seed":seed,"reuse":reuse,"reference":reference,"synthesize":synthesize,"package":package,
                         "task_input":task_input,"production_input":production_input,"analyze_target":analyze_target,"generate":generate,"retry_input":retry_input,"review":review,
                         "notify":notify,"wait":wait,"changes":changes,"learning_review":learning_review,'learning_changes':learning_changes}.items():
@@ -758,8 +880,14 @@ class Agent:
         builder.add_edge('set_plan','set_select')
         builder.add_conditional_edges('set_select',lambda s:'set_advance' if s['current_slot']['blocked_reason'] or s.get('skip_completed_slot') else 'generate')
         builder.add_conditional_edges('set_advance',lambda s:'set_select' if s['image_set_index']<len(s['image_set_plan']['slots']) else 'set_finish')
-        builder.add_conditional_edges('set_finish',lambda s:'set_select' if s.get('set_continuation') else 'set_review' if config.production_workflow_version==2 else END)
+        def finish_next(s):
+            from .image_sets import BATCHES
+            if s.get('set_continuation'):return 'set_select'
+            if config.production_workflow_version!=2:return END
+            return 'batch_review' if s.get('image_set_batch') and s['image_set_batch']!=BATCHES[-1] else 'set_review'
+        builder.add_conditional_edges('set_finish',finish_next)
         builder.add_conditional_edges('set_review',lambda s:'set_select' if s.get('set_redo') else END)
+        builder.add_conditional_edges('batch_review',lambda s:'set_plan' if s['decision']['action']=='continue' else 'set_select' if s.get('set_redo') else END)
         def generation_next(s):
             if config.image_set_version:
                 repair=not s['passed']
@@ -822,7 +950,7 @@ class Agent:
                 initial={"job":job,"round":0,"products":[],"skill_revision":1,"review_revision":1,"attempt":0}
                 if resume is not None:
                     current=snapshot.interrupts[0].value if snapshot.interrupts else {}
-                    review_marker={'learning_review':'_learning_review','image_set_review':'_image_set_review'}.get(current.get('reason'))
+                    review_marker={'learning_review':'_learning_review','image_set_review':'_image_set_review','image_batch_review':'_image_set_review'}.get(current.get('reason'))
                     if review_marker and current.get('review_id') and (not isinstance(resume,dict) or resume.get(review_marker)!=current['review_id']):
                         self.store.status(job,'waiting_input',current['reason'])
                         self.store.put(job,'waiting','current',snapshot.interrupts[0].value)
@@ -929,17 +1057,23 @@ class Agent:
         return self.run(job,resume=decision | {'_learning_review':review_id},resume_reason='learning_review',decision_review=review_id)
 
     def decide_image_set(self,job,review_id,decision):
-        from .image_sets import validate_review_decision
+        from .image_sets import validate_review_decision,review_reason
+        row=self.store.get(job,'image_set_reviews',review_id)
         prior=self.store.get(job,'image_set_verdicts',review_id)
         if prior and prior['decision']!=decision:raise AgentError('Conflicting repeated image-set verdict')
         if prior and not self.store.guard:return self.summary(job)
         if not prior:validate_review_decision(self.store,job,review_id,decision)
         if self._managed(job) and not self.store.guard:return self._enqueue(job,'image_set_decision',{'review_id':review_id,'decision':decision})
-        return self.run(job,resume=decision|{'_image_set_review':review_id},resume_reason='image_set_review',decision_review=review_id)
+        return self.run(job,resume=decision|{'_image_set_review':review_id},resume_reason=review_reason(row) if row else 'image_set_review',decision_review=review_id)
 
     def model_budget_action(self,job,*,scope=None,limits=None,call_id=None,receipt=None,allow_unknown_call=None,note=None):
         if self._managed(job) and not self.store.guard:
-            return self._enqueue(job,'model_budget',{'scope':scope,'limits':limits,'call_id':call_id,'receipt':receipt,'allow_unknown_call':allow_unknown_call,'note':note})
+            fields={'scope':scope,'limits':limits,'call_id':call_id,'receipt':receipt,'allow_unknown_call':allow_unknown_call,'note':note}
+            return self._enqueue(job,'model_budget',{k:v for k,v in fields.items() if v is not None})
+        self._apply_model_budget(job,scope=scope,limits=limits,call_id=call_id,receipt=receipt,allow_unknown_call=allow_unknown_call,note=note)
+        return self.run(job)
+
+    def _apply_model_budget(self,job,*,scope=None,limits=None,call_id=None,receipt=None,allow_unknown_call=None,note=None):
         from .model_budget import ModelLedger
         with self._lock(job):
             ledger=ModelLedger(self.store)
@@ -950,7 +1084,6 @@ class Agent:
             elif allow_unknown_call is None and scope is not None and call_id is None and receipt is None and note is None:ledger.increase(job,scope,limits)
             else:raise AgentError('Supply exactly one budget increase or model receipt reconciliation')
             self._command_applied(job,'model_budget')
-        return self.run(job)
 
     def cancel(self, job: str):
         if self._managed(job) and not self.store.guard:
@@ -1078,6 +1211,10 @@ class Agent:
     def increase_budget(self, job: str, model_requests: int | None=None, **limits):
         if self._managed(job) and not self.store.guard:
             return self._enqueue(job,"budget",{"model_requests":model_requests,**limits})
+        self._apply_limits(job,model_requests,**limits)
+        return self.run(job)
+
+    def _apply_limits(self, job: str, model_requests: int | None=None, **limits):
         config=AgentConfig.model_validate(self.store.job(job)["config"])
         limits={k:v for k,v in limits.items() if v is not None}
         if model_requests is not None:limits["model_requests"]=model_requests
@@ -1089,7 +1226,6 @@ class Agent:
             with self.store.db:
                 self.store.db.execute("UPDATE jobs SET config=? WHERE id=?",(canonical(updated),job))
                 self._command_applied(job,"budget")
-        return self.run(job)
 
     def summary(self, job: str):
         from .model_budget import ModelLedger

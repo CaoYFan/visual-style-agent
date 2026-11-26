@@ -44,7 +44,7 @@ def compilation_context(store,job,task,payload):
         for template in templates:
             # Exact label boxes remain in the self-contained archive. Authoring
             # needs the routing/hierarchy, not a second copy of all coordinates.
-            template['labels']=[{k:v for k,v in label.items() if k in {'kind','hierarchy','shape','alignment','font_weight','font_height_ratio'}} for label in template['labels']]
+            template['labels']=[{k:v for k,v in label.items() if k in {'kind','hierarchy','shape','alignment','font_weight','font_style','font_height_ratio'}} for label in template['labels']]
         return payload | {'templates':templates,
             'compilation_contract':{'version':1,'purpose':'bound_author','max_recipes':16,
                 'instruction':'用中文输出完整SkillDraft JSON。instructions精炼为使用流程及边界，不复制长篇规则或观察。recipes按相容分支/图位给出9-16个完整配方，覆盖已有主要分支；36个逐图模板已另行归档，无需逐图重抄。每个配方必须有id/name/substyle/image_role/rule_ids/source_asset_id/applicability/exclusions/fixed_relationships/variables/prompt，source_asset_id精确取自templates。固定构图/光影/人物/标签关系，目标商品/品牌/批准文案为变量，不复制来源性能和款式。'}}

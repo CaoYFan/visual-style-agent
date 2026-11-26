@@ -65,7 +65,7 @@ HTTP 200 仅证明基础可访问，不证明平台商品真实或身份正确�
 | GET /workbench/skills、/workbench/skills/{id}/{sha256} | 已产出 Skill 版本目录与经归档哈希校验的 `SKILL.md` 预览 |
 | GET /workbench/captures/{id}/{sha256} | 任务采集目录中的原有图片，绑定采集回执及文件哈希 |
 | GET /workbench/images | 真实生成效果图和采集原图的相册目录 |
-| POST /workbench/collections | 接收单个天猫商品详情页 `url`，沿用 `Idempotency-Key`。worker 按账号核验后留在原商品页采集，归档种子及同店同品类五款的图片和页面可确认的 SKU/SKC 关联 |
+| POST /workbench/collections | 接收单个天猫商品详情页 `url`，沿用 `Idempotency-Key`。worker 按账号核验后留在原商品页采集，归档种子及同店同品牌参考的图片与 SKU/SKC 关联。传入 `pipeline_version: 4` 时，完整快照自动衔接蒸馏和验收 |
 | POST /workbench/items/{id}/verify、/retry | 天猫明确要求登录或验证码时可打开专用浏览器。账号访问受限时后台停止请求，获得本机恢复回执后续跑原任务 |
 
 节点 `kind` 为 graph/model/tool/check/compile，`status` 为 pending/running/retrying/succeeded/waiting_input/failed/skipped/cancelled。包含 node_key、parent、attempt、attempts、开始/结束/耗时、input_hash、outputs、reason/error、actions、metadata 和 version。Run 绑定 task_id；模型节点 metadata 包含 task/model_id，参考轮/商品信息在相应节点 metadata 中。每轮参考、每次返工和审核修订拥有独立 key。
@@ -213,3 +213,16 @@ CLI 对应 `input JOB --production selection.json`、`approve JOB --review REVIE
 新建`custom + learning_only + learning_images + 成对模型`任务会冻结`learning_compilation_version=1`；历史配置缺字段时不自动升级。综合与作者节点采用精简但保留全量事实/引用/图位的上下文，低思考流式请求，空正文/非法JSON或语义引用错误最多补正一次；每次调用独立授权与记账，未知用量先暂停。作者配方绑定真实模板与已知规则，成功后自动生成自包含Codex skill ZIP。
 
 Agent摘要及Run详情增加`codex_skill_exports`，每项含`name/entry/archive/sha256/source_artifact_sha256/runtime_revision/selected_sources/rules/recipes`等信息。`artifacts`增加`kind=codex_skill`，沿用`GET /v1/runs/{run_id}/artifacts/{sha256}`下载；归档须处于对应任务目录内并匹配登记哈希，变更后返回409。导出和学习审核接受分别记录；生成skill不会自动接受学习包或授权生图。
+
+## 标准 Skill 流水线
+
+`GET /v1/workbench` 的 `pipeline` 列表返回各阶段的状态、原因、用量及已发布版本的验收报告。以下写操作沿用工作台的鉴权与幂等键。
+
+| 路径 | 输入与结果 |
+|---|---|
+| POST /v1/workbench/pipeline/{验收运行}/generate | 提交 `version`、目标商品图片 `data` 和 `category`，返回首批的 `run_id` |
+| POST /v1/workbench/pipeline/{出图运行}/continue 或 /redo | 提交当前批次 `hash`，分别继续最多六个位或仅补做待补位置。过期哈希返回 409 |
+| POST /v1/workbench/pipeline/{验收运行}/reference | 提交 `version`、`position` 与布尔值 `pure_rules`，保存该版本的图位开关 |
+| POST /v1/workbench/pipeline/{验收运行}/offline | 提交 `version` 后下线，历史包和已完成图仍可查看 |
+| GET /v1/workbench/pipeline/{验收运行}/download | 下载包含运行规则、参考图和 FIDELITY.md 的包 |
+| GET /v1/workbench/pipeline/{出图运行}/images/{图位} | 下载对应图位的最终图片 |

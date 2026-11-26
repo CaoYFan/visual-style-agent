@@ -3,6 +3,7 @@ import hashlib
 import json
 import zipfile
 from io import BytesIO
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -131,3 +132,37 @@ def test_portable_overlays_groups_and_api_assets_are_bound_to_frozen_evidence(tm
             for name,data in files.items():z.writestr(name,data)
         with pytest.raises(AgentError,match='reproduced'):load_skill(artifact|{'archive':str(forged),'sha256':hashlib.sha256(forged.read_bytes()).hexdigest()})
     finally:a.close()
+
+
+def test_core_dimension_without_visible_evidence_is_demoted_and_recorded_not_fatal():
+    """A product-only image whose model listed model_placement as core: the run continues without that rule."""
+    f=frame();f.update(frame_type='product',models=[]);f['classification']=classification('other','hero')
+    receipt={'view_version':2,'images':[{'asset_id':'seed:1','source_sha256':'s','preview_sha256':'p','full_preview_sha256':'f',
+        'source_size':[100,200],'crop':[0,0,100,200],'source_order':1}]}
+    parsed=validate_frames([f],receipt)[0]['classification']
+    assert parsed['core']==['garment_scale','label_system']
+    assert parsed['exceptions'][-1]=='model_placement removed from core: no visible models in this image'
+    assert validate_frames([f],receipt)[0]['classification']['core']==parsed['core']  # input is not mutated
+    f['uncertain']=['Model may be cropped out'];kept=validate_frames([f],receipt)[0]['classification']
+    assert 'model_placement' in kept['core']  # explicit uncertainty keeps the rule, as before
+
+
+def test_italic_labels_keep_weight_and_render(tmp_path):
+    from visual_style_agent.composition import draw_labels
+    from visual_style_agent.domain import LabelLayout
+    from visual_style_agent.storage import file_hash
+
+    fonts=(Path('/System/Library/Fonts/Supplemental/Arial.ttf'),Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf'))
+    font=next((path for path in fonts if path.is_file()),None)
+    if font is None:pytest.skip('A system TrueType font is needed for the rendering assertion')
+    label=frame()['labels'][0] | {'font_style':'italic','font_weight':'bold','legibility':'readable',
+          'shape':'rectangle','box':{'x':.1,'y':.1,'width':.7,'height':.3},'font_height_ratio':.10}
+    parsed=LabelLayout.model_validate(label).model_dump()
+    assert parsed['font_style']=='italic' and parsed['font_weight']=='bold'
+    selection={'presentation':{'labels':[parsed]},'font':{'path':str(font),'sha256':file_hash(font)}}
+    expected=Image.new('RGB',(320,240),'white')
+    regular=copy.deepcopy(selection);regular['presentation']['labels'][0]['font_style']='normal'
+    draw_labels(expected,regular)
+    actual=Image.new('RGB',(320,240),'white')
+    assert draw_labels(actual,selection)[0]['font_style']=='italic'
+    assert actual.tobytes()!=expected.tobytes()

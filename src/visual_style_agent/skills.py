@@ -11,9 +11,12 @@ from .storage import Store, atomic_write, canonical, digest, file_hash, write_js
 from .validation import validate_comparison, validate_observation
 
 
-def validate_style(style: dict, products: list[dict]) -> dict:
+def validate_style(style: dict, products: list[dict], assets: set[str] | None = None) -> dict:
+    """assets: registered visual-input ids ("<product>:<n>"). Only those exact ids
+    are credited to their product; an unregistered image number stays foreign."""
     result = Style.model_validate(style).model_dump()
     identities = {p["id"] for p in products}
+    known_assets = {a for a in (assets or ()) if a.rsplit(":", 1)[0] in identities}
     if len(result["support_products"]) != len(set(result["support_products"])):
         raise AgentError("Repeated product support")
     if not set(result["support_products"]) <= identities:
@@ -22,8 +25,12 @@ def validate_style(style: dict, products: list[dict]) -> dict:
     if len(rule_ids) != len(set(rule_ids)):
         raise AgentError("Duplicate rule ids")
     for rule in result["rules"]:
+        # A registered visual-input id credits its studied product; anything else stays foreign.
+        rule["evidence"]=list(dict.fromkeys(e.rsplit(":",1)[0] if e in known_assets else e for e in rule["evidence"]))
         if not set(rule["evidence"]) <= identities:
-            raise AgentError("Style rule cites evidence outside the collected bundle")
+            foreign=sorted(set(rule["evidence"])-identities)
+            raise AgentError("Style rule cites evidence outside the collected bundle: "+", ".join(foreign)[:300]
+                             +"; allowed product ids: "+", ".join(sorted(identities)))
         if not rule["instruction"].strip() or len(rule["evidence"])!=len(set(rule["evidence"])):
             raise AgentError("Rule instructions must be nonblank and evidence unique")
     if set(result["support_products"])!=identities:
@@ -129,13 +136,15 @@ def package_skill(store: Store, job: str, style: dict, draft: dict, revision: in
     rule_ids={r["id"] for r in style["rules"]}
     if not draft["instructions"].strip() or not draft["recipes"] or any(not r.get("rule_ids") or not set(r["rule_ids"]) <= rule_ids for r in draft["recipes"]):
         raise AgentError("Recipe references unknown rules")
-    optimization=store.job(job)['config'].get('learning_optimization')
+    job_config=store.job(job)['config']
+    optimization=job_config.get('learning_optimization')
     quality=None;scope_receipt=None;raw_compiled_style=None;raw_quality=None
     if optimization:
         from .learning_quality import quality_report,render_skill,narrow_single_product_scopes
-        # This opt-in first set compilation is a provisional transfer to an
-        # unseen target. Single-product observations cannot become broad claims.
-        if store.job(job)['config'].get('image_set_version') and revision==1 and not evidence.get('revisions'):
+        from .frozen_platform import FROZEN_ADAPTER
+        # Single-product observations cannot become broad claims in a first compiled candidate.
+        frozen_learning=job_config.get('learning_only') and job_config['platform_adapter']==FROZEN_ADAPTER
+        if (job_config.get('image_set_version') or frozen_learning) and revision==1 and not evidence.get('revisions'):
             raw_compiled_style=style;normalized,changes=narrow_single_product_scopes(style,used)
             saved=store.get(job,'compilation_scope_normalizations',str(revision))
             if changes:
@@ -217,6 +226,8 @@ def package_skill(store: Store, job: str, style: dict, draft: dict, revision: in
         files['references/presentation-previews.json']=canonical(overlay_index).encode()
     files["references/qa.json"]=canonical({"preserve":["structure","color","pattern","logo"],
                                            "human_confirmation_required":True}).encode()
+    models=sorted({row[0] for row in store.db.execute("SELECT model FROM model_calls WHERE job=? AND receipt IS NOT NULL",(job,))})
+    if models:files['evidence/models.json']=canonical(models).encode()
     manifest={"schema_version":4 if collections else 3 if evidence.get('visual_inputs') else 2,"revision":revision,"is_mock":style["is_mock"],
               "reference_count":len(evidence["rounds"]),
               "validation_status":style["validation_status"],"entry":"SKILL.md",
@@ -356,9 +367,12 @@ def load_skill(artifact: dict, materialize_dir: Path | None=None) -> dict:
             for name,data in overlays.items():
                 if name not in names or z.read(name)!=data:raise AgentError('Presentation overlay cannot be reproduced')
                 if materialize_dir:atomic_write(materialize_dir/name,data)
+        models=json.loads(z.read('evidence/models.json')) if 'evidence/models.json' in names else []
+        if not isinstance(models,list) or any(not isinstance(model,str) or not model.strip() for model in models) or models!=sorted(set(models)):
+            raise AgentError('Invalid Skill model provenance')
         return {"sha256":artifact["sha256"],"instructions":instructions,"style":style,
                 "recipes":recipes,"reference_index":index,"reference_images":reference_images,"file_count":len(names),
-                "is_mock":manifest["is_mock"],"learning_evidence":evidence,"revision":manifest["revision"]} | ({'presentation':presentation} if presentation else {}) | ({'presentation_previews':overlay_index} if overlays else {}) | ({'collections':collections} if collections else {}) | ({'quality':quality} if quality else {})
+                "is_mock":manifest["is_mock"],"learning_evidence":evidence,"revision":manifest["revision"]} | ({'presentation':presentation} if presentation else {}) | ({'presentation_previews':overlay_index} if overlays else {}) | ({'collections':collections} if collections else {}) | ({'quality':quality} if quality else {}) | ({'models':models} if models else {})
 
 
 def repeats_learning_image(artifact: dict,target: Path) -> bool:

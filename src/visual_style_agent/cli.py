@@ -181,6 +181,12 @@ def main(argv=None):
     cmd=sub.add_parser('model-budget');cmd.add_argument('job');cmd.add_argument('--scope',choices=['run','task','batch']);cmd.add_argument('--limits',type=Path)
     cmd.add_argument('--call-id');cmd.add_argument('--receipt',type=Path)
     cmd.add_argument('--allow-unknown-call');cmd.add_argument('--note')
+    cmd=sub.add_parser('model-reconcile');cmd.add_argument('job',nargs='?');cmd.add_argument('--call')
+    report=cmd.add_mutually_exclusive_group(required=True)
+    report.add_argument('--receipt',type=Path);report.add_argument('--no-charge',action='store_true')
+    report.add_argument('--at-reserved',action='store_true');report.add_argument('--list',action='store_true',dest='list_calls')
+    cmd.add_argument('--note')
+    cmd=sub.add_parser('model-switch');cmd.add_argument('job');cmd.add_argument('--note',required=True)
     cmd=sub.add_parser('production-report');cmd.add_argument('job');cmd.add_argument('--output',type=Path)
     cmd=sub.add_parser('model-maintenance');cmd.add_argument('job',nargs='?')
     cmd.add_argument('--all',action='store_true')
@@ -401,6 +407,20 @@ def main(argv=None):
         elif args.command=='learning-stage-budget':
             from .learning_optimization import increase_stage_budget
             with agent._lock(args.job):result=increase_stage_budget(agent.store,args.job,args.stage,json.loads(args.limits.read_text()),reason=args.reason,operator=args.operator,remaining_work=args.remaining_work)
+        elif args.command=='model-reconcile':
+            from .model_budget import reconcile_unknown_call,unknown_calls
+            if args.list_calls:
+                if args.call or args.note:raise AgentError('--list cannot be combined with a call or note')
+                result={'calls':unknown_calls(agent.store,[args.job] if args.job else None)}
+            else:
+                if not args.job or not args.call:raise AgentError('Provide a job and --call for reconciliation')
+                receipt=json.loads(args.receipt.read_text(),parse_float=str) if args.receipt else None
+                with agent._lock(args.job):
+                    result=reconcile_unknown_call(agent.store,args.job,args.call,args.note,receipt,
+                                                  no_charge=args.no_charge,at_reserved=args.at_reserved)
+        elif args.command=='model-switch':
+            from .model_recovery import configure_text_replacement
+            with agent._lock(args.job):result=configure_text_replacement(agent.store,args.job,args.note)
         elif args.command=='model-budget':
             result=agent.model_budget_action(args.job,scope=args.scope,limits=json.loads(args.limits.read_text()) if args.limits else None,
                                             call_id=args.call_id,receipt=json.loads(args.receipt.read_text()) if args.receipt else None,

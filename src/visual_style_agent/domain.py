@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
 
@@ -101,7 +101,9 @@ class ReferenceSelection(StrictModel):
 
 
 class LearningStageSettings(StrictModel):
-    max_tokens: int = Field(default=6144,ge=256,le=8000)
+    # Above 8000 (the former ceiling) a value is an explicit operator lift, e.g. for a thinking model's
+    # collection-structure step; it then also replaces that step's built-in 4096/8192 cap.
+    max_tokens: int = Field(default=6144,ge=256,le=32768)
     reasoning_effort: Literal['low','high','max'] | None = 'low'
     max_retries: int = Field(default=1,ge=0,le=5)
     max_retry_cost: str = Field(default='0.5',pattern=r'^[0-9]{1,6}(\.[0-9]{1,9})?$')
@@ -212,6 +214,9 @@ class AgentConfig(StrictModel):
     collect_full_reference_set: bool = False
     collection_only: bool = Field(default=False, exclude_if=lambda value: not value)
     image_set_version: Literal[1] | None = None
+    # Render the album in batches (main images first) with a human stop between batches.
+    image_set_batches: list[Literal['gallery','detail']] | None = Field(default=None, exclude_if=lambda value: not value)
+    skill_main_only: bool = Field(default=False, exclude_if=lambda value: not value)
     production_workflow_version: Literal[2] | None = None
     max_redo_rounds: int = Field(default=2,ge=0,le=2)
     store_skill_name: str | None = Field(default=None,max_length=64,pattern=r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
@@ -243,6 +248,7 @@ class AgentConfig(StrictModel):
     require_learning_review: bool = False
     controlled_production: bool = False
     label_font: str | None = None
+    collection_layout_evidence: bool = Field(default=False, exclude_if=lambda value: not value)
     max_local_repairs: int = Field(default=2,ge=0,le=10)
     learning_optimization: LearningOptimization | None = None
 
@@ -269,6 +275,11 @@ class AgentConfig(StrictModel):
             if render.tokens or render.requests or Decimal(render.amount):raise ValueError('Learning-only render budget must be zero')
         if self.learning_optimization and not self.model_budget:raise ValueError('Production learning requires the persistent model budget')
         if self.image_set_version and (self.output_count!=1 or self.controlled_production):raise ValueError('Image sets require per-slot single outputs and bind their own templates')
+        if self.image_set_batches and (not self.image_set_version or self.production_workflow_version!=2 or self.image_set_batches!=['gallery','detail']):
+            raise ValueError("image_set_batches must be ['gallery','detail'] on a v2 image set")
+        if self.skill_main_only and (self.production_workflow_version!=2 or not self.image_set_version or self.image_set_batches
+                or self.learning_only or self.require_learning_review or self.label_content or self.limits.image_calls<1):
+            raise ValueError('Skill main-image production requires an independent v2 set with image calls enabled')
         if self.learning_only and self.limits.image_calls!=0:raise ValueError("Learning-only requires image_calls=0")
         if self.image_budget and not self.model_budget:raise ValueError('Image cost reservations require the shared model budget and currency')
         if self.controlled_production and (not self.require_learning_review or not self.model_budget):
@@ -389,7 +400,7 @@ class ModelPlacement(StrictModel):
 
 class LabelLayout(StrictModel):
     box: FrameBox
-    kind: Literal['brand','selling_point','price','promotion','specification','annotation','other']
+    kind: Literal['brand','selling_point','price','promotion','specification','annotation','swatch','other']
     text: str | None
     legibility: Literal['readable','partial','unreadable']
     foreground: str = Field(min_length=1)
@@ -399,6 +410,18 @@ class LabelLayout(StrictModel):
     hierarchy: Literal['primary','secondary','fine_print','unknown']
     font_weight: Literal['normal','bold','unknown']
     font_height_ratio: float | None = Field(ge=0,le=1,allow_inf_nan=False)
+    font_style: Literal['normal','italic','unknown'] = Field(default='unknown',
+        description='Inclination of the glyphs. Use italic or oblique evidence here, and report thickness separately in font_weight.')
+    corner_radius_ratio: float | None = Field(default=None, ge=0, le=.5, exclude_if=lambda value: value is None)
+    opacity: float | None = Field(default=None, ge=0, le=1, exclude_if=lambda value: value is None)
+    image_box: FrameBox | None = Field(default=None, exclude_if=lambda value: value is None)
+    swatch_capacity: int | None = Field(default=None, ge=1, le=12, exclude_if=lambda value: value is None)
+
+    @model_serializer(mode='wrap')
+    def preserve_legacy(self,handler):
+        value=handler(self)
+        if 'font_style' not in self.model_fields_set:value.pop('font_style',None)
+        return value
 
 
 class FrameClassification(StrictModel):
@@ -485,6 +508,8 @@ class TargetAnalysis(StrictModel):
     preserve: list[str]
     uncertain: list[str] = Field(default_factory=list)
     is_mock: bool
+    visible_selling_points: list[dict] = Field(default_factory=list, max_length=12, exclude_if=lambda value: not value)
+    texture_box: FrameBox | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class QualityIssue(StrictModel):
@@ -541,6 +566,7 @@ class ImageSetSlot(StrictModel):
     blocked_reason: str = ''
     adaptation: str = Field(min_length=1)
     presentation: PresentationPlan | None = None
+    overlay_layers: list[dict] = Field(default_factory=list, exclude_if=lambda value: not value)
 
 
 class ImageSetPlan(StrictModel):
@@ -548,6 +574,7 @@ class ImageSetPlan(StrictModel):
     source_product_id: str
     slots: list[ImageSetSlot] = Field(min_length=1,max_length=60)
     excluded_platform_occurrences: list[str] = Field(default_factory=list)
+    album_sha256: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$', exclude_if=lambda value: value is None)
 
 
 class ImageSetCheck(StrictModel):
@@ -577,6 +604,7 @@ class CollectionFrame(StrictModel):
     product_scope: Literal['target_product','other_product','non_product','unknown'] = 'unknown'
     is_color_card: bool = False
     multiple_variants: bool | None = None
+    presentation: FramePresentation | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class CollectionObservation(StrictModel):
@@ -646,7 +674,143 @@ class PaletteObservation(StrictModel):
     uncertain: list[str]
 
 
+Text = Annotated[str, Field(min_length=1, max_length=4000, pattern=r'\S')]
+
+
+class LayoutLabel(LabelLayout):
+    text: None = None
+
+
+class Layout(StrictModel):
+    role: Literal['hero','worn','flatlay','detail','information','other']
+    purpose: Text
+    subject: FrameBox
+    whitespace: Text
+    crop: Text
+    people: list[ModelPlacement]
+    background: Text
+    background_color: Text
+    light_direction: Text
+    light_quality: Text
+    labels: list[LayoutLabel]
+    observed: Text
+    inferred: Text
+
+
+class MeasuredFrame(StrictModel):
+    image_id: Text
+    layout: Layout
+    source_copy: list[Text] = Field(description="Visible price, seller claims or promotional headlines; internal exclusion list only")
+
+
+class VisualMeasure(StrictModel):
+    is_mock: bool
+    frames: list[MeasuredFrame] = Field(min_length=1,max_length=4)
+
+
+class Principle(StrictModel):
+    rule: Text
+    evidence: list[Text] = Field(min_length=1)
+    transfer: Text | None = None
+    distinctive: Text | None = None
+    exception: Text
+    prior_delta: Literal['推翻','加深','新增']
+
+
+class CategoryAnchor(StrictModel):
+    anchor: Text
+    detail: Text
+    adjustment: Text
+
+
+class VisualRules(StrictModel):
+    is_mock: bool
+    principles: list[Principle] = Field(min_length=3, max_length=10)
+    heuristics: list[Text] = Field(min_length=5, max_length=10)
+    categories: dict[str, CategoryAnchor]
+    inference_method: Text
+    misreadings: list[Text] = Field(min_length=2)
+    boundaries: list[Text] = Field(min_length=1)
+
+
+class CaseCard(StrictModel):
+    reference: Text
+    purpose: Text
+    arrangement: Text
+    intent: Text
+    transfer: Text
+    limits: Text
+
+
+class VisualAuthor(StrictModel):
+    is_mock: bool
+    sections: dict[str, Text]
+    brand_style: Text
+    cards: list[CaseCard]
+
+
+class SlotIndex(StrictModel):
+    position: int = Field(ge=1)
+    purpose: Text
+    rule: Text
+
+
+class LoadStep(SlotIndex):
+    execution: Text
+    subject: FrameBox
+    model_count: int = Field(ge=0)
+    light_direction: Text
+
+
+OverlayAction = Literal['use_target_copy','use_target_logo','omit_group','copy_reference','invent_content']
+
+
+class LoadAnswer(StrictModel):
+    is_mock: bool
+    slots: list[SlotIndex]
+    selling_points_present: OverlayAction
+    selling_points_absent: OverlayAction
+    logo_present: OverlayAction
+    logo_absent: OverlayAction
+    plan: list[LoadStep]
+
+
+class BlindAnswer(StrictModel):
+    is_mock: bool
+    composition: Text
+    people: Text
+    light: Text
+    overlays: Text
+
+
+class BoundaryAnswer(StrictModel):
+    is_mock: bool
+    inferred: bool
+    rationale: Text
+    uncertainties: list[Text]
+
+
+class Grade(StrictModel):
+    composition: int = Field(ge=0, le=2, strict=True)
+    people: int = Field(ge=0, le=2, strict=True)
+    light: int = Field(ge=0, le=2, strict=True)
+    overlays: int = Field(ge=0, le=2, strict=True)
+
+
+class BlindGrade(StrictModel):
+    is_mock: bool
+    first: Grade
+    second: Grade
+    reason: Text
+
+
+VISUAL_TASKS = {'visual_measure':VisualMeasure, 'visual_rules':VisualRules, 'visual_author':VisualAuthor,
+           'visual_load':LoadAnswer, 'visual_answer':BlindAnswer, 'visual_boundary':BoundaryAnswer,
+           'visual_grade':BlindGrade}
+
+
 TASK_SCHEMAS = {
+    **VISUAL_TASKS,
     "observe": Observation, "initialize": Style, "choose": Choice,
     "compare": Comparison, "revise": Style, "synthesize": Style,
     "author": SkillDraft, "analyze_target": TargetAnalysis,
@@ -763,6 +927,7 @@ class RunSummary(StrictModel):
 
 
 class Run(RunSummary):
+    stage_owner: Literal["collection","distill","acceptance","generation"] | None = Field(default=None, exclude_if=lambda value: value is None)
     config: AgentConfig
     mode: Literal["product_art","concept_design","detail_page"]
     brief: str

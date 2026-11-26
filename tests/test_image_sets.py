@@ -90,6 +90,37 @@ def test_distinct_target_uses_only_general_rules_and_visible_garment_templates()
     assert transferable_recipes(data|{'is_mock':True})==data['recipes']
 
 
+def test_skill_main_figures_bind_distinct_recipe_purposes_and_render_learned_rules():
+    from visual_style_agent.image_sets import generation_plan,main_image_candidates,validate_main_plan
+    box={'x':.2,'y':.1,'width':.5,'height':.8}
+    def frame(asset,role,labels=()):
+        return {'asset_id':asset,'product_id':'seed','classification':{'image_role':role},
+                'garments':[box],'models':[],'labels':list(labels)}
+    frames=[frame('cover','hero'),frame('occupancy','hero',[{'kind':'selling_point'}]),
+            frame('feature','detail'),frame('information','infographic')]
+    data={'is_mock':False,'presentation':{'templates':frames},
+          'style':{'rules':[{'id':'rule','scope':'general','instruction':'保持软侧光与冷灰色背景'}]},
+          'recipes':[{'id':f['asset_id'],'source_asset_id':f['asset_id'],'rule_ids':['rule'],
+                      'fixed_relationships':{'label_alignment':'left_vertical_stack'} if f['labels'] else {}} for f in frames]}
+    sequence=main_image_candidates(data)
+    assert [r['role'] for r in sequence]==['hero','occupancy','feature']
+    slots=[{'id':f'slot-{i}','position':i,'title':source['title'],'source_occurrence_ids':[source['occurrence_id']],
+            'template_asset_id':source['template_asset_id'],'recipe_id':source['recipe_id'],'required_target_views':['front'],
+            'brief':f"按 {source['title']} 展示可见的灰色 Polo 衫",'adaptation':'只迁移版式并保留原图领口结构',
+            'presentation':{'source_asset_id':source['template_asset_id'],'garments':[box],'models':[],
+                            'labels':[],'adaptations':['沿用构图，源商品文案位置保留为空']}}
+           for i,source in enumerate(sequence,1)]
+    proposal={'is_mock':False,'source_product_id':'seed','slots':slots}
+    planned=validate_main_plan(proposal,data,sequence)
+    bad=deepcopy(proposal)
+    bad['slots'][1]['template_asset_id']='cover'
+    with pytest.raises(AgentError,match='changed its approved template'):
+        validate_main_plan(bad,data,sequence)
+    bounded=data|{'presentation':{'templates':[frames[1]]},'recipes':[data['recipes'][1]]}
+    prompt=generation_plan(bounded,planned['slots'][1],{'facts':['格纹翻领']},1024,1024)['prompt']
+    assert all(text in prompt for text in ('品牌占位图','left_vertical_stack','保持软侧光与冷灰色背景','格纹翻领'))
+
+
 def test_front_replacements_preserve_original_order_bindings_and_replay_without_calls(tmp_path):
     from visual_style_agent.image_sets import request_front_adaptation,adapt_blocked_plan
     from visual_style_agent.storage import digest
@@ -392,4 +423,74 @@ def test_direct_image_tool_obeys_render_stage_before_any_external_work(tmp_path,
         with pytest.raises(NeedsInput,match='independent budget'):Tools(a.store,j,config).generate('slot-image',payload)
         assert not a.store.records(j,'image_operations') and not a.store.counters(j)
         assert not a.store.db.execute('SELECT 1 FROM model_calls WHERE job=?',(j,)).fetchone()
+    finally:a.close()
+
+
+def batched_loaded():
+    data=loaded()|{'is_mock':True,'sha256':'b'*64,'learning_evidence':{'visual_inputs':{}}}
+    roles=['main','gallery','gallery','gallery','gallery','gallery']+['detail']*3
+    product=data['collections']['products'][0]
+    product['design']={'frames':[],'sequence':[{'occurrence_id':f'seed#{i}','asset_id':'t','source_role':role} for i,role in enumerate(roles,1)]}
+    return data
+
+
+def batch_model(calls,fault=None):
+    def model(key,task,payload):
+        calls.append((key,payload))
+        slots=[{'id':f'x{i}','position':i,'title':'fixture','source_occurrence_ids':[occurrence],'template_asset_id':'t','recipe_id':'r',
+                'brief':'fixture front garment only','required_target_views':['front'],'blocked_reason':'','adaptation':'single target color'}
+               for i,occurrence in enumerate(payload['occurrence_ids'],1)]
+        if fault=='missing' and len(slots)>1:slots.pop()
+        if fault=='duplicate' and len(slots)>1:slots[1]['source_occurrence_ids']=slots[0]['source_occurrence_ids']
+        if fault=='order' and len(slots)>1:slots[0]['source_occurrence_ids'],slots[1]['source_occurrence_ids']=slots[1]['source_occurrence_ids'],slots[0]['source_occurrence_ids']
+        return {'is_mock':True,'source_product_id':'seed','slots':slots}
+    return model
+
+
+def test_gallery_batch_plans_only_main_images_in_ceil_chunks(tmp_path):
+    from visual_style_agent.image_sets import create_plan,plan_batches,current_plan,registered_plan
+    from visual_style_agent.storage import digest
+    target=tmp_path/'target.png';Image.new('RGB',(40,60),'gray').save(target)
+    a=Agent(tmp_path/'data',PROJECT);j=a.create(AgentConfig(image_set_version=1),target=str(target))
+    try:
+        data=batched_loaded();calls=[]
+        assert [len(v) for v in plan_batches(data).values()]==[6,3]
+        plan=create_plan(a.store,j,data,batch_model(calls),{},'brief',batch='gallery')
+        assert len(calls)==2 and all(p['batch']=='gallery' for _,p in calls)
+        assert [i for _,p in calls for i in p['occurrence_ids']]==[f'seed#{i}' for i in range(1,7)]
+        assert [s['id'] for s in plan['slots']]==[f'slot-00{i}' for i in range(1,7)]
+        assert current_plan(a.store,j)==plan and registered_plan(a.store,j,digest(plan))==plan
+        assert create_plan(a.store,j,data,batch_model(calls),{},'brief',batch='gallery')==plan and len(calls)==2
+    finally:a.close()
+
+
+@pytest.mark.parametrize('fault',['missing','duplicate','order'])
+def test_each_batch_must_cover_its_slice_exactly_and_in_order(tmp_path,fault):
+    from visual_style_agent.image_sets import create_plan
+    target=tmp_path/'target.png';Image.new('RGB',(40,60),'gray').save(target)
+    a=Agent(tmp_path/'data',PROJECT);j=a.create(AgentConfig(image_set_version=1),target=str(target))
+    try:
+        with pytest.raises(AgentError):create_plan(a.store,j,batched_loaded(),batch_model([],fault),{},'brief',batch='gallery')
+        assert a.store.records(j,'image_set_plans')==[]
+    finally:a.close()
+
+
+def test_detail_batch_continues_numbering_and_whole_set_coverage_is_checked(tmp_path):
+    from visual_style_agent.image_sets import create_plan,plan_records,validate_plan as check
+    target=tmp_path/'target.png';Image.new('RGB',(40,60),'gray').save(target)
+    a=Agent(tmp_path/'data',PROJECT);j=a.create(AgentConfig(image_set_version=1),target=str(target))
+    try:
+        data=batched_loaded();calls=[]
+        with pytest.raises(AgentError,match='earlier image batch'):create_plan(a.store,j,data,batch_model(calls),{},'brief',batch='detail')
+        create_plan(a.store,j,data,batch_model(calls),{},'brief',batch='gallery')
+        whole=create_plan(a.store,j,data,batch_model(calls),{},'brief',batch='detail')
+        assert [s['id'] for s in whole['slots']][6:]==['slot-007','slot-008','slot-009']
+        assert [s['position'] for s in whole['slots']]==list(range(1,10))
+        assert [i for s in whole['slots'] for i in s['source_occurrence_ids']]==[f'seed#{i}' for i in range(1,10)]
+        assert check(whole,data)==whole and plan_records(a.store,j)[-1]==whole
+        incomplete=deepcopy(whole);incomplete['slots'].pop()
+        with pytest.raises(AgentError):check(incomplete,data)
+        row=a.store.get(j,'image_set_plans','image-set-plan-'+'b'*16+'-detail')
+        row['plan']['slots'][0]['position']=9;a.store.put(j,'image_set_plans','image-set-plan-'+'b'*16+'-detail',row)
+        with pytest.raises(AgentError,match='continue'):plan_records(a.store,j)
     finally:a.close()

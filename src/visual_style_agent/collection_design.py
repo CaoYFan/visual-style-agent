@@ -104,15 +104,23 @@ def visual_batch(snapshot,assets,directory,*,preview_size=(512,768),detail_asset
     for index,asset in enumerate(assets):
         x=(index%columns)*width;y=(index//columns)*height
         with Image.open(asset['path']) as image:
-            preview=ImageOps.contain(image.convert('RGB'),(width-12,height-35))
+            # Divider strips (e.g. 1000x2) would round to a zero-height tile.
+            ratio=min((width-12)/image.width,(height-35)/image.height)
+            preview=image.convert('RGB').resize((max(1,round(image.width*ratio)),max(1,round(image.height*ratio))))
             sheet.paste(preview,(x+(width-preview.width)//2,y+30+(height-35-preview.height)//2))
         draw.text((x+6,y+5),asset['asset_id'],fill='black',font=font)
         frames.append({'asset_id':asset['asset_id'],'source_sha256':asset['sha256'],
             'source_role':asset['source_role'],'tile':[x,y,x+width,y+height],'source_size':asset['size']})
         with Image.open(asset['path']) as image:
             original=ImageOps.contain(image.convert('RGB'),preview_size)
+            # Vision providers reject sides under ~10px; centre thin strips on white instead of distorting them.
+            # UNVERIFIED against the live provider: the 32px floor is an assumption, not a documented limit.
+            padded=min(original.size)<32
+            if padded:
+                canvas=Image.new('RGB',(max(original.width,32),max(original.height,32)),'white')
+                canvas.paste(original,((canvas.width-original.width)//2,(canvas.height-original.height)//2));original=canvas
             data=BytesIO();original.save(data,format='JPEG',quality=90)
-        name=digest({'source_sha256':asset['sha256'],'preview_version':3,'max_size':list(preview_size)})+'.jpg'
+        name=digest({'source_sha256':asset['sha256'],'preview_version':3,'max_size':list(preview_size)}|({'min_side':32} if padded else {}))+'.jpg'
         path=Path(directory)/name;atomic_write(path,data.getvalue())
         previews.append({'asset_id':asset['asset_id'],'path':str(path.resolve()),
             'sha256':file_hash(path),'source_sha256':asset['sha256']})
@@ -166,7 +174,12 @@ def validate_collection_observation(value,payload):
         if row['product_scope'] in {'other_product','non_product'} and row['colors']:
             raise AgentError('Non-target images cannot contribute target SKC colors')
         if row['is_color_card'] and (not row['colors'] or row['product_scope'] in {'other_product','non_product'}):
-            raise AgentError('Color card needs visible target garment option evidence')
+            raise AgentError('Color card needs visible target garment option evidence: '+row['asset_id']
+                             +' (set is_color_card=false or list its visible target colors)')
+        if row.get('presentation'):
+            if row['presentation']['asset_id']!=row['asset_id']:
+                raise AgentError('Carousel layout cites a different source image')
+            for label in row['presentation']['labels']:label['text']=None
     return result
 
 
@@ -310,6 +323,9 @@ def distill_collection(store,job,product,model,*,batch_size=4,analysis_id=None):
             from .domain import NeedsInput
             raise NeedsInput('collection_visual_coverage','Some album images were omitted twice; partial coverage is saved for review')
         payload=visual_batch(snapshot,assets,directory/'previews')
+        if store.job(job)['config'].get('collection_layout_evidence'):
+            carousel={row['asset_id'] for row in snapshot['occurrences'] if row['source_role'] in {'main','gallery'}}
+            payload['carousel_layout_assets']=[asset['asset_id'] for asset in assets if asset['asset_id'] in carousel]
         optimization=store.job(job)['config'].get('learning_optimization')
         if optimization:
             payload.pop('product_reference',None)
@@ -486,7 +502,10 @@ def validate_collection_structure(value,design):
         if section['scope']=='color_specific' and len(section['colors'])!=1:raise AgentError('Color-specific section needs one color')
     for role in result['color_roles']:
         if not set(role['evidence_asset_ids'])<=assets.keys() or not any(role['color'] in assets[i]['colors'] for i in role['evidence_asset_ids']):
-            raise AgentError('Color role has no matching actual image evidence')
+            valid=[i for i,f in assets.items() if role['color'] in f['colors']]
+            raise AgentError(('Color role has no matching actual image evidence: '+role['color']
+                              +'; foreign ids: '+', '.join(sorted(set(role['evidence_asset_ids'])-assets.keys()))
+                              +'; valid evidence_asset_ids for this color: '+', '.join(valid))[:600])
     for module in result['shared_modules']:
         if not set(module['occurrence_ids'])<=set(expected) or not set(module['colors'])<=colors:
             raise AgentError('Shared presentation references unknown images or colors')

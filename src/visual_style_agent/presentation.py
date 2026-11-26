@@ -22,9 +22,12 @@ def validate_frames(frames,selection):
         if category:
             if len(category['core'])!=len(set(category['core'])):
                 raise AgentError('Core presentation dimensions must be unique')
+            # A core dimension without visible evidence (e.g. model placement on a product-only image) is
+            # not learnt as core: it is demoted, and the demotion stays visible in the frame's exceptions.
             for key,items in [('garment_scale','garments'),('model_placement','models'),('label_system','labels')]:
                 if key in category['core'] and not frame[items] and not frame['uncertain']:
-                    raise AgentError('Core presentation rule has no visible evidence or uncertainty')
+                    category['core']=[c for c in category['core'] if c!=key]
+                    category['exceptions']=category['exceptions']+[f'{key} removed from core: no visible {items} in this image']
         if frame['frame_type'] in {'product','model'} and not frame['garments'] and not frame['uncertain']:
             raise AgentError('Visible product framing needs a garment box or explicit uncertainty')
         if frame['frame_type']=='model' and not frame['models'] and not frame['uncertain']:
@@ -145,8 +148,10 @@ def geometry_findings(plan,frames,contract):
                 if group=='labels':
                     if a['legibility']!='readable':finding(index,f'labels[{number}] text cannot be verified',True)
                     elif a['text']!=b['text']:finding(index,f'labels[{number}] text differs from user-approved content')
-                    for key in ('alignment','hierarchy','font_weight'):
-                        if b[key]!='unknown' and a[key]!=b[key]:finding(index,f'labels[{number}] {key} differs',a[key]=='unknown')
+                    for key in ('alignment','hierarchy','font_weight','font_style'):
+                        expected_value=b.get(key,'unknown');actual_value=a.get(key,'unknown')
+                        if expected_value!='unknown' and actual_value!=expected_value:
+                            finding(index,f'labels[{number}] {key} differs',actual_value=='unknown')
                     if b['font_height_ratio'] is not None:
                         if a['font_height_ratio'] is None:finding(index,f'labels[{number}] font size is unknown',True)
                         elif abs(a['font_height_ratio']-b['font_height_ratio'])>0.02:finding(index,f'labels[{number}] font size differs')

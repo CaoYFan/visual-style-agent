@@ -119,7 +119,9 @@ def test_single_product_scope_normalization_only_narrows_known_evidence():
     assert 'missing_or_unknown_evidence' in {i['error'] for i in quality_report(fixed,['a','b'])['issues']}
 
 
-def test_set_scope_normalization_archive_preserves_raw_failure_and_rejects_tampered_audit(tmp_path,monkeypatch):
+@pytest.mark.parametrize('workflow',[{'image_set_version':1},
+    {'platform_adapter':'visual_style_agent.frozen_platform:FrozenPlatform'}])
+def test_scope_normalization_archive_preserves_raw_failure_and_rejects_tampered_audit(tmp_path,monkeypatch,workflow):
     import zipfile
     import hashlib
     from visual_style_agent.skills import load_skill,package_skill
@@ -129,7 +131,7 @@ def test_set_scope_normalization_archive_preserves_raw_failure_and_rejects_tampe
     try:
         assert a.run(j)['reason']=='learning_evaluation'
         # Exercise the packaging opt-in on already frozen offline evidence.
-        a.store.db.execute('UPDATE jobs SET config=? WHERE id=?',(canonical(c.model_dump()|{'image_set_version':1}),j));a.store.db.commit()
+        a.store.db.execute('UPDATE jobs SET config=? WHERE id=?',(canonical(c.model_dump()|workflow),j));a.store.db.commit()
         loaded=load_skill(a.store.records(j,'skill_artifacts')[0]);raw=deepcopy(loaded['style'])
         raw['rules'][0]['evidence']=[raw['rules'][0]['evidence'][0]]
         draft={'name':'fixture-style','is_mock':True,'instructions':'Observed fixture style','recipes':loaded['recipes']}
@@ -302,6 +304,52 @@ def test_l1_repairs_drop_foreign_duplicates_default_arrangement_and_l2_missing()
     assert len(repairs)==4 and missing==['b']
 
 
+def test_l1_repairs_remove_unsupported_color_and_preserve_reported_font_fields():
+    from visual_style_agent.collection_design import conservative_sharing,validate_collection_observation
+
+    row={'asset_id':'seed@26','role':'information','scene':'promotion','product_scope':'other_product',
+        'is_color_card':True,'colors':['white','blue'],'detail_scope':'shared_explicit',
+        'shared_colors':['white','blue'],'evidence':'a different product','uncertain':[]}
+    payload={'frames':[{'asset_id':row['asset_id']}]}
+    fixed,repairs,missing=local_repair('observe_collection',{'is_mock':False,'frames':[row]},payload)
+    frame=validate_collection_observation(conservative_sharing(fixed,payload),payload)['frames'][0]
+    assert not missing and repairs==[{'asset_id':'seed@26','action':'discard_non_target_color_claim'}]
+    assert not frame['colors'] and not frame['is_color_card'] and frame['uncertain']
+    assert row['colors']==['white','blue'] and row['is_color_card']
+
+    original={'presentation':[{'asset_id':'seed:1','labels':[{'font_weight':'italic'},{'font_weight':'bold'}]}]}
+    fixed,repairs,missing=local_repair('observe',original,{})
+    assert fixed==original
+    assert not missing and not repairs
+
+
+def test_compiler_requires_explicit_missing_fields_without_changing_model_rules(tmp_path):
+    from visual_style_agent.pi_runtime import PiRuntime
+
+    effective=config()
+    a=Agent(tmp_path,PROJECT);j=a.create(effective)
+    runtime=PiRuntime(a.store,j,effective,PROJECT,None)
+    candidate=style()
+    candidate['rules']=[r for r in candidate['rules'] if r['dimension']=='layout']
+    payload={'style':candidate,'optimization_chunk':'layout'}
+    try:
+        with pytest.raises(NeedsInput,match='missing_dimensions.*missing_layers') as error:
+            runtime.validate_result('synthesize',candidate,payload)
+        assert error.value.reason=='learning_incomplete'
+        incomplete=candidate|{'rules':[{'id':'layout'}]}
+        with pytest.raises(NeedsInput,match=r'rules\[0\].dimension.*rules\[0\].layer'):
+            runtime.validate_result('synthesize',incomplete,payload)
+        candidate.update(missing_layers=['category','task_recipe'],missing_dimensions=['detail','lighting','outfit','product'])
+        fixed=runtime.validate_result('synthesize',candidate,payload)
+        assert fixed['rules']==candidate['rules']
+        assert fixed['missing_layers']==['category','task_recipe']
+        assert fixed['missing_dimensions']==['detail','lighting','outfit','product']
+        assert not a.store.records(j,'compiled_style_normalizations')
+        with pytest.raises(AgentError,match='another dimension'):
+            runtime.validate_result('synthesize',candidate,payload|{'optimization_chunk':'lighting'})
+    finally:a.close()
+
+
 def test_optimized_learning_runs_chunks_quality_report_and_stops_before_unverified_promotion(tmp_path,monkeypatch):
     install_collection(monkeypatch);monkeypatch.delenv('VSA_RELAY_LIVE_ENABLED',raising=False)
     a=Agent(tmp_path,PROJECT);j=a.create(config())
@@ -386,3 +434,38 @@ def test_optimized_single_source_cache_binds_content_and_schema(tmp_path,monkeyp
         runtime.run('observation-c','observe_collection',renamed)
         assert a.store.counters(j)['model_requests']==count+1
     finally:runtime.close();a.close()
+
+
+def test_missing_compiler_coverage_is_returned_to_model_once_then_pauses(tmp_path,monkeypatch):
+    from visual_style_agent.pi_runtime import PiRuntime
+
+    monkeypatch.setenv('VSA_RELAY_LIVE_ENABLED','1')
+    monkeypatch.setenv('VSA_RELAY_API_KEY','OFFLINE_FIXTURE')
+    provider=tmp_path/'missing-coverage.mjs'
+    adapter=(PROJECT/'services/pi-runner/providers/relay-chat.mjs').as_uri()
+    provider.write_text('import {createStream as relay} from '+json.dumps(adapter)+';'+'''
+export function createStream(args){return relay(args,async(_url,options)=>{
+    const body=JSON.parse(options.body);
+    const content=JSON.stringify({is_mock:false,rules:[{id:'layout'}]});
+    const message={role:'assistant',content};
+    return Response.json({model:body.model,choices:[{index:0,finish_reason:'stop',message}],
+        usage:{prompt_tokens:40,completion_tokens:20,total_tokens:60}});
+});}
+''')
+    profile={'model_id':'mock-style-v1','provider_module':str(provider),'model_location':'local'}
+    effective=AgentConfig(execution='custom',learning_only=True,image_adapter='disabled',text_model=profile,vision_model=profile,
+                          model_budget=policy(),limits=Limits(image_calls=0),learning_optimization=optimization())
+    agent=Agent(tmp_path/'data',PROJECT);job=agent.create(effective)
+    from visual_style_agent.adapters import Tools
+    from visual_style_agent.model_budget import ModelLedger
+    runtime=PiRuntime(agent.store,job,effective,PROJECT,Tools(agent.store,job,effective))
+    payload={'optimization_chunk':'layout','compilation_contract':{'dimension':'layout'},'style':style()}
+    try:
+        with pytest.raises(NeedsInput) as paused:runtime.run('incomplete-layout','synthesize',payload)
+        assert paused.value.reason=='learning_incomplete'
+        for field in ('missing_dimensions','missing_layers','rules[0].dimension','rules[0].layer'):
+            assert field in str(paused.value)
+        assert len(ModelLedger(agent.store).snapshot(job)['calls'])==2
+        assert [e['type'] for e in agent.store.events(job)].count('model_validation_retry')==1
+        assert not agent.store.records(job,'compiled_style_normalizations')
+    finally:runtime.close();agent.close()

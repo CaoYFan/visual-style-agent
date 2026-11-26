@@ -71,6 +71,9 @@ class Service:
             result['production_start']={'mode':'A' if row['config']['learning_only'] else 'B','products':row['config']['reference_count']+1,
                 'total_tokens':row['config']['total_token_limit'],'max_redo_rounds':row['config']['max_redo_rounds']}
             if row['reason']=='production_start':
+                from .learning_forecast import start_estimate
+                try:result['production_start']['estimate']=start_estimate(self.store,AgentConfig.model_validate(row['config']))
+                except AgentError as error:result['production_start']['estimate']={'error':str(error)[:300]}
                 from .codex_skill import store_skill_name
                 result['store_skill_name_preview']=row['config'].get('store_skill_name')
                 seed=self.store.db.execute("""SELECT c.result,i.data FROM batch_items i JOIN link_checks c ON c.item_id=i.id
@@ -84,6 +87,10 @@ class Service:
             if review:
                 result['image_set_review']={'id':review['id'],'hash':review['hash'],'revision':review['snapshot']['revision'],
                     'passed':review['snapshot']['report']['complete'],'skill':review['snapshot']['store_skill']['summary'],'slots':[]}
+                if review['snapshot'].get('batch'):
+                    from .image_sets import batch_forecast
+                    result['image_set_review']['batch']=review['snapshot']['batch']
+                    result['image_set_review']['next_batch']=batch_forecast(self.store,ident,review)
                 report=review['snapshot']['report']
                 outputs={output['slot_id']:output for output in report['ordered_outputs']}
                 for slot in report['plan']['slots']:
@@ -283,6 +290,8 @@ class Service:
             result.setdefault(row['sha256'],row|{'kind':'presentation_overlay'})
         for row in self.store.records(job,'production_previews'):
             result.setdefault(row['sha256'],row|{'kind':'production_overlay'})
+        for row in self.store.records(job,'image_set_sources'):
+            result.setdefault(row['sha256'],{'path':row['path'],'sha256':row['sha256'],'kind':'source_album'})
         return [{"id":key,"kind":value["kind"],"sha256":key,"product_ids":value.get("product_ids",[]),"url":f"/v1/runs/{job}/artifacts/{key}"} for key,value in result.items()]
 
     def artifact(self, job, ident):
@@ -296,6 +305,7 @@ class Service:
                 if row.get('full_preview_sha256')==ident:candidates.append(str(self.store.root/'jobs'/job/'learning-inputs'/receipt['product_id']/row['full_preview']))
         candidates.extend(r['path'] for r in self.store.records(job,'presentation_previews') if r['sha256']==ident)
         candidates.extend(r['path'] for r in self.store.records(job,'production_previews') if r['sha256']==ident)
+        candidates.extend(r['path'] for r in self.store.records(job,'image_set_sources') if r['sha256']==ident)
         selection=self.store.get(job,'production_selection','current')
         if selection and selection['reference']['sha256']==ident:candidates.insert(0,selection['reference']['path'])
         for run in self.store.records(job,"generation_runs"):candidates.extend(o["path"] for o in run["outputs"] if o["sha256"]==ident)
@@ -320,6 +330,14 @@ class Service:
         if not path.is_file():raise ServiceError(404,"Unknown asset")
         if file_hash(path)!=ident:raise ServiceError(409,"Frozen asset changed")
         return path
+
+    def upload_asset(self, body):
+        try:data=base64.b64decode(body['data'],validate=True)
+        except (ValueError,KeyError,TypeError):raise ServiceError(400,'Expected base64 image data') from None
+        if len(data)>5_000_000:raise ServiceError(413,'Image is too large')
+        with tempfile.NamedTemporaryFile() as temp:
+            temp.write(data);temp.flush()
+            return Path(freeze_image(self.store.root,temp.name))
 
     def collection_item(self, ident):
         row = self.store.db.execute('''SELECT i.id, i.data, i.status, i.reason, b.request, i.run_id, i.evidence, i.batch_id FROM batch_items i
@@ -360,9 +378,12 @@ class Service:
 
     def _dispatch(self, path: str, body: dict, key: str):
         parts=path.strip("/").split("/")
+        if len(parts)==5 and parts[:3]==['v1','workbench','pipeline']:
+            from .pipeline_workbench import action
+            return action(self,parts[3],parts[4],body)
         if path == '/v1/workbench/collections':
             from .domain import BrowserPacing
-            from .production import TMALL_REFERENCE_OPTIONS
+            from .production import TMALL_REFERENCE_COUNT, TMALL_REFERENCE_OPTIONS
             from .workbench_collection import existing_item, queue_position
             from .tmall import product_link
             url = body.get('url')
@@ -372,7 +393,7 @@ class Service:
                 link = None
             if not link:raise ServiceError(400, '请输入带有效商品 ID 的天猫商品详情页链接。')
             if os.environ.get('VSA_TMALL_LIVE_ENABLED') != '1':raise ServiceError(503, '本机服务尚未启用真实天猫采集。')
-            existing=existing_item(self.store,link['canonical_url'])
+            existing=existing_item(self.store,link['canonical_url'],1 if body.get('pipeline_version')==4 else None)
             if existing:
                 return 202,self.batch(existing['batch_id']) | {
                     'platform':'tmall','queue_position':queue_position(self.store,existing['id']),'duplicate':True}
@@ -380,12 +401,158 @@ class Service:
             options = TMALL_REFERENCE_OPTIONS | {'account_id':None, 'profile_directory':str(profile), 'workbench_live':True,
                 'session_directory':str(self.store.root/'platform-sessions'), 'source_mode':'browser',
                 'discovery_scope':'same_store', 'collection_dataset_version':1, 'pacing':BrowserPacing().model_dump()}
+            if 'pipeline_version' in body:
+                if body['pipeline_version']!=4:raise ServiceError(400,'未知流水线版本')
+                options.update(visual_pipeline=1,max_images=120)
             config = {'execution':'custom', 'collection_only':True, 'collect_full_reference_set':True,
                 'platform_adapter':'visual_style_agent.tmall:TmallPlatform', 'image_adapter':'disabled',
-                'reference_count':4, 'platform_options':options, 'limits':{'image_calls':0}}
+                'reference_count':TMALL_REFERENCE_COUNT, 'platform_options':options, 'limits':{'image_calls':0}}
             ident = self.ingress.submit({'items':[link['canonical_url']], 'config':config}, 'collection-'+digest(key)[:24])
             payload=self.batch(ident)
             return 202,payload | {'platform':'tmall','queue_position':queue_position(self.store,payload['items'][0]['id'])}
+        if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4]=='distill':
+            # Bearer-only (see api._auth): creating a paid run is never a workbench-cookie action.
+            from .collection_handoff import start_distillation
+            from .production import production_config
+            from .workbench_collection import row_for
+            row=row_for(self.store,parts[3])
+            if not row or row['status']=='removed':raise ServiceError(404,'找不到该采集任务。')
+            if 'config' not in body:raise ServiceError(400,'请提供蒸馏使用的模型与预算配置。')
+            target=str(self.asset_path(body['target_asset'])) if body.get('target_asset') else None
+            try:value=start_distillation(self.store,self.ingress,row,production_config(body['config']),key,
+                brief=body.get('brief',''),target=target,product_info=body.get('product_info'))
+            except AgentError as error:raise ServiceError(409,str(error)) from None
+            return 202,value|{'batch':self.batch(value['batch_id'])}
+        if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4]=='model-switch':
+            from .collection_handoff import distill_run, handoff_state
+            from .model_recovery import confirm_model_switch
+            from .workbench_collection import row_for
+            row=row_for(self.store,parts[3])
+            if not row or row['status']=='removed':raise ServiceError(404,'找不到该采集任务。')
+            handoff=handoff_state(self.store,row['id'])
+            run=handoff and distill_run(self.store,handoff)
+            hash_value=body.get('hash')
+            if not isinstance(hash_value,str):raise ServiceError(400,'请提供模型变更的确认编号。')
+            if not run:raise ServiceError(409,'当前没有可确认的蒸馏任务。')
+            try:
+                confirmed=self.store.get(run['id'],'model_switch_confirmations',hash_value)
+                if not confirmed:
+                    confirm_model_switch(self.store,run['id'],hash_value)
+                    self.scheduler.enqueue(run['id'],'resume')
+            except AgentError as error:raise ServiceError(409,str(error)) from None
+            return 202,{'run_id':run['id'],'hash':hash_value}
+        if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4]=='skill-review':
+            from .collection_handoff import current_skill_review, distill_run, handoff_state
+            from .learning_review import validate_learning_decision
+            from .workbench_collection import row_for
+            row=row_for(self.store,parts[3])
+            if not row or row['status']=='removed':raise ServiceError(404,'找不到该采集任务。')
+            decision={k:v for k,v in body.items() if k!='expected_version'}
+            action=decision.get('action')
+            if not isinstance(action,str) or action not in {'approve','changes','reject'}:
+                raise ServiceError(400,'请选择通过、返修或拒绝。')
+            feedback=decision.get('feedback','')
+            if not isinstance(feedback,str) or len(feedback)>10000 or (action=='changes' and not feedback.strip()):
+                raise ServiceError(400,'返修意见不能为空，意见最多 10000 字。')
+            if 'refresh_observations' in decision and (action!='changes' or type(decision['refresh_observations']) is not bool):
+                raise ServiceError(400,'仅返修时可以选择重新观察。')
+            handoff=handoff_state(self.store,row['id'])
+            run=handoff and distill_run(self.store,handoff)
+            review=current_skill_review(self.store,run['id']) if run else None
+            if not review or decision.get('hash')!=review['hash']:raise ServiceError(409,'Skill 审核已更新，请刷新后重试。')
+            result={'run_id':run['id'], 'review_id':review['id'], 'action':action}
+            prior=self.store.get(run['id'],'learning_decisions',review['id'])
+            if prior==decision:return 202,result
+            command={'review_id':review['id'],'decision':decision}
+            try:
+                validate_learning_decision(review,decision)
+                self.scheduler.enqueue(run['id'],'learning_decision',command)
+            except (AgentError, OSError, ValueError) as error:raise ServiceError(409,str(error)) from None
+            return 202,result
+        if len(parts)==6 and parts[:3]==['v1','workbench','skills'] and parts[5]=='generation':
+            from .workbench_skill_generation import start_generation
+            try:
+                return 202,start_generation(self,parts[3],parts[4],body)
+            except ServiceError:raise
+            except AgentError as error:raise ServiceError(409,str(error)) from None
+        if len(parts)==5 and parts[:3]==['v1','workbench','runs']:
+            from . import collection_handoff as handoff
+            from .workbench_data import WorkbenchView
+            from .workbench_effects import LIBRARY_GENERATION
+            ident, action = parts[3:]
+            effect = self.store.get(ident, LIBRARY_GENERATION, 'current')
+            if not effect:raise ServiceError(404,'找不到该 Skill 出图任务。')
+            try:
+                if action=='effect-cancel':
+                    return 202,handoff.cancel_effect(self.store,self.scheduler,effect,body.get('run_id'),body.get('run_version'))
+                if action=='album-copy':
+                    self.scheduler.enqueue(ident,'album_copy',body)
+                    return 202,{'run_id':ident}
+                if action=='tokens':
+                    from .model_budget import grant_tokens
+                    run=self.scheduler.run(ident)
+                    if run['status']!='waiting_input' or run['reason']!='model_budget_exceeded' or not WorkbenchView(self).token_gate(ident):
+                        raise AgentError('该任务当前没有因 token 上限暂停。')
+                    receipt,limits=grant_tokens(self.store,ident,body.get('add_tokens'))
+                    self.scheduler.enqueue(ident,'model_budget',{'scope':'run','limits':limits})
+                    return 202,{'run_id':ident,'grant':receipt}
+                if action=='final-review':
+                    if not isinstance(body.get('review_hash'),str):raise AgentError('请重新读取当前效果图审核。')
+                    return 202,handoff.review_effect(self.store,self.scheduler,ident,body.get('action'),reason=body.get('reason'),
+                                                     feedback=body.get('feedback',''),review_hash=body['review_hash'],slots=body.get('slots'),partial=body.get('partial'))
+            except AgentError as error:raise ServiceError(409,str(error)) from None
+        if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4] in {'tokens','effects','effect-cancel','effect-assets','final-review','redistill'}:
+            # Workbench-cookie actions on an item's own distillation chain; each is an explicit user click.
+            from . import collection_handoff as handoff
+            from .workbench_collection import row_for
+            row=row_for(self.store,parts[3])
+            if not row or row['status']=='removed':raise ServiceError(404,'找不到该采集任务。')
+            try:
+                if parts[4]=='redistill':
+                    config=handoff.auto_config(self.store.root)
+                    if config is None:raise AgentError('未开启自动蒸馏配置，不能重新蒸馏。')
+                    return 202,handoff.restart_distillation(self.store,self.ingress,row,config)
+                if parts[4]=='tokens':
+                    from .model_budget import grant_tokens
+                    from .workbench_data import WorkbenchView
+                    gate=WorkbenchView(self).handoff(row['run_id'],{'collection_only':True})['token_gate'] if row['run_id'] else None
+                    if not gate:raise AgentError('该任务当前没有因 token 上限暂停。')
+                    receipt,limits=grant_tokens(self.store,gate['run_id'],body.get('add_tokens'))
+                    self.scheduler.enqueue(gate['run_id'],'model_budget',{'scope':'run','limits':limits})
+                    return 202,{'run_id':gate['run_id'],'grant':receipt}
+                if parts[4]=='effect-assets':
+                    from .workbench_collection import record
+                    from .workbench_effects import target_url
+                    asset=self.upload_asset(body)
+                    record(self.store,row['id'],'effect_assets',asset.stem,{'sha256':asset.stem})
+                    return 201,{'id':asset.stem,'target_asset':asset.stem,'url':target_url(row['id'],asset.stem),
+                                'kind':'uploaded','title':'已上传商品图'}
+                if parts[4]=='effect-cancel':
+                    from .workbench_collection import CONTROL
+                    effect=self.store.get(row['id'],CONTROL,handoff.EFFECT,{})
+                    return 202,handoff.cancel_effect(self.store,self.scheduler,effect,body.get('run_id'),body.get('run_version'))
+                if parts[4]=='effects':
+                    from .workbench_effects import target_path
+                    from .workbench_history import WorkbenchHistory
+                    linked=handoff.handoff_state(self.store,row['id'])
+                    run=handoff.distill_run(self.store,linked) if linked else None
+                    approved=handoff.approved_skill(self.store,run['id']) if run else None
+                    if not approved or run['status']!='completed':
+                        raise AgentError('Skill 尚未通过审核，暂不能生成效果图。')
+                    if 'skill_sha256' in body and body['skill_sha256']!=approved['sha256']:
+                        raise AgentError('Skill 已更新，请重新确认。')
+                    history=body.get('history_image');asset=body.get('target_asset')
+                    if (history is None)==(asset is None) or not isinstance(history if history is not None else asset,str):
+                        raise AgentError('请选择一张商品图。')
+                    handoff.product_brief(body.get('product_info'))
+                    try:
+                        path=(target_path(self,row['id'],asset) if asset is not None
+                            else Path(freeze_image(self.store.root,str(WorkbenchHistory(self.store.root).file(history)))))
+                    except ServiceError as error:raise AgentError(str(error)) from None
+                    return 202,handoff.start_effect(self.store,self.scheduler,row,path,body.get('product_info'),self.store.root)
+                return 202,handoff.final_review(self.store,self.scheduler,row,body.get('action'),reason=body.get('reason'),
+                                                feedback=body.get('feedback',''),review_hash=body.get('review_hash'),slots=body.get('slots'))
+            except AgentError as error:raise ServiceError(409,str(error)) from None
         if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4] in {'verify','recheck','retry'}:
             from .workbench_collection import CONTROL, item_state, reset_check, row_for
             row=row_for(self.store,parts[3])
@@ -445,12 +612,8 @@ class Service:
             ident=self.ingress.submit(request,'production-'+digest(key)[:24])
             return 202,self.batch(ident)
         if path=="/v1/assets":
-            try:data=base64.b64decode(body["data"],validate=True)
-            except (ValueError,KeyError):raise ServiceError(400,"Expected base64 image data")
-            if len(data)>5_000_000:raise ServiceError(413,"Image is too large")
-            with tempfile.NamedTemporaryFile() as temp:
-                temp.write(data);temp.flush();path=Path(freeze_image(self.store.root,temp.name))
-            return 201,{"id":path.stem,"url":"/v1/assets/"+path.stem}
+            asset=self.upload_asset(body)
+            return 201,{"id":asset.stem,"url":"/v1/assets/"+asset.stem}
         if path=="/v1/generations":
             source=self.scheduler.run(body["source_run_id"])
             artifact=self.store.get(source["id"],"skill_artifacts",body["skill_hash"])
@@ -552,7 +715,19 @@ class Service:
         if not isinstance(body,dict):raise ServiceError(400,"Expected a JSON object")
         allowed=None
         if path=="/v1/assets":allowed={"data"}
-        elif path=='/v1/workbench/collections':allowed={'url'}
+        elif path=='/v1/workbench/collections':allowed={'url','pipeline_version'}
+        elif path.startswith('/v1/workbench/skills/') and path.endswith('/generation'):allowed={'data','product_info','sample_id','sample_sha256','album_id','album_sha256','allow_partial_plan','overlays'}
+        elif path.startswith('/v1/workbench/runs/'):
+            allowed={'tokens':{'add_tokens'},'effect-cancel':{'run_id','run_version'},'album-copy':{'hash','points'},
+                     'final-review':{'action','reason','feedback','review_hash','slots','partial'}}.get(path.rsplit('/',1)[-1],set())
+        elif path.startswith('/v1/workbench/items/') and path.endswith('/distill'):allowed={'config','brief','target_asset','product_info'}
+        elif path.startswith('/v1/workbench/items/') and path.endswith('/tokens'):allowed={'add_tokens'}
+        elif path.startswith('/v1/workbench/items/') and path.endswith('/effects'):allowed={'history_image','target_asset','product_info','skill_sha256'}
+        elif path.startswith('/v1/workbench/items/') and path.endswith('/effect-assets'):allowed={'data'}
+        elif path.startswith('/v1/workbench/items/') and path.endswith('/effect-cancel'):allowed={'run_id','run_version'}
+        elif path.startswith('/v1/workbench/items/') and path.endswith('/model-switch'):allowed={'hash'}
+        elif path.startswith('/v1/workbench/items/') and path.endswith('/skill-review'):allowed={'action','hash','feedback','refresh_observations'}
+        elif path.startswith('/v1/workbench/items/') and path.endswith('/final-review'):allowed={'action','reason','feedback','review_hash','slots'}
         elif path.startswith('/v1/workbench/items/'):allowed=set()
         elif path=='/v1/productions':allowed={'url','config','brief','target_asset','product_info'}
         elif path=="/v1/generations":allowed={"source_run_id","skill_hash","mode","brief","target_asset","config","budget"}
@@ -570,7 +745,7 @@ class Service:
                     "replace-link":{"value","brand","category","product_id","series","substyle"}}.get(pieces[3])
             elif pieces[1]=="tasks":allowed={"alias","namespace"}
             elif pieces[1]=="budgets":allowed={"limits"}
-        if path.startswith('/v1/workbench/items/') and body:raise ServiceError(400,"Unknown request fields")
+        if path.startswith('/v1/workbench/items/') and not path.endswith(('/distill','/tokens','/effects','/final-review','/skill-review','/model-switch','/effect-assets','/effect-cancel')) and body:raise ServiceError(400,"Unknown request fields")
         if allowed is not None and set(body)-allowed-{"expected_version"}:raise ServiceError(400,"Unknown request fields")
         fingerprint=digest({"path":path,"body":body})
         parts=path.strip("/").split("/")

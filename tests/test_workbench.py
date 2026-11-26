@@ -1,3 +1,4 @@
+import pytest
 import hashlib
 import re
 import subprocess
@@ -110,7 +111,7 @@ def test_business_overview_submits_collection_without_models(tmp_path, monkeypat
     def collect(platform, *, session=None):
         assert session.identity is not None
         assert platform.options['seed_url'] == seed
-        assert platform.options['discovery_count'] == 4
+        assert platform.options['discovery_count'] == 5
         directory=platform.directory
         directory.mkdir(parents=True)
         products=[]
@@ -143,6 +144,9 @@ def test_business_overview_submits_collection_without_models(tmp_path, monkeypat
             expect(submit_button).to_be_visible()
             expect(page.locator('#token, input[type=file]')).to_have_count(0)
             assert page.evaluate("fetch('/v1/snapshot').then(r => r.status)") == 401
+            # 启动付费蒸馏不是工作台 cookie 可执行的操作，必须持有 Bearer 授权。
+            assert page.evaluate("""fetch('/v1/workbench/items/any/distill',{method:'POST',headers:{'Content-Type':'application/json','Idempotency-Key':'x'},
+                body:'{}'}).then(r => r.status)""") == 401
             assert call(server,'POST','/v1/workbench/session',auth=False,headers={'Origin':'https://outside.invalid'})[0]==403
 
             link.fill('mock://catalog/QueueTest/footwear/seed')
@@ -160,9 +164,17 @@ def test_business_overview_submits_collection_without_models(tmp_path, monkeypat
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
             cookies.append({'name':'tracknick','value':'fixture-nick','domain':'.taobao.com'})
             expect(page.locator('#queue')).to_contain_text('实采验证 鞋履',timeout=12000)
-            expect(page.locator('#queue .state')).to_have_text('已完成',timeout=12000)
+            # 只完成采集不算任务完成：显示完整六节点，蒸馏等待授权，不会自动花费。
+            expect(page.locator('#queue .state')).to_have_text('待蒸馏',timeout=12000)
             assert checks==[seed] and sum(name=='launch' for name,_ in launches)==1
-            expect(page.locator('#workflow .route li')).to_have_count(2)
+            route=page.locator('#workflow .route li')
+            expect(route).to_have_count(5)
+            expect(route.locator('strong')).to_have_text(['任务准备','链接校验','素材采集','风格蒸馏','Skill 审核'])
+            expect(route.locator('small')).to_have_text(['已完成','已通过',re.compile(r'^已采集 \d+/\d+$'),'已采集，待蒸馏','未开始'])
+            expect(page.locator('#workflow [aria-current=step]')).to_have_attribute('data-phase','learn')
+            expect(page.locator('#workflow .task-outputs')).to_be_visible()
+            expect(page.locator('#queue-summary')).to_contain_text('已完成0')
+            chain_ui(page,server)
             run=call(server,'GET','/v1/runs')[1]['runs'][0]
             assert run['status']=='completed' and run['model_budget']['calls']==[]
             assert not run['provider_usage'] and len(run['artifacts'])==5
@@ -188,6 +200,139 @@ def test_business_overview_submits_collection_without_models(tmp_path, monkeypat
             browser.close()
     finally:
         server.shutdown();server.server_close();thread.join()
+
+
+def chain_ui(page,server):
+    """蒸馏后的三个人工操作：token 授权、生成效果图、最终确认，各自只在对应状态出现并提交用户填写的内容。"""
+    import json
+    state={'chain_state':'distill_paused','token_gate':{'run_id':'run-d','used':2_000_100,'reserved':0,'ceiling':2_000_000,'max_total':4_000_000,'max_add':2_000_000}}
+    posts=[]
+    def detail(route):
+        # 页面的同源 cookie 请求换成 Bearer 读取真实详情，再叠加待测状态。
+        from urllib.parse import urlsplit
+        data=call(server,'GET',urlsplit(route.request.url).path+'?view=collection')[1]
+        if data.get('collection_only'):data|=state
+        route.fulfill(status=200,content_type='application/json',body=json.dumps(data))
+    def write(route):
+        posts.append((route.request.url.rsplit('/',1)[-1],json.loads(route.request.post_data)))
+        route.fulfill(status=202,content_type='application/json',body='{}')
+    runs=re.compile(r'/v1/workbench/runs/[^/?]+(\?.*)?$')
+    page.route(runs,detail)
+    for action in ('tokens','effects','final-review','redistill','effect-cancel'):page.route('**/v1/workbench/items/*/'+action,write)
+    workflow=page.locator('#workflow')
+    expect(workflow).to_contain_text('已达 token 上限',timeout=10000)
+    expect(workflow).to_contain_text('已使用 2,000,100 / 上限 2,000,000')
+    workflow.get_by_label('追加 tokens').fill('300000')
+    with page.expect_response(lambda r:r.request.method=='POST' and '/v1/workbench/items/' in r.url):
+        workflow.get_by_role('button',name='允许继续').click()
+    assert posts[-1]==('tokens',{'add_tokens':300000})
+    state.clear();state.update(chain_state='skill_review', skill_review={'id':'review-1','hash':'skill-hash','status':'pending'})
+    skill_route='**/v1/workbench/items/*/skill'
+    skill={'review':{'id':'review-1','hash':'skill-hash','status':'pending'},'artifact':{'sha256':'abc'},
+           'rules':[],'recipes':[],'templates':[],'usage':[],'risks':[],'processing_log':[]}
+    page.route(skill_route,lambda route:route.fulfill(json=skill))
+    panel=workflow.get_by_role('region',name='Skill 审核')
+    expect(panel.locator('.audit-stat-grid strong')).to_have_text(['0','0','0'],timeout=10000)
+    expect(panel.get_by_role('button',name='返修',exact=True)).to_be_enabled()
+    expect(workflow.get_by_role('region',name='生成参考效果图')).to_have_count(0)
+    page.once('dialog',lambda dialog:dialog.dismiss())
+    panel.get_by_role('button',name='拒绝').click()
+    assert posts[-1][0]=='tokens'
+    panel.get_by_role('button',name='返修',exact=True).click()
+    expect(panel.get_by_role('button',name='提交返修')).to_be_disabled()
+    panel.get_by_label('返修意见').fill('核对标签字重')
+    panel.get_by_label('重新观察已冻结的图片').check()
+    page.route('**/v1/workbench/items/*/skill-review',write)
+    with page.expect_response(lambda r:r.request.method=='POST' and r.url.endswith('/skill-review')):
+        panel.get_by_role('button',name='提交返修').click()
+    assert posts[-1]==('skill-review',{'action':'changes','hash':'skill-hash','feedback':'核对标签字重','refresh_observations':True})
+    skill['review']['status']='approved'
+    state.clear();state.update(chain_state='completed',can_generate=True,
+        skill_review={'id':'review-1','hash':'skill-hash','status':'approved','sha256':'abc0123456'})
+    expect(panel).to_contain_text('已通过',timeout=10000)
+    expect(workflow.get_by_role('region',name='效果图',exact=True)).to_have_count(0)
+    sample='60a90e7c38281caa0e68897c0263a69bfb25687db1a0e8fb19c6b5e9a07245aa.png'
+    asset={'url':'/v1/workbench/history/'+sample}
+    run_state={'id':'run-e','brand':'示例','category':'Polo','source_id':'run-d','skill_sha256':'abc0123456',
+        'status':'running','skill_run':True,'effect_owner':'fixture','steps':[{'key':'gallery','label':'生成主图','state':'active'}]}
+    page.route('**/v1/workbench/skill-runs',lambda route:route.fulfill(json={'runs':[run_state]}))
+    page.route('**/v1/workbench/skill-runs/run-e',lambda route:route.fulfill(json=run_state))
+    page.get_by_role('link',name='全部 Skill').click()
+    workflow=page.locator('#skill-workflow')
+    made={'run_id':'run-e','stage':'生成效果图','status':'running','reason':None,'verdict':None,'progress':{'done':1,'total':3},
+          'used_tokens':730,'image_calls':1,'cost':'0.13','currency':'credit','version':3,'outputs':[]}
+    run_state.update(chain_state='generating',effect=made)
+    expect(workflow.get_by_role('progressbar',name='出图进度')).to_have_attribute('value','1',timeout=10000)
+    made['progress']['done']=2
+    expect(workflow.get_by_role('progressbar',name='出图进度')).to_have_attribute('value','2',timeout=10000)
+    page.once('dialog',lambda dialog:dialog.dismiss())
+    workflow.get_by_role('button',name='取消生成').click()
+    assert posts[-1][0]=='skill-review'
+    page.once('dialog',lambda dialog:dialog.accept())
+    with page.expect_response(lambda r:r.request.method=='POST' and r.url.endswith('/effect-cancel')):
+        workflow.get_by_role('button',name='取消生成').click()
+    assert posts[-1]==('effect-cancel',{'run_id':'run-e','run_version':3})
+    run_state.update(chain_state='effect_failed',status='failed',effect=made|{'status':'failed','cost':'0','reason_text':'启动失败：种子链接不一致'})
+    expect(workflow.locator('.effect-error')).to_contain_text('种子链接不一致',timeout=10000)
+    expect(workflow.locator('.effect-error')).to_contain_text('未产生费用')
+    run_state.update(chain_state='effect_review',final_review={'run_id':'run-e','review_id':'r1','slots':['s1','s2']},effect=made|{'status':'waiting_input','reason':'image_set_review','verdict':None})
+    expect(workflow.get_by_role('button',name='通过')).to_be_visible(timeout=10000)
+    workflow.get_by_label('返修原因').select_option('美工排版')
+    workflow.get_by_label('意见').fill('标题字号过大')
+    with page.expect_response(lambda r:r.request.method=='POST' and '/v1/workbench/items/' in r.url):
+        workflow.get_by_role('button',name='返修').click()
+    assert posts[-1]==('final-review',{'action':'changes','feedback':'标题字号过大','reason':'美工排版'})
+    # B10: main-image batch review — side-by-side slots, counts, forecast confirm, slot-level repair.
+    forecast={'batch':'detail','label':'详情图','occurrences':21,'plan_calls':6,'image_calls':21,'tokens':412345,
+              'used':{'tokens':180000,'image_calls':6},'remaining':{'tokens':1820000,'image_calls':36},
+              'limits':{'tokens':2000000,'image_calls':42},'sufficient':True}
+    comparison=[{'slot':f'slot-00{i}','position':i,'title':f'主图{i}','blocked_reason':'背面不可见' if i==6 else '',
+                 'source_url':asset['url'],'output_url':None if i==6 else asset['url']} for i in range(1,7)]
+    batch_review={'run_id':'run-e','review_id':'image-set-batch-gallery-1','hash':'hb','slots':[f'slot-00{i}' for i in range(1,6)],
+                  'batch':{'name':'gallery','label':'主图','next':'detail','next_label':'详情图','occurrences':6,'next_occurrences':21},
+                  'next_batch':forecast,'planned':6,'blocked':1,'generated':5,'comparison':comparison}
+    run_state.update(chain_state='effect_batch_review',final_review=batch_review,
+                               effect=made|{'status':'waiting_input','reason':'image_batch_review','verdict':None})
+    card=workflow.locator('.batch-review')
+    expect(card).to_contain_text('主图已生成，是否继续生成详情图',timeout=10000)
+    expect(card).to_contain_text('计划 6 / 可出 5 / 拦截 1')
+    expect(card.locator('.batch-slot')).to_have_count(6)
+    expect(card.locator('.batch-slot.blocked')).to_contain_text('已拦截：背面不可见')
+    card.get_by_role('button',name='通过并生成详情图').click()
+    confirm=page.get_by_role('dialog',name='确认继续生成详情图')
+    expect(confirm).to_contain_text('412,345 tokens')
+    expect(confirm).to_contain_text('21 次图片调用')
+    confirm.get_by_role('button',name='取消',exact=True).click()
+    assert posts[-1][0]=='final-review' and posts[-1][1]['action']=='changes'  # 取消不提交
+    card.locator('input[data-slot="slot-002"]').check()
+    expect(card.get_by_role('button',name='返修所选 1 张')).to_be_visible()
+    with page.expect_response(lambda r:r.request.method=='POST' and '/v1/workbench/items/' in r.url):
+        card.get_by_role('button',name='返修所选 1 张').click()
+    assert posts[-1]==('final-review',{'action':'changes','feedback':'','reason':'保真','review_hash':'hb','slots':['slot-002']})
+    card.get_by_role('button',name='通过并生成详情图').click()
+    with page.expect_response(lambda r:r.request.method=='POST' and '/v1/workbench/items/' in r.url):
+        page.get_by_role('dialog',name='确认继续生成详情图').get_by_role('button',name='确认继续').click()
+    assert posts[-1]==('final-review',{'action':'continue','feedback':'','review_hash':'hb'})
+    run_state['final_review']=batch_review|{'next_batch':forecast|{'sufficient':False}}
+    expect(card).to_contain_text('剩余额度不足，不能继续',timeout=10000)
+    expect(card.get_by_role('button',name='通过并生成详情图')).to_be_disabled()
+    page.get_by_role('link',name='任务总览').click()
+    workflow=page.locator('#workflow')
+    state.clear();state.update(chain_state='distill_ended',distill={'batch_id':'b','run_id':'run-d','status':'cancelled','reason':'user_cancelled','item_status':'linked','learning_only':True,'auto':True},can_redistill=True)
+    expect(workflow.get_by_role('button',name='重新蒸馏')).to_be_visible(timeout=10000)
+    expect(workflow).to_contain_text('沿用同一份已采集的商品集合')
+    with page.expect_response(lambda r:r.request.method=='POST' and '/v1/workbench/items/' in r.url):
+        workflow.get_by_role('button',name='重新蒸馏').click()
+    assert posts[-1]==('redistill',{})
+    assert [name for name,_ in posts]==['tokens','skill-review','effect-cancel','final-review','final-review','final-review','redistill']  # 只有用户点击才会提交
+    state.clear()
+    page.unroute(runs)
+    page.unroute(skill_route)
+    page.unroute('**/v1/workbench/skill-runs')
+    page.unroute('**/v1/workbench/skill-runs/run-e')
+    page.unroute('**/v1/workbench/items/*/skill-review')
+    for action in ('tokens','effects','final-review','redistill','effect-cancel'):page.unroute('**/v1/workbench/items/*/'+action)
+    expect(workflow.locator('.chain-panel')).to_have_count(0,timeout=10000)
 
 
 def test_batch_production_ui_contract_creates_two_brand_runs(server):
@@ -347,3 +492,28 @@ def test_business_workbench_reads_capture_checkpoints_without_counting_partial_p
             assert call(server,'GET',photo['url'])[0]==404
     finally:
         store.close()
+
+
+def test_overrun_uses_the_frozen_request_limit_and_chinese_reason(tmp_path):
+    from visual_style_agent.domain import AgentConfig,NeedsInput
+    from visual_style_agent.engine import Agent
+    from visual_style_agent.model_budget import ModelLedger
+    from visual_style_agent.service import Service
+    from visual_style_agent.workbench_data import WorkbenchView
+    from visual_style_agent.workbench_reasons import reason_fields
+    from test_v4_learning import policy,usage
+
+    data=tmp_path/'data'
+    a=Agent(data);service=Service(data)
+    try:
+        budget=policy(per_request_output_tokens=20000)
+        config=AgentConfig(model_budget=budget)
+        job=a.create(config)
+        ledger=ModelLedger(a.store)
+        ledger.reserve(job,'frozen:1','seed-initialize','mock-style-v1',40,100,budget,config.limits)
+        with pytest.raises(NeedsInput):ledger.settle(job,'frozen:1',usage(completion_tokens=101))
+        row=WorkbenchView(service).call_overrun(job)
+        assert row['configured_output']==20000 and row['reserved_output']==100 and row['used']==131
+        assert reason_fields('model_call_overrun')=={'reason_text':'单次调用超出预留','reason_detail':None}
+        assert reason_fields('fixture error')=={'reason_text':'其他原因','reason_detail':'fixture error'}
+    finally:a.close();service.close()

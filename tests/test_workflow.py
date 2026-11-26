@@ -238,6 +238,20 @@ def test_model_cannot_cite_uncollected_evidence():
                       "evidence":["invented"],"exceptions":[]}],
            "support_products":["seed"],"validation_status":"mock_only","is_mock":True}
     with pytest.raises(AgentError,match="outside"):validate_style(style,[{"id":"seed"}])
+    style["rules"][0]["evidence"]=["invented:1"]
+    with pytest.raises(AgentError,match="outside"):validate_style(style,[{"id":"seed"}])
+
+
+def test_image_level_evidence_is_credited_to_its_studied_product():
+    from visual_style_agent.skills import validate_style
+    rule={"id":"r1","layer":"brand_visual","dimension":"lighting","instruction":"test","evidence":["seed:1","seed:3"],"exceptions":[]}
+    style={"rules":[rule],"support_products":["seed"],"validation_status":"mock_only","is_mock":True,
+           "missing_dimensions":["product","layout","detail","outfit"],"missing_layers":["category","task_recipe"]}
+    assert validate_style(style,[{"id":"seed"}],{"seed:1","seed:3"})["rules"][0]["evidence"]==["seed"]
+    # Without a registered image number the id stays foreign; the error lists the allowed product ids.
+    with pytest.raises(AgentError,match="seed:3.*allowed product ids: seed"):
+        validate_style(style,[{"id":"seed"}],{"seed:1"})
+    with pytest.raises(AgentError,match="outside"):validate_style(style,[{"id":"seed"}])
 
 
 def test_stage_budget_persists_and_can_be_explicitly_increased(agent):

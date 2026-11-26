@@ -59,6 +59,21 @@ def apply_delta(parent,delta,products):
     return result,changes
 
 
+def apply_reference_delta(parent,delta,products,comparison):
+    """A single new product can contribute evidence without erasing earlier product rules."""
+    baseline={r['id']:r for r in parent['rules']}
+    ident=comparison['product_id']
+    for rule in delta['upsert_rules']:
+        previous=baseline.get(rule['id'])
+        if ident not in rule['evidence'] or previous and not set(previous['evidence'])<=set(rule['evidence']):
+            raise AgentError('Round rule updates need current evidence and must retain previously cited products')
+    result,changes=apply_delta(parent,delta|{'remove_rules':[]},products)
+    for rule in result['rules']:
+        if rule['id'] in comparison['supported'] and ident not in rule['evidence']:
+            rule['evidence'].append(ident)
+    return result,changes|{'deferred_removals':[r['id'] for r in delta['remove_rules']]}
+
+
 def revision_evidence(store,job,evidence,revision):
     rows={r['revision']:r for r in evidence.get('revisions',[])}
     for row in store.records(job,'learning_revisions'):

@@ -32,7 +32,10 @@ def draw_labels(canvas,selection):
         elif shape in {'text','none','纯文字','无底色'}:method=None
         else:raise NeedsInput('label_design','This label shape needs an explicit supported design; no shape was guessed')
         stroke=1 if label['font_weight']=='bold' else 0
-        padding=max(1,round(min(w,h)*.06));available=w-2*padding-2*stroke
+        padding=max(1,round(min(w,h)*.06))
+        italic=label.get('font_style')=='italic'
+        slant=round(font.size*.25) if italic else 0
+        available=w-2*padding-2*stroke-slant
         lines=[]
         for paragraph in label['text'].split('\n'):
             line=''
@@ -49,13 +52,20 @@ def draw_labels(canvas,selection):
         if method and background is not None:method((x,y,x+w,y+h),fill=background,**({'radius':radius} if radius is not None else {}))
         cursor=y+padding
         for line in lines:
-            length=draw.textlength(line,font=font)
+            length=draw.textlength(line,font=font)+slant
             left=x+padding if label['alignment']=='left' else x+(w-length)/2 if label['alignment']=='center' else x+w-padding-length if label['alignment']=='right' else None
             if left is None:raise NeedsInput('label_design','Choose an explicit label alignment')
-            draw.text((round(left),cursor),line,font=font,fill=foreground,anchor='lt',stroke_width=stroke)
+            if italic and line:
+                glyphs=Image.new('L',(max(1,round(length))+2*stroke+2,line_height+2*stroke+2))
+                ImageDraw.Draw(glyphs).text((stroke,stroke),line,font=font,fill=255,anchor='lt',stroke_width=stroke)
+                glyphs=glyphs.transform(glyphs.size,Image.Transform.AFFINE,
+                    (1,.25,-slant,0,1,0),resample=Image.Resampling.BICUBIC)
+                canvas.paste(foreground,(round(left),cursor),glyphs)
+            else:
+                draw.text((round(left),cursor),line,font=font,fill=foreground,anchor='lt',stroke_width=stroke)
             cursor+=line_height+spacing
         layers.append({'box_pixels':[x,y,w,h],'text':label['text'],'font_sha256':font_asset['sha256'],'font_size':font.size,
-                       'alignment':label['alignment'],'shape':shape,'line_count':len(lines),'corner_radius_px':radius,
+                       'alignment':label['alignment'],**({'font_style':label['font_style']} if 'font_style' in label else {}),'shape':shape,'line_count':len(lines),'corner_radius_px':radius,
                        'font_match_verified':False,'note':'Configured local font; rounded corner radius uses a fixed 20% of the shorter edge, not a source measurement'})
     return layers
 

@@ -16,8 +16,8 @@ from visual_style_agent.storage import single_task_lock
 from visual_style_agent.worker import Worker
 
 
-@pytest.mark.parametrize('restricted,short,unclassified',[(False,False,False),(True,False,False),(False,True,False),(False,False,True)])
-def test_homepage_collection_reuses_the_verified_tab_and_archived_images(tmp_path,monkeypatch,restricted,short,unclassified):
+@pytest.mark.parametrize('restricted,short,unclassified,auto',[(False,False,False,False),(True,False,False,False),(False,True,False,False),(False,False,True,False),(False,False,False,True)])
+def test_homepage_collection_reuses_the_verified_tab_and_archived_images(tmp_path,monkeypatch,restricted,short,unclassified,auto):
     monkeypatch.setenv('VSA_TMALL_LIVE_ENABLED','1')
     monkeypatch.setenv('VSA_TMALL_PROFILE',str(tmp_path/'profile'))
     monkeypatch.setattr(socket,'getaddrinfo',lambda *args,**kwargs:pytest.fail('Offline fixture attempted DNS'))
@@ -140,24 +140,214 @@ def test_homepage_collection_reuses_the_verified_tab_and_archived_images(tmp_pat
         assert len(activity['navigation_times'])==len(navigated)==len(metrics['navigations'])+1+int(restricted)
         assert cdn(1100) not in downloads and downloads.count(cdn(3000))==1
         receipt=json.loads((assets/'reference-set.json').read_bytes())
-        assert receipt['canonical_ids']==['tmall:100','tmall:101','tmall:102','tmall:103','tmall:104'][:3 if short else 5]
+        assert receipt['canonical_ids']==['tmall:100','tmall:101','tmall:102','tmall:103','tmall:104','tmall:105'][:3 if short else 6]
         assert receipt['insufficient_products'] is short
         from visual_style_agent.workbench_data import WorkbenchView
         shortfall=WorkbenchView(service).overview()['jobs'][0].get('shortfall')
-        assert shortfall==({'collected':3,'target':5,'candidates':2,'checked':2,'rejections':[]} if short else None)
+        assert shortfall==({'collected':3,'target':6,'candidates':2,'checked':2,'rejections':[]} if short else None)
         # 页面品类只能靠标题推断时，同店不限品类范围记为未分类，仍要求品牌、店铺与货号。
         if not short:
             assert json.loads((assets/'103.source.json').read_bytes())['category']==('unclassified' if unclassified else '羽绒服')
         assert receipt['model_calls']==receipt['image_generation_calls']==0
-        assert len(receipt['product_archives'])==(3 if short else 5)
+        assert len(receipt['product_archives'])==(3 if short else 6)
         variants=json.loads((assets/'100.source.json').read_bytes())['variants']
         first,second=variants['skus']
         assert first['images'][0]['source_url']==cdn(3000) and first['skc_id']=='1001'
         assert second['missing_image'] and second['skc_id'] is None
         assert variants['skcs'][0]['images']==first['images']
         assert service.store.db.execute('SELECT COUNT(*) FROM resource_pauses').fetchone()[0]==0
+        if auto:
+            auto_distill_from_collection(monkeypatch,tmp_path,service,worker,legacy,item,navigated,downloads)
+        elif not (restricted or short):
+            distill_from_collection(monkeypatch,service,worker,legacy,item,navigated,downloads)
     finally:
         legacy.close();worker.close();service.close()
+
+
+# Per-call token estimates frozen from the adidas distillation config (2026-11-23).
+UNIT_ESTIMATES={"analyze_target":{"input_tokens":2482,"output_tokens":239},"author":{"input_tokens":12823,"output_tokens":6144},"choose":{"input_tokens":855,"output_tokens":116},"compare":{"input_tokens":6570,"output_tokens":2048},"evaluate":{"input_tokens":12000,"output_tokens":4096},"evaluate_set":{"input_tokens":12000,"output_tokens":6144},"evaluate_style":{"input_tokens":6000,"output_tokens":2048},"initialize":{"input_tokens":2689,"output_tokens":2016},"observe":{"input_tokens":15189,"output_tokens":4566},"observe_collection":{"input_tokens":5000,"output_tokens":1000},"organize_collection":{"input_tokens":12000,"output_tokens":3000},"plan_set":{"input_tokens":32000,"output_tokens":6144},"revise":{"input_tokens":6935,"output_tokens":6144},"synthesize":{"input_tokens":19784,"output_tokens":6144}}
+
+
+def distill_config(estimates=True):
+    from test_production_learning import optimization
+    from visual_style_agent.domain import AgentConfig
+    relay=str(Path(__file__).resolve().parents[1]/'services/pi-runner/providers/relay-chat.mjs')
+    cap={'input_tokens':2_000_000,'output_tokens':2_000_000,'amount':'60'}
+    profile=lambda model:{'model_id':model,'provider_module':relay,'model_location':'remote','provider_options':{'max_tokens':8192}}
+    return AgentConfig.model_validate({'execution':'custom','learning_only':True,'learning_images':True,'image_adapter':'disabled',
+        'limits':{'image_calls':0,'model_requests':1000},'allow_remote_assets':True,'total_token_limit':2_000_000,
+        'text_model':profile('glm-5.3'),'vision_model':profile('qwen3.5-omni-plus'),
+        'model_budget':{'currency':'credit','per_request_input_tokens':300000,'per_request_output_tokens':8192,'run':cap,'task':cap,'batch':cap,
+            'prices':{'glm-5.3':{'input_per_million':'1.18','output_per_million':'4.12'},'qwen3.5-omni-plus':{'input_per_million':'1.03','output_per_million':'5.88'}}},
+        'learning_optimization':optimization(forecast={'unit_estimates':UNIT_ESTIMATES} if estimates else {})}).model_dump(mode='json')
+
+
+def distill_from_collection(monkeypatch,service,worker,links,item,navigated,downloads):
+    """采集完成 → 授权蒸馏：复用已冻结的六款商品，不再打开天猫页面，启动前展示预估费用。"""
+    from visual_style_agent.pi_runtime import PiRuntime
+    monkeypatch.setenv('VSA_RELAY_LIVE_ENABLED','1');monkeypatch.setenv('VSA_RELAY_API_KEY','offline-dummy')
+    visited=(list(navigated),list(downloads))
+    path='/v1/workbench/items/'+item+'/distill'
+    from visual_style_agent.collection_handoff import collected_set,distill_request
+    from visual_style_agent.learning_forecast import start_estimate
+    from visual_style_agent.domain import AgentConfig
+    from visual_style_agent.workbench_collection import row_for
+    ceiling=distill_request(collected_set(service.store,row_for(service.store,item)),distill_config(False))
+    ceiling=start_estimate(service.store,AgentConfig.model_validate(ceiling['config']))
+    assert not ceiling['within_limits'] and ceiling['total']['tokens']>2_000_000  # 超出额度会在启动前如实显示
+    from visual_style_agent.workbench_data import WorkbenchView
+    view=WorkbenchView(service);source=row_for(service.store,item)['run_id']
+    labels=lambda ident:[view.detail(ident)['phases'][key]['label'] for key in ('prepare','validate','capture','learn','generate','review')]
+    assert labels(source)==['已完成','已通过','已采集 6/6','已采集，待蒸馏','未开始','未开始']
+    assert view.job_summary(view.job(source))['distill'] is None
+    status,handoff=service.write(path,{'config':distill_config()},'distill-once')
+    assert status==202 and handoff['product_count']==6
+    assert service.write(path,{'config':distill_config()},'distill-twice')[1]['batch_id']==handoff['batch_id']
+    assert links.once()['reason']=='frozen_collection_evidence'
+    run_id=service.batch(handoff['batch_id'])['runs'][0]['id'];run=service.run(run_id)
+    assert run['reason']=='production_start' and run['production_start']['products']==6
+    estimate=run['production_start']['estimate']
+    assert estimate['within_limits'] and estimate['total']['tokens']>0 and estimate['currency']=='credit'
+    from visual_style_agent.learning_forecast import workload
+    frozen_config=AgentConfig.model_validate(service.scheduler.run(run_id)['config'])
+    assert 'choose' not in workload(service.store,run_id,frozen_config)['distill']
+    assert worker.once() is None  # 未经授权启动，不会产生模型调用
+    # 采集任务那一行代表整条链路；蒸馏任务不再单独占一行，且不显示“已完成”。
+    assert [row['id'] for row in view.overview()['jobs']]==[source]
+    linked=view.job_summary(view.job(source))['distill']
+    assert linked['run_id']==run_id and (linked['status'],linked['reason'])==('waiting_input','production_start')
+    assert labels(source)==['已完成','已通过','已采集 6/6','待确认启动','待补商品图','未开始']  # 未提供目标商品图：效果图节点如实提示
+    assert labels(run_id)[2:4]==['沿用已采集 6/6','待确认启动'] and view.detail(run_id)['source_run']==source
+    assert len(view.detail(run_id)['collection']['products'])==6
+    calls=[]
+    def stop(self,key,task,payload):
+        calls.append((key,task))
+        if key=='seed-observe':
+            return {'product_id':'seed','asset_ids':['seed'],'facts':['fixture seed'],'is_mock':False}
+        if key=='seed-initialize':
+            return {'support_products':['seed'],'validation_status':'unvalidated','is_mock':False,
+                    'missing_dimensions':['product','lighting','detail','outfit'],'missing_layers':['category','task_recipe'],
+                    'rules':[{'id':'layout','instruction':'fixture rule','dimension':'layout','layer':'brand_visual','evidence':['seed']}]}
+        assert (key,task,payload['product']['id'])==('round-1-observe','observe','101')
+        raise NeedsInput('fixture_stop','Stop after selecting the first frozen reference')
+    monkeypatch.setattr('visual_style_agent.collection_refinement.analyze_collection',lambda *args,**kwargs:None)
+    monkeypatch.setattr(PiRuntime,'run',stop)
+    service.write(f'/v1/runs/{run_id}/production-start',{},'start-distill',run['version'])
+    result=worker.once()
+    assert result['id']==run_id and result['reason']=='fixture_stop'
+    assert calls==[('seed-observe','observe'),('seed-initialize','initialize'),('round-1-observe','observe')]
+    phases=view.detail(source)['phases']
+    assert phases['learn']['state']=='waiting_input' and phases['learn']['reason']=='fixture_stop'
+    assert phases['review']['label']=='未开始'  # 未经最终人工确认，绝不显示已完成
+    assert (navigated,downloads)==visited  # 蒸馏没有重新采集
+    config=service.store.job(run_id)['config']
+    assert config['platform_adapter']=='visual_style_agent.frozen_platform:FrozenPlatform' and config['reference_count']==5
+    assert config['platform_options']['reference_manifest_sha256']==handoff['manifest_sha256']
+    from visual_style_agent.adapters import Tools
+    from visual_style_agent.domain import AgentError
+    from visual_style_agent.frozen_platform import FrozenPlatform
+    frozen=FrozenPlatform(config['platform_options'])
+    assert len(frozen.discover(frozen.collect('seed')))==5  # 品牌级：六款全部参与，不按品类过滤
+    tools=Tools(service.store,run_id,AgentConfig.model_validate(config))
+    assert [tools.collect(p['id'])['category'] for p in frozen.products]==[p['category'] for p in frozen.products]
+    # A changed source receipt is rejected even when the top-level manifest still has its original hash.
+    source_receipt=Path(frozen.products[-1]['asset']).with_suffix('.source.json')
+    source_receipt.write_bytes(source_receipt.read_bytes()+b'\n')
+    with pytest.raises(AgentError,match='Frozen product archive changed'):
+        FrozenPlatform(config['platform_options'])
+    with pytest.raises(AgentError,match='Frozen product archive changed'):
+        frozen.collect(frozen.products[-1]['id'])
+
+
+def auto_distill_from_collection(monkeypatch,tmp_path,service,worker,links,item,navigated,downloads):
+    """首个已完成采集自动进入蒸馏；token 达上限时暂停，用户填写追加额度并点【允许继续】后接着跑。"""
+    from visual_style_agent.pi_runtime import PiRuntime
+    from visual_style_agent.workbench_collection import row_for
+    from visual_style_agent.workbench_data import WorkbenchView
+    from visual_style_agent.service import ServiceError
+    monkeypatch.setenv('VSA_RELAY_LIVE_ENABLED','1');monkeypatch.setenv('VSA_RELAY_API_KEY','offline-dummy')
+    visited=(list(navigated),list(downloads))
+    source=row_for(service.store,item)['run_id']
+    view=WorkbenchView(service)
+    assert worker.auto_distill() is None  # 没有 auto-distill.json 时不自动蒸馏
+    config_path=tmp_path/'auto-distill.json'
+    config_path.write_text(json.dumps(distill_config()))
+    monkeypatch.setenv('VSA_AUTO_DISTILL_CONFIG',str(config_path))
+    started=worker.auto_distill()
+    assert started['action']=='started' and started['item']==item
+    linked=view.job_summary(view.job(source))['distill']
+    assert linked['auto'] and linked['run_id'] is None
+    assert worker.auto_distill()=={'action':'waiting_validation','item':item}  # 同一时间只有一个蒸馏
+    assert links.once()['reason']=='frozen_collection_evidence'
+    calls=[]
+    def capped(self,key,task,payload):
+        calls.append(task)
+        if len(calls)==1:
+            from visual_style_agent.model_budget import ModelLedger
+            # 真实的上限暂停总发生在已有预留之后：先登记一次调用，账户随之建立。
+            ModelLedger(self.store).reserve(self.job,'fixture-call',key,'glm-5.3',1000,100,self.config.model_budget,self.config.limits)
+            raise NeedsInput('model_budget_exceeded','Run token ceiling reached')
+        raise NeedsInput('fixture_stop','Stop after the grant resumed the run')
+    monkeypatch.setattr(PiRuntime,'run',capped)
+    result=worker.once()  # 自动确认启动后由同一个 worker 领取执行，无需人工点击启动
+    run_id=result['id']
+    assert worker.last_auto['action']=='confirmed_start' and worker.last_auto['run_id']==run_id
+    assert result['reason']=='model_budget_exceeded' and len(calls)==1
+    job=service.store.job(run_id)['config']
+    assert job['total_token_limit']==2_000_000 and job['learning_optimization']['forecast'] is None
+    assert all(cap['tokens']>=4_000_000 for name,cap in job['learning_optimization']['budgets'].items() if name!='render')
+    summary=view.job_summary(view.job(source))
+    gate=summary['token_gate']
+    assert gate['run_id']==run_id and gate['ceiling']==2_000_000 and gate['max_add']==2_000_000
+    assert view.detail(source)['phases']['learn']['label']=='已达 token 上限，待授权'
+    assert worker.auto_distill()['action']=='active' and worker.once() is None  # 暂停期间不领取、不再自动启动
+    path='/v1/workbench/items/'+item+'/tokens'
+    for bad in (0,-1,'500000',1.5,2_000_001):
+        with pytest.raises(ServiceError) as error:service.write(path,{'add_tokens':bad},'bad-'+str(bad))
+        assert error.value.status==409
+    with pytest.raises(ServiceError):service.write(path,{'add_tokens':1000,'extra':1},'extra')
+    status,granted=service.write(path,{'add_tokens':500_000},'grant-once')
+    assert status==202 and granted['run_id']==run_id and granted['grant']['after']==2_500_000
+    assert granted['grant']['usage_and_reservations_retained']
+    assert service.store.job(run_id)['config']['total_token_limit']==2_500_000
+    assert view.job_summary(view.job(source))['token_gate'] is None or service.run(run_id)['status']=='queued'
+    result=worker.once()
+    assert result['id']==run_id and result['reason']=='fixture_stop' and len(calls)==2
+    assert service.store.job(run_id)['config']['total_token_limit']==2_500_000
+    assert json.loads(service.store.db.execute('SELECT config FROM runs WHERE id=?',(run_id,)).fetchone()[0])['total_token_limit']==2_500_000
+    with pytest.raises(ServiceError):service.write(path,{'add_tokens':1000},'grant-twice')  # 已不在 token 暂停
+    summary=view.job_summary(view.job(source))
+    assert not summary['can_generate'] and summary['effect'] is None and summary['final_review'] is None
+    with pytest.raises(ServiceError) as error:
+        service.write('/v1/workbench/items/'+item+'/effects',{'history_image':'x.png','product_info':{'category':'Polo衫（长袖）','colors':['灰色'],'sizes':['S']}},'effect-early')
+    assert error.value.status in {400,404,409}
+    assert view.detail(source)['phases']['review']['label']!='已完成'
+    # 中止后可用同一份已冻结的采集集重新蒸馏，不重新采集；进行中的蒸馏不能被替换。
+    from visual_style_agent.workbench_collection import CONTROL
+    redistill='/v1/workbench/items/'+item+'/redistill'
+    assert not summary['can_redistill']
+    with pytest.raises(ServiceError) as error:service.write(redistill,{},'redistill-early')
+    assert error.value.status==409
+    with pytest.raises(ServiceError) as error:service.write(redistill,{'x':1},'redistill-extra')
+    assert error.value.status==400
+    first=service.store.get(item,CONTROL,'distill')['batch_id']
+    service.write('/v1/runs/'+run_id+'/cancel',{},'cancel-distill',service.run(run_id)['version'])
+    if service.run(run_id)['status']!='cancelled':worker.once()
+    assert service.run(run_id)['status']=='cancelled'
+    summary=view.job_summary(view.job(source))
+    assert summary['can_redistill'] and summary['token_gate'] is None
+    status,again=service.write(redistill,{},'redistill-1')
+    assert status==202 and again['batch_id']!=first and again['auto']
+    history=service.store.get(item,CONTROL,'distill_history')
+    assert [(h['batch_id'],h['run_id'],h['status']) for h in history]==[(first,run_id,'cancelled')]
+    assert service.write(redistill,{},'redistill-1')==(status,again)  # 幂等：同一次点击不会开第二个
+    assert worker.auto_distill()=={'action':'waiting_validation','item':item}
+    assert links.once()['reason']=='frozen_collection_evidence'
+    result=worker.once()
+    assert worker.last_auto['action']=='confirmed_start' and result['id']!=run_id and result['reason']=='fixture_stop'
+    summary=view.job_summary(view.job(source))
+    assert summary['distill']['run_id']==result['id'] and not summary['can_redistill']
+    assert (navigated,downloads)==visited
 
 
 def test_variant_bindings_use_matched_response_and_respect_unproven_skc_and_media():
@@ -535,3 +725,113 @@ def test_cancelled_legacy_item_is_shown_as_cancelled_without_login_action(tmp_pa
         assert not WorkbenchView(service).overview()['pending']
     finally:
         service.close()
+
+
+@pytest.mark.parametrize('status,updates,expected', [
+    ('running',{},'collecting'), ('failed',{},'collect_failed'), ('completed',{},'waiting_distill'),
+    ('completed',{'distill':{'status':'queued','reason':None}},'distilling'),
+    ('completed',{'distill':{'status':'waiting_input','reason':'model_budget_unknown'}},'distill_paused'),
+    ('completed',{'distill':{'status':'waiting_input','reason':'learning_review'},'skill_review':{'status':'pending'}},'skill_review'),
+    ('completed',{'distill':{'status':'queued','reason':None},'skill_review':{'status':'queued_changes'}},'skill_revising'),
+    ('completed',{'distill':{'status':'failed','reason':'error'},'can_redistill':True},'distill_ended'),
+    ('completed',{'distill':{'status':'completed','reason':None},'can_generate':True},'ready_to_generate'),
+    ('completed',{'effect':{'status':'queued','verdict':None}},'generating'),
+    ('completed',{'effect':{'status':'waiting_input','verdict':None},'final_review':{'id':'r1'}},'effect_review'),
+    ('completed',{'effect':{'status':'waiting_input','verdict':None},'final_review':{'id':'r1','batch':{'name':'gallery'}}},'effect_batch_review'),
+    ('completed',{'effect':{'status':'completed','verdict':'approve'}},'completed'),
+    ('completed',{'effect':{'status':'completed','verdict':'reject'}},'effect_rejected'),
+])
+def test_collection_chain_state(status,updates,expected):
+    from visual_style_agent.workbench_data import chain_state
+    assert chain_state({'status':status}|updates)==expected
+
+
+@pytest.mark.parametrize('action,next_state', [('approve','ready_to_generate'),('reject','distill_ended'),('changes','skill_review')])
+def test_workbench_skill_review_queue_archive_and_decision(tmp_path,monkeypatch,action,next_state):
+    from test_queue import submit
+    from test_v4_learning import collection,policy
+    from visual_style_agent.adapters import ScopedPlatform
+    from visual_style_agent.service import ServiceError
+    from visual_style_agent.skills import load_skill
+    from visual_style_agent.storage import canonical
+    from visual_style_agent.workbench_data import WorkbenchView
+
+    original_collect=ScopedPlatform.collect
+    def collect(platform,ident):
+        product=original_collect(platform,ident)
+        collection(product)
+        return product
+    monkeypatch.setattr(ScopedPlatform,'collect',collect)
+    service=Service(tmp_path/'data');worker=Worker(service.store.root,collection_links=False)
+    store=service.store
+    source,collection_batch,item='run-source','collection-test','collection-test-item-1'
+    try:
+        submit(service.scheduler,['mock://catalog/A/shoes/a'],config={'learning_only':True,'learning_images':True,
+               'model_budget':policy().model_dump(),'limits':{'image_calls':0}})
+        learned=worker.once()
+        assert learned['reason']=='learning_review',learned
+        job=learned['id']
+        run=service.scheduler.run(job)
+        with store.transaction():
+            config={'collection_only':True,'execution':'mock'}
+            store.db.execute('INSERT INTO batches VALUES(?,?,?,?)',(collection_batch,'source',canonical({'config':config}),1))
+            store.db.execute("""INSERT INTO runs(id,task_id,scope_id,batch_id,config,mode,brief,status,created_at)
+                VALUES(?,?,?,?,?,'product_art','','completed',1)""",(source,run['task_id'],run['scope_id'],collection_batch,canonical(config)))
+            store.db.execute("""INSERT INTO batch_items(id,batch_id,position,source,data,status,evidence,run_id)
+                VALUES(?,?,0,'null','{}','grouped','[]',?)""",(item,collection_batch,source))
+        store.put(item,'collection_control','distill',{'batch_id':run['batch_id']})
+        view=WorkbenchView(service)
+        assert [row['id'] for row in view.overview()['jobs']]==[source]
+        assert view.job_summary(view.job(source))['chain_state']=='skill_review'
+        rendered=view.reviewed_skill(item)
+        review=store.records(job,'learning_reviews')[0]
+        original=review['snapshot']['artifact']
+        package=load_skill(original)
+        assert rendered['artifact']['sha256']==original['sha256']
+        assert rendered['rules']==package['style']['rules'] and rendered['recipes']==package['recipes']
+        assert len(rendered['templates'])==len(package['presentation']['templates'])
+        assert rendered['usage'][0]['calls'] and rendered['artifact']['models']==['mock-style-v1']
+        archive=Path(original['archive']);contents=archive.read_bytes()
+        archive.write_bytes(contents+b'tampered')
+        with pytest.raises(ServiceError) as invalid:view.reviewed_skill(item)
+        assert invalid.value.status==409
+        archive.write_bytes(contents)
+        base='/v1/workbench/items/'+item
+        for suffix,body,status in [('effects',{},409),('skill-review',{'action':'changes','hash':review['hash']},400),
+            ('skill-review',{'action':'changes','hash':review['hash'],'feedback':'x','new_references':['other']},400),
+            ('skill-review',{'action':'approve','hash':'stale'},409)]:
+            with pytest.raises(ServiceError) as denied:service.write(base+'/'+suffix,body,'denied-'+canonical(body))
+            assert denied.value.status==status
+        decision={'action':action,'hash':review['hash']}
+        if action=='changes':decision.update(feedback='Clarify layout evidence',refresh_observations=True)
+        first=service.write(base+'/skill-review',decision,'decision-1')
+        assert first==service.write(base+'/skill-review',decision,'decision-2')
+        queued=view.job_summary(view.job(source))
+        assert queued['chain_state']==('skill_revising' if action=='changes' else 'distilling')
+        used=sum(model['tokens'] for model in rendered['usage'])
+        worker.once()
+        public=view.job_summary(view.job(source))
+        assert public['chain_state']==next_state
+        assert public['can_generate']==(action=='approve')
+        assert public['can_redistill']==(action=='reject')
+        assert len(store.records(job,'accepted_learning'))==int(action=='approve')
+        if action=='changes':
+            updated=view.reviewed_skill(item)
+            assert updated['review']['id']=='learning-review-2' and updated['review']['hash']!=review['hash']
+            assert sum(model['tokens'] for model in updated['usage'])>used
+            assert store.db.execute('SELECT COUNT(*) FROM runs').fetchone()[0]==2
+        else:
+            assert view.reviewed_skill(item)['review']['decided_at'] is not None
+    finally:worker.close();service.close()
+
+
+@pytest.mark.parametrize('status,verdict,repairing,state',[
+    ('failed',None,False,'effect_failed'),('cancelled',None,False,'effect_cancelled'),
+    ('cancelled','reject',False,'effect_rejected'),('queued',None,True,'effect_changes'),
+    ('waiting_input',None,False,'effect_paused'),
+])
+def test_collection_effect_states_are_distinct(status,verdict,repairing,state):
+    from visual_style_agent.workbench_data import chain_state
+    task={'status':'completed','effect':{'status':status,'verdict':verdict,'repairing':repairing,
+                                        'reason':'model_budget_exceeded' if status=='waiting_input' else None}}
+    assert chain_state(task)==state

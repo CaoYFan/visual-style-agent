@@ -512,6 +512,8 @@ class ChromiumSession:
         url=signal.get('url','')
         if platform_origin(url):
             parts=urlsplit(url)
+            if parts.hostname=='passport.taobao.com' and parts.path=='/iv/normal_validate.htm':
+                signal['challenge']=True
             path_signals={match.casefold() for match in ACCESS_PATH.findall(parts.path)}
             signal['blocked']=bool(signal.get('blocked') or 'punish' in path_signals)
             signal['verification_url_signal']=bool(path_signals & {'captcha','verify'} or
@@ -584,7 +586,7 @@ class ChromiumSession:
         self.response_risk=False
         job=self.options.get('collection_job')
         notice_id=job or self.metrics.data['collection_id']
-        if desktop_notice(notice_id,'captcha',execution='custom',occurrence=self.metrics.data['collection_id'],run=bool(job)):
+        if desktop_notice(notice_id,'captcha',execution='custom',occurrence=self.metrics.data['collection_id'],run=bool(job),store=self.options.get('collection_notice_store')):
             event['notified_at']=time.time()
         try:self.page.bring_to_front()
         except Error:
@@ -640,7 +642,7 @@ class ChromiumSession:
         if progress:progress('collecting')
         event.update(status='recovered',resumed_at=time.time())
         self.metrics.save()
-        desktop_notice(notice_id,None,execution='custom',run=bool(job))
+        desktop_notice(notice_id,None,execution='custom',run=bool(job),store=self.options.get('collection_notice_store'))
 
     def observe_response(self,response):
         from playwright.sync_api import Error

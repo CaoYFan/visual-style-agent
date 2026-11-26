@@ -113,7 +113,7 @@ def annotate(store,job,call,**values):
     record(store,job,'model_call_details',call,prior|values)
 
 
-def writeoff(store,job,call,*,input_tokens,output_p95=None,note,operator,now=None,ttl_seconds=86400):
+def writeoff(store,job,call,*,input_tokens,output_p95=None,note,operator,now=None,ttl_seconds=86400,at_reserved=False):
     """Explicit estimated closure, never a fabricated supplier receipt.
 
     Input must be a measured tokenizer count supplied by reconciliation; byte
@@ -130,22 +130,30 @@ def writeoff(store,job,call,*,input_tokens,output_p95=None,note,operator,now=Non
         if row['status']=='written_off':return details
         if row['status']!='unknown' or row['receipt']:raise AgentError('Only unknown usage can be written off')
         created=details.get('created_at')
-        if created is None:raise AgentError('Legacy call lacks a verifiable timestamp; reconcile it explicitly')
-        if now-created<ttl_seconds:raise AgentError('Unknown call has not reached TTL')
         reservation=json.loads(row['reservation'])
         if reservation.get('kind')=='image_calls':raise AgentError('Image calls require supplier reconciliation')
         held=ModelLedger(store).effective_reserved(job,call,reservation)
-        cap=reservation.get('requested_tokens',{}).get('output_tokens',held['output_tokens'])
-        if type(input_tokens) is not int or not 0<=input_tokens<=held['input_tokens']:raise AgentError('Invalid measured input count')
-        if output_p95 is not None and (type(output_p95) is not int or output_p95<0):raise AgentError('Invalid stage output p95')
-        output=min(cap,cap if output_p95 is None else output_p95)
-        actual={'input_tokens':input_tokens,'output_tokens':output,'amount':price(input_tokens,output,TokenPrice.model_validate(reservation['prices']))}
+        if at_reserved:
+            actual=held.copy()
+        else:
+            if created is None:raise AgentError('Legacy call lacks a verifiable timestamp; reconcile it explicitly')
+            if now-created<ttl_seconds:raise AgentError('Unknown call has not reached TTL')
+            cap=reservation.get('requested_tokens',{}).get('output_tokens',held['output_tokens'])
+            if type(input_tokens) is not int or not 0<=input_tokens<=held['input_tokens']:raise AgentError('Invalid measured input count')
+            if output_p95 is not None and (type(output_p95) is not int or output_p95<0):raise AgentError('Invalid stage output p95')
+            output=min(cap,cap if output_p95 is None else output_p95)
+            actual={'input_tokens':input_tokens,'output_tokens':output,'amount':price(input_tokens,output,TokenPrice.model_validate(reservation['prices']))}
         if any(actual[k]>held[k] for k in KINDS):raise AgentError('Estimated writeoff exceeds reservation')
         entry(store,job,call,'unknown_writeoff',actual,reason=note,operator=operator);entry(store,job,call,'release',held)
         for scope,ident in ModelLedger(store).scopes(job):
             for k,v in actual.items():store.db.execute('UPDATE model_budget_accounts SET used=used+?,reserved=reserved-? WHERE scope=? AND id=? AND kind=?',(v,held[k],scope,ident,k))
         annotate(store,job,call,estimated=True,cost=actual['amount'],writeoff=actual,settled_at=now,note=note,operator=operator)
         store.db.execute("UPDATE model_calls SET status='written_off' WHERE job=? AND id=?",(job,call))
+        if at_reserved:
+            audit={'call_id':call,'note':note,'estimated':True,'basis':'reserved','amounts':actual,'status':'written_off'}
+            record(store,job,'model_manual_reconciliations',call,audit)
+            store.db.execute('INSERT INTO events(job,stage,type,data) VALUES(?,?,?,?)',
+                (job,row['stage'],'model_usage_estimated_from_reservation',canonical(audit)))
     require_reconciled(store,job)
     return store.get(job,'model_call_details',call)
 
@@ -204,7 +212,7 @@ def mark_unknown(store,job,stage):
         store.db.execute("UPDATE model_calls SET status='unknown' WHERE job=? AND stage=? AND status='reserved'",(job,stage))
 
 
-def reconcile_written_off(store,job,call,receipt):
+def reconcile_written_off(store,job,call,receipt,*,note=None):
     """Replace an estimate with a late actual bill through a signed adjustment."""
     from .model_budget import ModelLedger
     from .relay import validated_usage
@@ -226,6 +234,11 @@ def reconcile_written_off(store,job,call,receipt):
         annotate(store,job,call,cost=actual['amount'],input_tokens=actual['input_tokens'],output_tokens=actual['output_tokens'],
             estimated='cost' not in receipt,cost_basis='late_supplier' if 'cost' in receipt else 'late_actual_tokens',settled_at=time.time())
         record(store,job,'model_writeoff_reconciliations',call,{'actual':actual,'adjustment':delta,'original_estimate':details['writeoff']})
+        if note:
+            audit={'call_id':call,'note':note,'receipt':receipt,'previous_status':'written_off','status':status}
+            record(store,job,'model_manual_reconciliations',call,audit)
+            store.db.execute('INSERT INTO events(job,stage,type,data) VALUES(?,?,?,?)',
+                (job,row['stage'],'model_usage_manually_reconciled',canonical(audit)))
     require_reconciled(store,job)
     if over:raise NeedsInput('model_budget_exceeded','Late actual usage exceeded the aggregate budget; billing facts retained')
     return status

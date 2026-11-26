@@ -93,8 +93,11 @@ class Handler(BaseHTTPRequestHandler):
         if hmac.compare_digest(auth.encode(),("Bearer "+self.server.token).encode()):return False
         parts=path.strip('/').split('/')
         workbench = parts[:2] == ['v1','workbench']
-        allowed = (path=='/v1/workbench/collections' or workbench and len(parts)==5 and parts[2]=='items'
-            and parts[4] in {'verify','retry','recheck'} or workbench and len(parts)==4 and parts[2]=='items' and self.command=='DELETE') if write else (workbench or len(parts)==5 and parts[:2]==['v1','runs'] and parts[3]=='artifacts')
+        skill_generation = workbench and len(parts)==6 and parts[2]=='skills' and parts[5]=='generation'
+        effect_action = workbench and len(parts)==5 and parts[2]=='runs' and parts[4] in {'tokens','effect-cancel','final-review','album-copy'}
+        pipeline_action = workbench and len(parts)==5 and parts[2]=="pipeline" and parts[4] in {"generate","continue","redo","reference","offline"}
+        allowed = (pipeline_action or skill_generation or effect_action or path=='/v1/workbench/collections' or workbench and len(parts)==5 and parts[2]=='items'
+            and parts[4] in {'verify','retry','recheck','tokens','effects','effect-cancel','effect-assets','final-review','redistill','skill-review','model-switch'} or workbench and len(parts)==4 and parts[2]=='items' and self.command=='DELETE') if write else (workbench or len(parts)==5 and parts[:2]==['v1','runs'] and parts[3]=='artifacts')
         if allowed and self._same_origin_browser():
             try:cookie=SimpleCookie(self.headers.get('Cookie','')).get('vsa_workbench')
             except CookieError:cookie=None
@@ -135,11 +138,55 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/v1/workbench" or path.startswith("/v1/workbench/"):
             from .workbench_data import WorkbenchView
             view=WorkbenchView(service, real_only=self.workbench_request)
-            if path=="/v1/workbench":return 200,view.overview()
+            collection_focus=query.get('view')==['collection']
+            if path=="/v1/workbench":
+                from .pipeline_workbench import overview
+                from .collection_handoff import AUTO_CONFIG
+                import os
+                ready=Path(os.environ.get('VSA_AUTO_DISTILL_CONFIG') or service.store.root/AUTO_CONFIG).is_file()
+                return 200,view.overview(collection_focus=collection_focus) | {'pipeline':overview(service.store,self.workbench_request),'pipeline_configured':ready}
+            if parts[2:3]==['pipeline'] and (len(parts)==5 and parts[4]=='download' or len(parts)==6 and parts[4]=='images'):
+                from .pipeline_workbench import download
+                path=download(service.store,parts[3],parts[5] if len(parts)==6 else None)
+                binary=path.read_bytes()
+                self._headers(200,'image/png' if len(parts)==6 else 'application/zip',len(binary))
+                self.wfile.write(binary)
+                return None
             if path=="/v1/workbench/skills":return 200,{"skills":view.skills()}
+            if path=="/v1/workbench/skill-runs":return 200,{"runs":view.skill_runs()}
+            if len(parts)==4 and parts[2]=='skill-runs':return 200,view.skill_run_detail(parts[3])
             if path=="/v1/workbench/images":return 200,{"albums":view.albums()}
             if len(parts)==4 and parts[2]=="runs":
-                return 200,view.detail(parts[3],query.get("images")==["1"])
+                return 200,view.detail(parts[3],query.get("images")==["1"],collection_focus=collection_focus)
+            if len(parts)==5 and parts[2]=='runs' and parts[4]=='target':
+                from .workbench_effects import LIBRARY_GENERATION
+                effect=service.store.get(parts[3],LIBRARY_GENERATION,'current')
+                if not effect:raise ServiceError(404,'找不到该出图任务的商品图。')
+                data=service.asset_path(effect['target_sha256']).read_bytes()
+                self._headers(200,'image/png',len(data));self.wfile.write(data);return None
+            if len(parts)==5 and parts[2]=="items" and parts[4]=="skill":
+                return 200,view.reviewed_skill(parts[3])
+            if parts[2:3]==['items'] and len(parts)>=5:
+                if len(parts)==5 and parts[4]=='unknown-calls':
+                    return 200,{'calls':view.unknown_calls(parts[3])}
+                if parts[4]=='effect-assets':
+                    from .workbench_effects import assets,target_path
+                    if len(parts)==5:return 200,{'assets':assets(service,parts[3])}
+                    if len(parts)==6:
+                        data=target_path(service,parts[3],parts[5]).read_bytes()
+                        self._headers(200,'image/png',len(data));self.wfile.write(data);return None
+            if len(parts)==6 and parts[2]=='skills' and parts[5]=='generation':
+                from .collection_handoff import effect_start_block
+                from .workbench_skill_generation import generation_inputs, samples
+                config,_,_,choices=generation_inputs(service,parts[3],parts[4],real_only=self.workbench_request)
+                budget = config.model_budget if config.execution=='custom' else None
+                return 200,{'image_calls':config.limits.image_calls,'tokens':None if config.skill_main_only else config.total_token_limit,
+                            'amount':str(budget.run.amount) if budget else None,'currency':budget.currency if budget else None,
+                            'blocked_reason':effect_start_block(config),'samples':samples(service.store.root),'albums':choices}
+            if len(parts)==5 and parts[2]=='skill-samples':
+                from .workbench_skill_generation import checked_sample
+                data=checked_sample(service.store.root,parts[3],parts[4]).read_bytes()
+                self._headers(200,'image/png',len(data));self.wfile.write(data);return None
             if len(parts)==5 and parts[2]=="skills":return 200,view.skill_text(parts[3],parts[4])
             if len(parts)==5 and parts[2]=="captures":
                 data=view.capture_image(parts[3],parts[4]).read_bytes()

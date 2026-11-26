@@ -3,6 +3,7 @@ from collections import Counter
 from io import BytesIO
 from pathlib import Path
 import hashlib
+import json
 
 from PIL import Image,ImageOps
 
@@ -10,6 +11,46 @@ from .collection_design import (validate_collection_observation,validate_collect
     compile_variant_relationships,verify_snapshot)
 from .domain import AgentError
 from .storage import canonical,digest
+
+
+def variant_inventory(snapshot):
+    source=snapshot['inputs'][0]
+    archive=json.loads(Path(source['path']).read_bytes())
+    if archive.get('collection_dataset_version')!=1:return None
+    variants=archive['variants']
+    assets={a['sha256']:a['asset_id'] for a in snapshot['assets']}
+    rows={}
+    for kind,identity,bindings in [('skus','sku_id',('skc_id','skc_binding_conflict')),
+                                   ('skcs','skc_id',('sku_ids',))]:
+        rows[kind]=[{key:row[key] for key in (identity,*bindings,'missing_image')}|
+            {'asset_ids':list(dict.fromkeys(assets[im['sha256']] for im in row['images'])),
+             'unarchived_image_count':len(row['unarchived_image_urls'])} for row in variants[kind]]
+    return {'source_sha256':source['sha256'],'source_observed':variants['source_observed'],
+        'source_truncated':variants['source_truncated'],'selected_sku_id':variants['selected_sku_id'],
+        'supplemental_occurrence_ids':[r['occurrence_id'] for r in snapshot['occurrences']
+            if r['order_evidence']=='variant_binding' and r['source_role'] in {'sku','skc'}],**rows}
+
+
+def validate_variant_inventory(inventory,assets,occurrences):
+    from .tmall_variants import variant_id
+    expected=[r['occurrence_id'] for r in occurrences
+              if r['order_evidence']=='variant_binding' and r['source_role'] in {'sku','skc'}]
+    if expected!=inventory['supplemental_occurrence_ids']:
+        raise AgentError('Variant-only occurrence inventory differs from the archive')
+    sku={r['sku_id']:r for r in inventory['skus']};skc={r['skc_id']:r for r in inventory['skcs']}
+    if (len(sku)!=len(inventory['skus']) or len(skc)!=len(inventory['skcs'])
+            or any(not variant_id(ident) for ident in sku.keys()|skc.keys())
+            or inventory['selected_sku_id'] is not None and inventory['selected_sku_id'] not in sku):
+        raise AgentError('Invalid archived SKU or SKC identity')
+    for row in inventory['skus']+inventory['skcs']:
+        if not set(row['asset_ids'])<=assets.keys():
+            raise AgentError('Variant binding references an unarchived image')
+    for ident,row in sku.items():
+        group=row['skc_id']
+        if group is not None and (row['skc_binding_conflict'] or group not in skc or ident not in skc[group]['sku_ids']):
+            raise AgentError('Variant binding differs from the observed SKC')
+    if any(set(row['sku_ids'])!={ident for ident,item in sku.items() if item['skc_id']==group} for group,row in skc.items()):
+        raise AgentError('SKC members differ from the observed SKU bindings')
 
 
 def bundle_collections(store,job,products):
@@ -43,9 +84,11 @@ def bundle_collections(store,job,products):
             assets.append({k:a[k] for k in ['asset_id','sha256','size','source_role']}|
                 {'resource':resource,'preview_sha256':hashlib.sha256(files[resource]).hexdigest()})
         portable={k:v for k,v in d.items() if k not in {'sha256','refinement','qualification','review','revalidation'}}
+        inventory=variant_inventory(snapshot)
         rows.append({'product_id':p['id'],'source_design_sha256':d['sha256'],'source_snapshot_sha256':snapshot['sha256'],
             'assets':assets,'occurrences':snapshot['occurrences'],'design':portable,'design_sha256':digest(portable),
-            'order_basis':snapshot['order_basis'],'user_accepted':False})
+            'order_basis':snapshot['order_basis'],'user_accepted':False}|
+            ({'variant_inventory':inventory} if inventory is not None else {}))
     result={'version':1,'preview_policy':'complete frame, resized to fit 1024x1536; not original resolution',
         'products':rows,'property_sharing_verified':False}
     validate_collections(result,products,lambda name:files[name])
@@ -69,6 +112,7 @@ def validate_collections(value,products,read):
                 raise AgentError('Collection preview differs from its inventory')
         validate_collection_observation({'is_mock':d['is_mock'],'frames':d['frames']},{'frames':row['assets']})
         occurrences=row['occurrences'];sequence=d['sequence'];counts=d['counts']
+        if 'variant_inventory' in row:validate_variant_inventory(row['variant_inventory'],assets,occurrences)
         notices=sum(o['source_role']=='notice' for o in occurrences)
         if (len(sequence)!=len(occurrences) or [o['order'] for o in occurrences]!=list(range(1,len(occurrences)+1))
             or len({o['occurrence_id'] for o in occurrences})!=len(occurrences)

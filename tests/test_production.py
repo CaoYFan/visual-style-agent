@@ -69,7 +69,7 @@ def test_v2_link_only_preflight_start_and_final_skill_review(tmp_path):
         batch=service.batch(batch['id']);run_id=batch['runs'][0]['id']
         assert [item['status'] for item in batch['items']]==['invalid','grouped']
         run=service.run(run_id)
-        assert run['reason']=='production_start' and run['production_start']=={'mode':'A','products':6,'total_tokens':2_000_000,'max_redo_rounds':2}
+        assert run['reason']=='production_start' and run['production_start']=={'mode':'A','products':6,'total_tokens':2_000_000,'max_redo_rounds':2,'estimate':None}
         assert worker.once() is None
         service.write(f'/v1/runs/{run_id}/production-start',{},'approve-start',run['version'])
         assert worker.once()['reason']=='learning_review'

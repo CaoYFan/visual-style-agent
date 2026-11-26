@@ -101,16 +101,23 @@ def test_actual_pi_authorization_pixels_continuation_receipts_and_cache(tmp_path
     finally:runtime.close();agent.close()
 
 
-def test_builtin_relay_stays_offline_until_live_gate_is_explicit(tmp_path,monkeypatch):
-    monkeypatch.delenv("VSA_RELAY_LIVE_ENABLED",raising=False)
+@pytest.mark.parametrize("enabled,reason,code",[(False,"provider_disabled","relay_live_disabled"),
+                                              (True,"authorization","relay_key_missing")])
+def test_builtin_relay_stays_offline_until_live_gate_is_explicit(tmp_path,monkeypatch,enabled,reason,code):
+    from test_v4_learning import policy
+    from visual_style_agent.domain import NeedsInput
+    monkeypatch.setenv("VSA_RELAY_LIVE_ENABLED","1" if enabled else "0")
     monkeypatch.delenv("VSA_RELAY_API_KEY",raising=False)
     agent=Agent(tmp_path/"data",PROJECT)
-    config=AgentConfig(execution="custom",provider_module=str(PROVIDER),image_adapter="builtins:dict",model_id="fixture-only")
+    config=AgentConfig(execution="custom",provider_module=str(PROVIDER),image_adapter="builtins:dict",
+                       model_id="fixture-only",model_budget=policy())
     job=agent.create(config)
     runtime=PiRuntime(agent.store,job,config,PROJECT,Tools(agent.store,job,config))
     try:
-        with pytest.raises(AgentError,match="relay_live_disabled"):
+        with pytest.raises(NeedsInput,match=code) as blocked:
             runtime.run("offline-gate","analyze_target",{"mode":"concept_design","brief":"No network"})
+        assert blocked.value.reason==reason
         assert agent.store.records(job,"provider_usage")==[]
-        assert agent.store.db.execute("SELECT status FROM stages WHERE job=?",(job,)).fetchone()[0]!="succeeded"
+        assert not agent.store.db.execute("SELECT 1 FROM model_calls WHERE job=?",(job,)).fetchone()
+        assert runtime.process is None
     finally:runtime.close();agent.close()

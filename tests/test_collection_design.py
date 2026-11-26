@@ -73,6 +73,35 @@ def test_legacy_capture_restores_saved_order_without_inventing_discarded_dom_rep
     with pytest.raises(AgentError,match='evidence changed'):compile_collection(snapshot,[])
 
 
+def test_new_variant_inventory_preserves_binding_without_adding_display_slots(tmp_path):
+    from visual_style_agent.collection_bundle import bundle_collections,validate_collections
+    from visual_style_agent.image_sets import product_sequence
+
+    product=album(tmp_path/'album')
+    source=Path(product['asset']).with_suffix('.source.json');data=json.loads(source.read_text())
+    image={k:data['gallery'][1][k] for k in ('path','sha256','source_url')}
+    data['media_occurrences'].append({'source_order':5,'source_url':image['source_url'],
+        'role':'sku','order_evidence':'variant_binding'})
+    data.update(collection_dataset_version=1,variants={'source_observed':True,'source_truncated':False,'selected_sku_id':'10',
+        'skus':[{'sku_id':'10','skc_id':None,'skc_binding_conflict':False,'images':[image],
+                 'missing_image':False,'unarchived_image_urls':[]}],'skcs':[]})
+    write_json(source,data)
+    snapshot=freeze_collection(product);design=compile_collection(snapshot,[observation(snapshot)])
+    store=Store(tmp_path/'data')
+    try:
+        store.put('job','collection_snapshots',snapshot['sha256'],snapshot)
+        store.put('job','collection_designs',snapshot['sha256'],design)
+        bundle,files=bundle_collections(store,'job',[product])
+        row=bundle['products'][0];inventory=row['variant_inventory']
+        assert inventory['skus'][0]['asset_ids']==['seed@2'] and inventory['skcs']==[]
+        assert inventory['supplemental_occurrence_ids']==['seed#5']
+        assert len(row['occurrences'])==5 and [o['occurrence_id'] for o in product_sequence(row)[0]]==['seed#1','seed#2','seed#3','seed#4']
+        inventory['skus'][0]['asset_ids']=['foreign@1']
+        with pytest.raises(AgentError,match='unarchived image'):
+            validate_collections(bundle,[product],files.__getitem__)
+    finally:store.close()
+
+
 @pytest.mark.parametrize('change',['file','order','foreign','missing','scope'])
 def test_collection_rejects_changed_or_incomplete_evidence(tmp_path,change):
     product=album(tmp_path);path=Path(product['asset']).with_suffix('.source.json')
@@ -257,6 +286,19 @@ def test_semantic_groups_cannot_reorder_or_remove_source_occurrences(tmp_path):
     assert '材质断言' not in result['shared_modules'][0]['reason']
     validate_collection_structure(result,design)
     assert conservative_structure(result,design)==result
+    # A foreign evidence id is never silently dropped; the error names the valid ids so the model can correct itself.
+    for foreign in (['seed@1','seed@9'],['seed@9']):
+        raw['color_roles'][0]['evidence_asset_ids']=foreign
+        with pytest.raises(AgentError,match=r'seed@9.*valid evidence_asset_ids for this color: seed@1'):
+            validate_collection_structure(conservative_structure(raw,design),design)
+
+
+def test_unsupported_color_card_claim_is_fatal_and_names_the_image(tmp_path):
+    snapshot=freeze_collection(album(tmp_path))
+    payload=visual_batch(snapshot,snapshot['assets'],tmp_path/'previews')
+    raw=observation(snapshot);raw['frames'][2].update(is_color_card=True,colors=[],product_scope='other_product')
+    with pytest.raises(AgentError,match='Color card needs visible target garment option evidence: '+raw['frames'][2]['asset_id']):
+        validate_collection_observation(conservative_sharing(raw,payload),payload)
 
 
 def test_explicit_visual_review_is_hash_bound_idempotent_and_never_user_approval(tmp_path):
@@ -311,6 +353,17 @@ def test_individual_image_resources_cannot_shift_when_a_contact_tile_is_ambiguou
         altered=copy.deepcopy(payload);altered['source_previews'][1]['asset_id']='seed@1'
         with pytest.raises(AgentError,match='bindings differ'):pi.image_inputs('observe_collection',altered)
     finally:agent.close()
+
+
+def test_thin_divider_image_keeps_a_visible_contact_tile(tmp_path):
+    product=album(tmp_path)
+    source=Path(product['asset']).with_suffix('.source.json');data=json.loads(source.read_text())
+    divider=Path(data['gallery'][1]['path']);Image.new('RGB',(1000,2),'gray').save(divider)
+    data['gallery'][1].update(sha256=file_hash(divider),width=1000,height=2);write_json(source,data)
+    snapshot=freeze_collection(product)
+    payload=visual_batch(snapshot,snapshot['assets'],tmp_path/'previews')
+    assert len(payload['source_previews'])==3
+    with Image.open(payload['source_previews'][1]['path']) as preview:assert min(preview.size)>=32
 
 
 def test_identity_anchor_is_not_a_source_slot_and_arbitrary_foreign_ids_still_fail(tmp_path):

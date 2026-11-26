@@ -122,6 +122,25 @@ def test_provider_overrun_is_recorded_and_other_budget_increase_cannot_clear_tot
     finally:agent.close()
 
 
+def test_skill_main_only_records_token_overruns_without_blocking_the_next_paid_call(tmp_path):
+    budget=policy(per_request_input_tokens=100,run={'input_tokens':1,'output_tokens':1,'amount':'1'})
+    config=AgentConfig(skill_main_only=True,production_workflow_version=2,image_set_version=1,
+                       total_token_limit=1,model_budget=budget)
+    store=Store(tmp_path)
+    try:
+        store.create('main',config.model_dump(),{})
+        ledger=ModelLedger(store)
+        ledger.reserve('main','one','analyze','mock-style-v1',10,20,budget,Limits())
+        receipt=usage(80,completion_tokens=90,total_tokens=170)|{'cost':'0.01','billing_unit':budget.currency}
+        assert ledger.settle('main','one',receipt)=='settled'
+        assert ledger.total_tokens('main')=={'ceiling':None,'used':170,'reserved':0,'remaining':None,'overrun':False}
+        ledger.reserve('main','two','quality','mock-style-v1',10,20,budget,Limits())
+        with pytest.raises(NeedsInput,match='exceeds its reserved budget'):
+            ledger.settle('main','two',receipt|{'cost':'1'})
+        assert ledger.snapshot('main')['calls'][-1]['status']=='overrun'
+    finally:store.close()
+
+
 def test_historical_frozen_config_is_not_rewritten_or_usage_reset(tmp_path):
     agent=Agent(tmp_path,PROJECT)
     job=agent.create(AgentConfig())
@@ -170,6 +189,8 @@ def test_production_preflight_rejects_indivisible_reservation_larger_than_total_
     config=config.model_copy(update={'execution':'custom'})
     result=production_preflight(config,{})
     assert 'model_budget.output_reservation_exceeds_total_token_limit' in result['missing']
+    config=config.model_copy(update={'skill_main_only':True})
+    assert 'model_budget.output_reservation_exceeds_total_token_limit' not in production_preflight(config,{})['missing']
 
 
 def test_production_context_omits_learning_history_without_losing_pixels_rules_or_archive(tmp_path,monkeypatch):

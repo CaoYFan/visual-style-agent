@@ -19,6 +19,8 @@ def graph_key(name: str, state: dict):
     if name in {"task_input","production_input","analyze_target","retry_input"}:return f"{generation}/{name}"
     if name in {"review","notify","wait","changes"}:return f"review-{state.get('review_revision',1)}/{name}"
     if name=='set_review':return f"image-set-review-{state.get('review_revision',1)}/{name}"
+    if name=='batch_review':return f"image-set-batch-{state.get('image_set_batch')}-{state.get('review_revision',1)}/{name}"
+    if name=='set_plan' and state.get('image_set_batch') and state.get('image_set_plan'):return f"set_plan/{state['image_set_batch']}"
     return name
 
 

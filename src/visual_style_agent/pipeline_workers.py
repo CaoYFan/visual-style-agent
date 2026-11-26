@@ -1,0 +1,204 @@
+"""Queue-backed stage ownership and immutable handoffs for newly submitted albums."""
+import json
+import os
+import re
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .codex_skill import write_store_package
+from .domain import AgentConfig, AgentError, NeedsInput
+from .pipeline_collection import collect_handoff, freeze_file, load_collection, read_receipt
+from .storage import canonical, digest, file_hash
+
+KEY = 'visual_pipeline'
+ALLOWED = {'collection':{'collect'},'distill':{'visual_measure','visual_rules','visual_author'},
+           'acceptance':{'visual_load','visual_answer','visual_grade','visual_boundary'},'generation':{'render','analyze_target'}}
+SETTINGS = {'visual_measure':'observe','visual_rules':'synthesize','visual_author':'author',
+            'visual_load':'author','visual_answer':'author','visual_grade':'author','visual_boundary':'author'}
+
+
+def authorize(store, job, owner, command):
+    row = store.db.execute("SELECT snapshot,config FROM runs WHERE id=?",(job,)).fetchone()
+    if row:
+        actual = stage_owner({'snapshot':json.loads(row['snapshot'] or '{}'),'config':json.loads(row['config'])})
+        if actual and actual!=owner:
+            store.event(job,actual,'worker_command_denied',{'command':command,'claimed_owner':owner})
+            raise AgentError(f'{actual} Worker 无权使用 {owner} 身份')
+    if command not in ALLOWED[owner]:
+        store.event(job,owner,'worker_command_denied',{'command':command})
+        raise AgentError(f'{owner} Worker 无权执行 {command}')
+
+
+def set_record(store, job, kind, key, value):
+    # Also used under Scheduler.finish and Service.write; never commit the enclosing transaction.
+    store.db.execute('INSERT INTO records VALUES(?,?,?,?) ON CONFLICT(job,kind,key) DO UPDATE SET data=excluded.data',
+                     (job,kind,key,canonical(value)))
+
+
+def enqueue(store, source, owner, config, snapshot):
+    ident = 'run-'+digest([source['id'],owner,snapshot])[:24]
+    snapshot = snapshot | {'stage_owner':owner,'scope':source['snapshot']['scope'],'items':[]}
+    store.db.execute("""INSERT OR IGNORE INTO runs(id,task_id,scope_id,batch_id,config,mode,brief,status,created_at,snapshot)
+        VALUES(?,?,?,?,?,'product_art','','queued',?,?)""",(ident,source['task_id'],source['scope_id'],source['batch_id'],
+        canonical(config),time.time(),canonical(snapshot)))
+    return ident
+
+
+def configured(root, *, learning):
+    from .collection_handoff import AUTO_CONFIG
+    path = Path(os.environ.get('VSA_AUTO_DISTILL_CONFIG') or root/AUTO_CONFIG)
+    if not path.is_file():
+        raise NeedsInput('pipeline_config','缺少 auto-distill.json 模型与预算配置')
+    config = AgentConfig.model_validate_json(path.read_bytes())
+    data = config.model_dump()
+    data.update(collection_only=False, collect_full_reference_set=False,platform_options={},platform_adapter='mock',
+                controlled_production=False,require_learning_review=False,skill_main_only=False,image_set_batches=None,
+                learning_only=learning,production_workflow_version=2)
+    if learning:
+        data.update(image_budget=None,image_set_version=None,image_adapter='mock' if config.execution=='mock' else 'disabled')
+        data['limits']['image_calls'] = 0
+    policy = data.get('learning_optimization')
+    if policy:
+        if learning:policy['budgets']['render'] = {'tokens':0,'requests':0,'amount':'0'}
+        for task, alias in SETTINGS.items():
+            # Album observation and visual measurement both inspect four individually supplied frames.
+            if task=='visual_measure' and policy.get('batch_size')==4 and 'observe_collection' in policy['stages']:
+                alias='observe_collection'
+            policy['stages'].setdefault(task,policy['stages'][alias])
+            forecast = policy.get('forecast')
+            if forecast and alias in forecast['unit_estimates']:
+                forecast['unit_estimates'].setdefault(task,forecast['unit_estimates'][alias])
+    return AgentConfig.model_validate(data).model_dump()
+
+
+def stage_owner(run):
+    return (run.get('snapshot') or {}).get('stage_owner') or (
+        'collection' if run['config'].get('collection_only') and run['config']['platform_options'].get('visual_pipeline')==1 else None)
+
+
+def execute(agent, run, session):
+    from .adapters import Tools
+    from .collection_recovery import collect_only
+    from .pi_runtime import PiRuntime
+    from .skill_acceptance import acceptance
+    from .visual_distill import distill, package_files
+    store, job, snap = agent.store, run['id'], run['snapshot']
+    owner = stage_owner(run)
+    directory = store.root/'jobs'/job/'pipeline'
+    cmd = run['command']
+    if cmd and cmd['kind']=='budget':
+        if not cmd.get('applied'):
+            agent._apply_limits(job,**cmd['payload'])
+        run['config']=store.job(job)['config']
+        with store.db:
+            store.db.execute('UPDATE runs SET config=? WHERE id=?',(canonical(run['config']),job))
+    elif cmd and cmd['kind']=='model_budget':
+        if not cmd.get('applied'):
+            agent._apply_model_budget(job,**cmd['payload'])
+    elif cmd and cmd['kind'] not in {'resume','production_start'}:
+        if not (owner=='generation' and cmd['kind'] in {'reconcile','poll_image'}):
+            authorize(store,job,owner,cmd['kind'])
+    if owner=='collection':
+        authorize(store,job,owner,'collect')
+        collect_only(store,run,session=session)
+        receipt = collect_handoff(store.get(job,'reference_sets','complete'),directory)
+        integrity = read_receipt(receipt)['integrity']
+        if not integrity['passed']:
+            return {'status':'failed','reason':'；'.join(integrity['reasons']),'collection':receipt}
+        load_collection(receipt,verify_images=False)
+        return {'status':'completed','pipeline_state':'collected','collection':receipt,'next_config':configured(store.root,learning=True)}
+    if not store.db.execute('SELECT 1 FROM jobs WHERE id=?',(job,)).fetchone():
+        store.create(job,run['config'],{'queue_run':job,'seed':snap['scope']['brand'],'target':snap.get('target'),
+                     'batch_inputs':[],'pipeline_owner':owner})
+    store.status(job,'running')
+    config = AgentConfig.model_validate(run['config'])
+    if config.learning_optimization and config.learning_optimization.forecast:
+        from math import ceil
+        from .pipeline_collection import album_sequence
+        from .visual_distill import partition
+        data = load_collection(snap['collection'],verify_images=False)
+        h = len(partition(data))
+        units = ceil((len(data['assets'])-h)/4) + ceil(h/4)
+        if owner=='distill' and snap.get('previous') and snap.get('feedback'):
+            sequence = album_sequence(data)
+            positions = read_receipt(snap['feedback']).get('slots',[])
+            units = ceil(len({sequence[n-1]['sha256'] for n in positions if 1<=n<=len(sequence)})/4)
+        approved = store.get(job,KEY,'command',{}) if owner=='generation' else {}
+        work = {'distill':{'visual_rules':1,'visual_author':1},'collection_analysis':{'visual_measure':units}} if owner=='distill' else (
+            {'eval':{'visual_load':1,'visual_answer':h*2,'visual_grade':h,'visual_boundary':1}} if owner=='acceptance' else
+            {'render':{'render_image':approved['end']},'distill':{'analyze_target':int(snap['overlays']['use_detected'])}})
+        store.put(job,'learning_forecast_work','current',{'workload':work})
+    tools = Tools(store,job,config)
+    pi = PiRuntime(store,job,config,agent.project,tools)
+    def model(key, task, payload):
+        authorize(store,job,owner,task)
+        return pi.run(key,task,payload)
+    try:
+        if owner=='distill':
+            feedback = read_receipt(snap['feedback']) if snap.get('feedback') else None
+            if feedback and feedback['skill_sha256']!=read_receipt(snap['previous'])['skill_sha256']:
+                raise AgentError('补蒸馏请求版本冲突')
+            receipt = distill(snap['collection'],directory,model,revision=snap['revision'],
+                              previous=snap.get('previous'),feedback=feedback)
+            return {'status':'completed','pipeline_state':'distilled','distilled':receipt}
+        if owner=='acceptance':
+            receipt = acceptance(snap['collection'],snap['distilled'],directory,model,
+                date=datetime.fromtimestamp(run['created_at'],timezone.utc).isoformat(),
+                model_name=config.text_model.model_id if config.text_model else config.model_id,shuffle_seed=job)
+            report = read_receipt(receipt)
+            version = read_receipt(snap['distilled'])
+            if report['passed']:
+                files = package_files(Path(version['root']))
+                files['FIDELITY.md'] = (directory/'FIDELITY.md').read_bytes()
+                published = write_store_package(directory,Path(version['root']).name,files)
+                return {'status':'completed','pipeline_state':'skill_accepted','report':receipt,'version':version['skill_sha256'],
+                        'package':published,'fidelity_sha256':file_hash(directory/'FIDELITY.md')}
+            reason = report['layers'][-1]['reason']
+            slots = [int(i) for i in re.findall(r'第 (\d+) 位',reason)]
+            request = freeze_file(directory/'redistill-request.json',{'skill_sha256':version['skill_sha256'],'slots':slots,
+                                  'reason':reason,'source':'acceptance'})
+            return {'status':'completed','pipeline_state':'skill_rejected' if snap['attempt']<2 else 'skill_blocked',
+                    'feedback':request,'report':receipt,'reason':reason}
+        if owner=='generation':
+            from .pipeline_generation import render_batch
+            return render_batch(store,run,tools,model)
+        raise AgentError('未知 Worker')
+    finally:
+        pi.close()
+
+
+def finish(store, run, result, status, reason):
+    """Commit the next claimable run in the transaction finalizing its predecessor."""
+    owner = stage_owner(run)
+    if not owner:return
+    job,snap = run['id'],run['snapshot']
+    root = snap.get('collection_run',job)
+    state = result.get('pipeline_state') if status=='completed' else None
+    if not state:
+        state = status
+        if result['status']=='failed' and status in {'failed','waiting_input'}:
+            state = {'collection':'collection_incomplete','distill':'distill_failed'}.get(owner,status)
+    row = {'stage_owner':owner,'state':state,'reason':result.get('reason') if result['status']=='failed' else reason,'run_id':job,
+           'collection_run':root,'brand':snap['scope']['brand'],'is_mock':run['config']['execution']=='mock'}
+    row.update({k:result[k] for k in ('report','version','package','fidelity_sha256','collection','distilled','feedback','batch') if k in result})
+    set_record(store,job,KEY,'result',row)
+    if status!='completed':return
+    store.db.execute('UPDATE jobs SET status=?,reason=? WHERE id=?',(status,reason,job))
+    if state=='batch_ready':set_record(store,job,KEY,'last_batch',result['batch'])
+    common = {'collection_run':root,'collection':snap.get('collection',result.get('collection')),
+              'revision':snap.get('revision',0),'attempt':snap.get('attempt',0)}
+    if state=='collected':
+        enqueue(store,run,'distill',result['next_config'],common)
+    elif state=='distilled':
+        enqueue(store,run,'acceptance',run['config'],common | {'distilled':result['distilled']})
+    elif state=='skill_rejected':
+        enqueue(store,run,'distill',run['config'],common | {'revision':common['revision']+1,'attempt':common['attempt']+1,
+                'previous':snap['distilled'],'feedback':result['feedback']})
+    elif state=='skill_accepted':
+        latest = store.get(root,KEY,'latest',{})
+        if common['revision']>latest.get('revision',-1):
+            set_record(store,root,KEY,'latest',{'run_id':job,'version':row['version'],'revision':common['revision']})
+    elif state=='batch_ready' and result.get('repair'):
+        from .pipeline_generation import queue_repair
+        queue_repair(store,run,result['repair'])

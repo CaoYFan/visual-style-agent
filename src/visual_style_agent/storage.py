@@ -372,6 +372,12 @@ class Store:
     def events(self, job: str) -> list:
         return [dict(r) for r in self.db.execute("SELECT * FROM events WHERE job=? ORDER BY id", (job,))]
 
+    def queue_budget_scopes(self, job):
+        queued = self.db.execute("""SELECT task_id,batch_id,json_extract(snapshot,'$.independent_effect_budget') AS independent
+            FROM runs WHERE id=?""", (job,)).fetchone()
+        if not queued:return []
+        return ([] if queued['independent'] else [('task',queued['task_id'])]) + [('batch',queued['batch_id'])]
+
     def consume(self, job: str, kind: str, limit: int, stage: str | None=None, stage_limit: int | None=None):
         # A grant is durable BEFORE Node is permitted to make the call.
         with self.transaction():
@@ -380,12 +386,11 @@ class Store:
             used = row[0] if row else 0
             if used >= limit:
                 raise NeedsInput("budget_exceeded", f"{kind} budget exhausted ({used}/{limit})")
-            run=self.db.execute("SELECT task_id,batch_id FROM runs WHERE id=?",(job,)).fetchone()
-            if run:
-                for scope,ident in (("task",run["task_id"]),("batch",run["batch_id"])):
-                    budget=self.db.execute("SELECT ceiling,used FROM budget_accounts WHERE scope=? AND id=? AND kind=?",(scope,ident,kind)).fetchone()
-                    if not budget or budget["used"]>=budget["ceiling"]:
-                        raise NeedsInput("budget_exceeded",f"{scope} {ident} {kind} budget exhausted")
+            scopes=self.queue_budget_scopes(job)
+            for scope,ident in scopes:
+                budget=self.db.execute("SELECT ceiling,used FROM budget_accounts WHERE scope=? AND id=? AND kind=?",(scope,ident,kind)).fetchone()
+                if not budget or budget["used"]>=budget["ceiling"]:
+                    raise NeedsInput("budget_exceeded",f"{scope} {ident} {kind} budget exhausted")
             if stage is not None:
                 stage_key=f"stage:{stage}:{kind}"
                 prior=self.db.execute("SELECT used FROM counters WHERE job=? AND kind=?",(job,stage_key)).fetchone()
@@ -395,9 +400,8 @@ class Store:
                 self.db.execute("INSERT INTO counters VALUES(?,?,?) ON CONFLICT(job,kind) DO UPDATE SET used=excluded.used",
                                 (job,stage_key,stage_used+1))
             self.db.execute("INSERT INTO counters VALUES(?,?,?) ON CONFLICT(job,kind) DO UPDATE SET used=excluded.used", (job, kind, used + 1))
-            if run:
-                for scope,ident in (("task",run["task_id"]),("batch",run["batch_id"])):
-                    self.db.execute("UPDATE budget_accounts SET used=used+1 WHERE scope=? AND id=? AND kind=?",(scope,ident,kind))
+            for scope,ident in scopes:
+                self.db.execute("UPDATE budget_accounts SET used=used+1 WHERE scope=? AND id=? AND kind=?",(scope,ident,kind))
 
     def counters(self, job: str) -> dict:
         return {r[0]: r[1] for r in self.db.execute("SELECT kind,used FROM counters WHERE job=? AND kind NOT LIKE 'stage:%'", (job,))}

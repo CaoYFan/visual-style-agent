@@ -4,6 +4,7 @@ import { EventStream } from '@earendil-works/pi-ai/compat';
 import { Type } from 'typebox';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
+import { visualFixture } from './visual-fixtures.mjs';
 import { stagePrompt,parseStageResult,estimateInput } from './stage-contract.mjs';
 import { tokenContext } from './token-context.mjs';
 
@@ -40,10 +41,11 @@ function message(content, stopReason='stop') {
 }
 
 function mockResult(task, p, lastTool) {
+  if(task.startsWith('visual_'))return visualFixture(task,p);
   const mock = {is_mock:true};
   switch (task) {
-    case 'plan_set': return {...mock,source_product_id:p.source_product_id,slots:p.sequence.map((r,i)=>({id:'mock-slot-'+i,position:i+1,title:'MOCK image slot',
-      source_occurrence_ids:[r.occurrence_id],template_asset_id:p.recipes[0].source_asset_id,recipe_id:p.recipes[0].id,
+    case 'plan_set': return {...mock,source_product_id:p.source_product_id,slots:p.sequence.map((r,i)=>({id:'mock-slot-'+i,position:i+1,title:r.title || 'MOCK image slot',
+      source_occurrence_ids:[r.occurrence_id],template_asset_id:r.template_asset_id || p.recipes[0].source_asset_id,recipe_id:r.recipe_id || p.recipes[0].id,
       brief:'MOCK single-image fixture; not real visual acceptance',required_target_views:['front'],blocked_reason:'',adaptation:'MOCK fixed target color; not real product evidence'}))};
     case 'evaluate_set': return {...mock,passed:false,checks:p.rows.flatMap(r=>['coverage','order','style_consistency','product_consistency'].map(aspect=>({
       slot_id:r.slot_id,aspect,status:'uncertain',evidence_asset_ids:[r.slot_id],observation:'MOCK overview cannot establish real visual quality'})))};
@@ -151,7 +153,7 @@ async function run(req) {
       }},
   ];
   const allowed = req.task==='generate' ? ['image_generate'] :
-    (req.learning_optimization||['observe_collection','observe_palette','organize_collection','evaluate_style'].includes(req.task)||req.payload.compilation_contract?.version===1||req.payload.controlled_selection||req.payload.controlled_selection_hash||req.task==='observe'&&req.payload.presentation_contract?.version===2||req.provider_module&&['plan','evaluate'].includes(req.task)) ? [] : ['inspect_context'];
+    (req.task.startsWith('visual_')||req.learning_optimization||['observe_collection','observe_palette','organize_collection','evaluate_style'].includes(req.task)||req.payload.compilation_contract?.version===1||req.payload.controlled_selection||req.payload.controlled_selection_hash||req.task==='observe'&&req.payload.presentation_contract?.version===2||req.provider_module&&['plan','evaluate'].includes(req.task)) ? [] : ['inspect_context'];
   const agent = new Agent({
     initialState:{model:{id:req.model_id,name:req.model_id,api:'openai-responses',provider:'mock',
       baseUrl:'',input:req.model_role==='text'?['text']:['text','image'],reasoning:req.model_id==='glm-5.3',contextWindow:32768,maxTokens:4096,
@@ -201,7 +203,7 @@ async function run(req) {
   try {
     const text=JSON.stringify({payload:req.payload,image_resources:req.image_resources,
       ...(req.validation_feedback?{validation_feedback:req.validation_feedback,instruction:'Correct the rejected previous result using the actual images and the exact local validation error. Do not replace evidence with assumptions.'}:{})});
-    if(['observe_collection','observe_palette','evaluate_style'].includes(req.task)||req.payload.quality_contract||req.payload.presentation_contract?.version===2) {
+    if(['visual_measure','observe_collection','observe_palette','evaluate_style'].includes(req.task)||req.payload.quality_contract||req.payload.presentation_contract?.version===2) {
       const content=[{type:'text',text}];
       for(const [index,image] of (req.images||[]).entries())
         content.push({type:'text',text:'IMAGE EVIDENCE '+JSON.stringify(req.image_resources[index])},image);

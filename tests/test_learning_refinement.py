@@ -107,6 +107,25 @@ def test_patch_rejects_invented_or_conflicting_rule_changes(learned,fault):
     with pytest.raises(AgentError):apply_delta(parent,delta,loaded['reference_index'])
 
 
+def test_reference_round_retains_previous_product_rules_and_evidence():
+    from visual_style_agent.learning_refinement import apply_reference_delta
+
+    rule={'id':'sock-layout','layer':'brand_visual','dimension':'layout','instruction':'Keep sock framing conditional',
+          'evidence':['socks'],'type':'visual_style','scope':'product_specific'}
+    parent={'rules':[rule],'support_products':['socks'],'validation_status':'unvalidated','is_mock':False,
+            'missing_dimensions':['product','lighting','outfit','detail'],'missing_layers':['category','task_recipe']}
+    products=[{'id':'socks'},{'id':'pants'}]
+    comparison={'product_id':'pants','supported':[]}
+    delta={'is_mock':False,'upsert_rules':[rule|{'id':'pants-layout','evidence':['pants']}],
+           'remove_rules':[{'id':'sock-layout','reason':'A different category','evidence':['pants']}],
+           'rationale':'Separate sock and pants layouts'}
+    style,changes=apply_reference_delta(parent,delta,products,comparison)
+    assert [r['id'] for r in style['rules']]==['sock-layout','pants-layout']
+    assert changes['deferred_removals']==['sock-layout']
+    with pytest.raises(AgentError,match='retain previously cited products'):
+        apply_reference_delta(parent,delta|{'upsert_rules':[rule|{'evidence':['pants']} ]},products,comparison)
+
+
 def test_stale_base_does_not_start_more_models(learned):
     a,j,r,captured,_=learned
     with pytest.raises(AgentError,match='stale'):a.refine_learning(j,'0'*64,'change labels')

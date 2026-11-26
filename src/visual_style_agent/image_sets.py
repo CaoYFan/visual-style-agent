@@ -27,7 +27,8 @@ def product_sequence(source):
     from .tmall_browser import PLATFORM_NOTICE_IMAGE
     sequence=source['design']['sequence']
     excluded=[r['occurrence_id'] for r in sequence if r.get('source_role')=='notice' and PLATFORM_NOTICE_IMAGE in r.get('source_url','')]
-    return [r for r in sequence if r['occurrence_id'] not in excluded],excluded
+    supplemental=set(source.get('variant_inventory',{}).get('supplemental_occurrence_ids',[]))
+    return [r for r in sequence if r['occurrence_id'] not in supplemental and r['occurrence_id'] not in excluded],excluded
 
 
 def transferable_recipes(loaded):
@@ -39,6 +40,123 @@ def transferable_recipes(loaded):
         selected=[r for r in recipe['rule_ids'] if rules[r]['scope']=='general']
         if selected:result.append(recipe|{'rule_ids':selected,'excluded_product_specific_rule_ids':[r for r in recipe['rule_ids'] if r not in selected]})
     return result
+
+
+MAIN_IMAGE_ROLES = {
+    'hero': '商品主视觉',
+    'flatlay': '商品平铺图',
+    'occupancy': '品牌占位图',
+    'worn': '上身版型图',
+    'split': '上身与局部特点图',
+    'feature': '可见部位特点图',
+}
+
+
+def main_image_candidates(loaded):
+    """Choose at most one evidenced layout per purpose, each backed by a distinct template."""
+    templates = {row['asset_id']: row for row in (loaded.get('presentation') or {}).get('templates', [])}
+    if not templates:
+        raise NeedsInput('image_set_evidence', '此 Skill 缺少已蒸馏的视觉模板。')
+    by_role = {role: [] for role in MAIN_IMAGE_ROLES}
+    for recipe in transferable_recipes(loaded):
+        frame = templates.get(recipe.get('source_asset_id'))
+        if not frame or not frame['garments']:
+            continue
+        role = (frame.get('classification') or {}).get('image_role')
+        models = frame['models']
+        if role == 'hero' and not models:
+            relationships = recipe.get('fixed_relationships', {})
+            if frame['labels'] and any('left_vertical' in str(value) or 'right_vertical' in str(value)
+                                       for value in relationships.values()):
+                role = 'occupancy'
+        elif role == 'worn' and len(models) == 1 and models[0]['facing'] == 'front':
+            if len(frame['garments']) > 1 and 'detail' in frame['classification'].get('core', []):
+                role = 'split'
+        elif role == 'detail' and not models:
+            role = 'feature'
+        elif role != 'flatlay' or models:
+            continue
+        by_role[role].append((recipe, frame))
+    selected = []
+    used = set()
+    for role, candidates in by_role.items():
+        # A single-product reference transfers the full-garment layout most directly.
+        if role in {'hero', 'flatlay'}:
+            candidates.sort(key=lambda pair: len(pair[1]['garments']))
+        for recipe, frame in candidates:
+            if frame['asset_id'] in used:
+                continue
+            used.add(frame['asset_id'])
+            selected.append({'occurrence_id': 'skill-main:' + frame['asset_id'], 'role': role,
+                             'title': MAIN_IMAGE_ROLES[role], 'template_asset_id': frame['asset_id'],
+                             'recipe_id': recipe['id'], 'product_id': frame['product_id']})
+            break
+    if not selected:
+        raise NeedsInput('image_set_evidence', '此 Skill 缺少可迁移到商品主图的图位配方。')
+    return selected
+
+
+def validate_main_plan(value, loaded, sequence, *, allow_blocked=False):
+    from .presentation import validate_plan as validate_presentation
+    plan = ImageSetPlan.model_validate(value).model_dump()
+    if (plan['is_mock'] != loaded['is_mock'] or plan['source_product_id'] != sequence[0]['product_id']
+            or plan['excluded_platform_occurrences'] or len(plan['slots']) != len(sequence)
+            or len({slot['id'] for slot in plan['slots']}) != len(sequence)):
+        raise AgentError('Main-image plan differs from its approved template sequence')
+    for position, (slot, source) in enumerate(zip(plan['slots'], sequence), 1):
+        if (slot['position'] != position or slot['source_occurrence_ids'] != [source['occurrence_id']]
+                or slot['template_asset_id'] != source['template_asset_id'] or slot['recipe_id'] != source['recipe_id']
+                or slot['required_target_views'] != ['front']):
+            raise AgentError('Main-image slot changed its approved template, recipe, or front-view boundary')
+        slot['title'] = source['title']
+        slot.pop('overlay_layers',None)
+        if slot['blocked_reason']:
+            continue
+        layout = slot['presentation']
+        if not layout and loaded['is_mock']:
+            continue
+        layout = validate_presentation(layout, loaded['presentation'], [])
+        expects_model = source['role'] in {'worn', 'split'}
+        if (layout['source_asset_id'] != slot['template_asset_id'] or len(layout['models']) != int(expects_model)
+                or any(m['facing'] != 'front' for m in layout['models'])):
+            raise AgentError('Main-image slot changed model placement or requested an unsupported view')
+        if source['role'] in {'hero', 'flatlay', 'occupancy'} and len(layout['garments']) != 1:
+            raise AgentError('Single-product main image cannot add garment variants')
+        if source['role'] == 'split' and len(layout['garments']) < 2:
+            raise AgentError('Split main image must retain its separate feature panel')
+        slot['presentation'] = layout
+    if not allow_blocked and all(slot['blocked_reason'] for slot in plan['slots']):
+        raise NeedsInput('image_set_evidence', '当前原图没有足够的可见证据执行此 Skill 的主图图位。')
+    return plan
+
+
+def create_main_plan(store, job, loaded, model, target, analysis, brief, target_size, canvas):
+    legacy = store.get(job, 'image_set_plans', 'skill-main-v1')
+    if legacy:
+        if legacy['skill_hash'] != loaded['sha256']:
+            raise AgentError('Frozen main-image Skill changed')
+        return legacy['plan']
+    sequence = main_image_candidates(loaded)
+    template_ids = {row['template_asset_id'] for row in sequence}
+    recipe_ids = {row['recipe_id'] for row in sequence}
+    recipes = [r for r in transferable_recipes(loaded) if r['id'] in recipe_ids]
+    rule_ids = {rule for recipe in recipes for rule in recipe['rule_ids']}
+    payload = {'skill_hash': loaded['sha256'], 'source_product_id': sequence[0]['product_id'], 'sequence': sequence,
+               'templates': [t for t in loaded['presentation']['templates'] if t['asset_id'] in template_ids],
+               'recipes': recipes, 'style_rules': [r for r in loaded['style']['rules'] if r['id'] in rule_ids],
+               'main_slots_version': 1, 'target_analysis': analysis, 'target_sha256': target['sha256'],
+               'target_geometry': {'image_size': target_size}, 'output_canvas': {'width': canvas[0], 'height': canvas[1]},
+               'target_views': ['front'], 'target_color_count': 1, 'brief': brief}
+    key = 'skill-main-v2'
+    input_hash = digest(payload)
+    saved = store.get(job, 'image_set_plans', key)
+    if saved:
+        if saved['input_hash'] != input_hash:
+            raise AgentError('Frozen main-image plan inputs changed')
+        return validate_main_plan(saved['plan'], loaded, sequence)
+    plan = validate_main_plan(model(key, 'plan_set', payload), loaded, sequence)
+    store.put(job, 'image_set_plans', key, {'input_hash': input_hash, 'plan': plan, 'skill_hash': loaded['sha256']})
+    return plan
 
 
 def validate_plan(value,loaded,occurrence_ids=None):
@@ -75,9 +193,75 @@ def validate_plan(value,loaded,occurrence_ids=None):
     return plan
 
 
-def create_plan(store,job,loaded,model,analysis,brief,*,target_geometry=None,canvas=None):
+BATCHES=('gallery','detail')
+BATCH_LABELS={'gallery':'主图','detail':'详情图'}
+BATCH_REVIEW='image_batch_review'
+GALLERY_ROLES={'main','gallery'}
+
+
+def batch_split(sequence):
+    """Split the frozen album order into the leading main-image run and the rest.
+
+    The split is decided by the frozen ``source_role`` and order, never by a model. Main images
+    after the first detail image stay in the detail batch so the order is never rearranged.
+    Returns {} when there is nothing to split (no main images, or nothing after them).
+    """
+    count=0
+    for row in sequence:
+        if row.get('source_role') not in GALLERY_ROLES:break
+        count+=1
+    if not 0<count<len(sequence):return {}
+    return {'gallery':sequence[:count],'detail':sequence[count:]}
+
+
+def plan_batches(loaded):
+    return batch_split(product_sequence(source_album(loaded))[0])
+
+
+def plan_records(store,job):
+    """Registered base plans: a legacy whole-set plan, or the cumulative plan after each planned batch."""
+    rows=store.records(job,'image_set_plans')
+    result=[r['plan'] for r in rows if not r.get('batch')]
+    batched={r['batch']:r for r in rows if r.get('batch')}
+    slots=[]
+    for name in BATCHES:
+        row=batched.pop(name,None)
+        if not row:break
+        own=row['plan']['slots']
+        if [s['position'] for s in own]!=list(range(len(slots)+1,len(slots)+len(own)+1)):raise AgentError('Batch plan does not continue the previous batch')
+        slots=slots+own
+        result.append(row['plan']|{'slots':slots})
+    if batched:raise AgentError('A later image batch was planned before an earlier one')
+    return result
+
+
+def current_plan(store,job):
+    plans=plan_records(store,job)
+    return plans[-1] if plans else None
+
+
+def register_sources(store,job,loaded,root):
+    """Record the materialized source-album preview of each occurrence, for side-by-side review."""
+    source=source_album(loaded);assets={a['asset_id']:a for a in source['assets']}
+    for row in product_sequence(source)[0]:
+        asset=assets[row['asset_id']];path=(Path(root)/asset['resource']).resolve()
+        if not path.is_relative_to(Path(root).resolve()) or file_hash(path)!=asset['preview_sha256']:raise AgentError('Source album preview changed')
+        value={'occurrence_id':row['occurrence_id'],'asset_id':row['asset_id'],'sha256':asset['preview_sha256'],'path':str(path)}
+        if store.get(job,'image_set_sources',row['occurrence_id'])!=value:store.put(job,'image_set_sources',row['occurrence_id'],value)
+
+
+def create_plan(store,job,loaded,model,analysis,brief,*,target_geometry=None,canvas=None,batch=None):
     source=source_album(loaded)
     sequence,excluded=product_sequence(source)
+    whole=sequence;previous=[]
+    if batch is not None:
+        batches=batch_split(sequence)
+        if batch not in batches:raise AgentError('This album has no such image batch')
+        sequence=batches[batch]
+        earlier=BATCHES[:BATCHES.index(batch)]
+        rows={r['batch']:r for r in store.records(job,'image_set_plans') if r.get('batch')}
+        if any(name not in rows for name in earlier):raise AgentError('Plan the earlier image batch first')
+        previous=[s for name in earlier for s in rows[name]['plan']['slots']]
     recipes=transferable_recipes(loaded);template_ids={r['source_asset_id'] for r in recipes};rule_ids={i for r in recipes for i in r['rule_ids']}
     if not recipes:raise NeedsInput('image_set_evidence','No transferable recipe is available for the distinct target product')
     payload={'skill_hash':loaded['sha256'],'source_product_id':source['product_id'],'sequence':sequence,'excluded_platform_occurrences':excluded,
@@ -89,21 +273,43 @@ def create_plan(store,job,loaded,model,analysis,brief,*,target_geometry=None,can
     sizes={r['asset_id']:r.get('source_size') for receipt in loaded['learning_evidence']['visual_inputs'].values() for r in receipt['images']}
     payload['templates']=[t|{'source_image_size':sizes.get(t['asset_id'])} for t in payload['templates']]
     key='image-set-plan-'+loaded['sha256'][:16]
+    if batch is not None:
+        key+='-'+batch
+        payload|={'batch':batch,'previous_slots_sha256':digest(previous)}
+    batch_ids=[r['occurrence_id'] for r in sequence]
+    covered=[r['occurrence_id'] for r in whole][:whole.index(sequence[-1])+1] if batch is not None else None
+
+    def cumulative(own):
+        # Each batch covers exactly its own frozen slice; the whole set is checked once every batch exists.
+        plan=own|{'slots':previous+own['slots']}
+        ids=[i for s in plan['slots'] for i in s['source_occurrence_ids']]
+        if ids!=covered:raise AgentError('Image batches changed the frozen source order')
+        return validate_plan(plan,loaded,None if set(ids)=={r['occurrence_id'] for r in whole} else ids)
+
     saved=store.get(job,'image_set_plans',key)
     if saved:
         if saved['input_hash']!=digest(payload):raise AgentError('Frozen image-set plan input changed')
-        return validate_plan(saved['plan'],loaded)
+        return cumulative(saved['plan']) if batch is not None else validate_plan(saved['plan'],loaded)
     slots=[]
-    for index in range(0,len(payload['sequence']),PLAN_CHUNK_SIZE):
-        sequence=payload['sequence'][index:index+PLAN_CHUNK_SIZE]
-        chunk=payload|{'sequence':sequence,'occurrence_ids':[r['occurrence_id'] for r in sequence]}
+    for index in range(0,len(sequence),PLAN_CHUNK_SIZE):
+        rows=sequence[index:index+PLAN_CHUNK_SIZE]
+        chunk=payload|{'sequence':rows,'occurrence_ids':[r['occurrence_id'] for r in rows]}
         result=validate_plan(model(key+'-chunk-'+str(index//PLAN_CHUNK_SIZE+1),'plan_set',chunk),loaded,chunk['occurrence_ids'])
         if result['is_mock']!=loaded['is_mock']:raise AgentError('Set chunk provenance differs')
         for slot in result['slots']:
             slots.append(slot|{'id':'slot-'+str(len(slots)+1).zfill(3),'position':len(slots)+1})
-    plan=validate_plan({'is_mock':loaded['is_mock'],'source_product_id':source['product_id'],'slots':slots,'excluded_platform_occurrences':excluded},loaded)
-    if plan['is_mock']!=loaded['is_mock']:raise AgentError('Image-set plan provenance differs')
-    store.put(job,'image_set_plans',key,{'input_hash':digest(payload),'plan':plan,'skill_hash':loaded['sha256']})
+    header={'is_mock':loaded['is_mock'],'source_product_id':source['product_id'],'excluded_platform_occurrences':excluded}
+    if batch is None:
+        plan=validate_plan(header|{'slots':slots},loaded)
+        if plan['is_mock']!=loaded['is_mock']:raise AgentError('Image-set plan provenance differs')
+        store.put(job,'image_set_plans',key,{'input_hash':digest(payload),'plan':plan,'skill_hash':loaded['sha256']})
+        return plan
+    own=validate_plan(header|{'slots':slots},loaded,batch_ids)
+    if own['is_mock']!=loaded['is_mock']:raise AgentError('Image-set plan provenance differs')
+    offset=len(previous)
+    own['slots']=[s|{'id':'slot-'+str(offset+s['position']).zfill(3),'position':offset+s['position']} for s in own['slots']]
+    plan=cumulative(own)
+    store.put(job,'image_set_plans',key,{'input_hash':digest(payload),'plan':own,'skill_hash':loaded['sha256'],'batch':batch})
     return plan
 
 
@@ -111,6 +317,7 @@ def request_front_adaptation(store,job,instruction):
     """Freeze the user's replacement instruction against this target and plan."""
     info=store.job(job);plans=store.records(job,'image_set_plans')
     if not info['config'].get('image_set_version') or len(plans)!=1 or not instruction.strip():raise AgentError('A frozen image set and explicit replacement instruction are required')
+    if plans[0].get('batch'):raise AgentError('Front-visible replacement is not available for a batched image set')
     plan=plans[0]['plan']
     if not any(s['blocked_reason'] for s in plan['slots']):raise AgentError('There are no blocked source modules to replace')
     value={'version':1,'source_plan_sha256':digest(plan),'target_sha256':info['request']['target_hash'],
@@ -218,7 +425,7 @@ def normalize_front_pocket_plan(store,job,loaded,plan,analysis):
 
 def registered_plan(store,job,sha256):
     """Resolve a base or audited replacement plan for independent pixel QA."""
-    bases=[r['plan'] for r in store.records(job,'image_set_plans')]
+    bases=plan_records(store,job)
     plans=[p for p in bases if digest(p)==sha256]
     receipts=store.records(job,'image_set_plan_adaptations')
     for receipt in receipts:
@@ -248,11 +455,15 @@ def registered_plan(store,job,sha256):
 
 def bind_slot(loaded,slot,root):
     frame=next(t for t in loaded['presentation']['templates'] if t['asset_id']==slot['template_asset_id'])
-    receipt=loaded['learning_evidence']['visual_inputs'][frame['product_id']]
-    row=next(r for r in receipt['images'] if r['asset_id']==frame['asset_id'])
-    path=(root/row['full_preview']).resolve()
-    if not path.is_relative_to(root.resolve()) or file_hash(path)!=row['full_preview_sha256']:raise AgentError('Image-set template pixels changed')
-    reference={'id':frame['asset_id'],'path':str(path),'sha256':row['full_preview_sha256']}
+    if frame.get('album_resource'):
+        resource, sha=frame['album_resource'], frame['preview_sha256']
+    else:
+        receipt=loaded['learning_evidence']['visual_inputs'][frame['product_id']]
+        row=next(r for r in receipt['images'] if r['asset_id']==frame['asset_id'])
+        resource, sha=row['full_preview'], row['full_preview_sha256']
+    path=(root/resource).resolve()
+    if not path.is_relative_to(root.resolve()) or file_hash(path)!=sha:raise AgentError('Image-set template pixels changed')
+    reference={'id':frame['asset_id'],'path':str(path),'sha256':sha}
     recipe=next(r for r in transferable_recipes(loaded) if r['id']==slot['recipe_id'])
     bounded={k:v for k,v in loaded.items() if k not in {'collections','learning_evidence','presentation_previews'}}
     bounded.update(instructions='按固定skill的当前配方与规则执行；目标事实优先。仅迁移可见呈现关系，不推断目标未见的结构、材质或文字。',
@@ -274,8 +485,18 @@ def generation_plan(loaded,slot,analysis,width,height,repair=None):
     layout={**layout,'adaptations':layout['adaptations']+['Only the observed target color and construction may be used. Omit all source labels, logos, claims and unapproved text.']}
     layout=validate_presentation(layout,loaded['presentation'],[])
     prompt=slot['brief']+'\n明确适配：'+slot['adaptation']+'\n目标已知事实：'+json.dumps(analysis,ensure_ascii=False)
-    prompt+='\n只迁移当前配方的视觉呈现，不转移参考商品的品牌、材质、结构或性能事实。不添加标签、文字、标识或未知背面结构。'
+    if slot['source_occurrence_ids'][0].startswith('skill-main:') or '#' in slot['source_occurrence_ids'][0] and slot.get('overlay_layers'):
+        prompt+='\n图位与参考：'+slot['title']+'，参考图仅用于排版、光影、背景和姿态。第一张输入图是商品身份和结构的依据。'
+        prompt+='\n已蒸馏配方的视觉关系（按本图位适配后执行）：'+json.dumps(recipe.get('fixed_relationships',{}),ensure_ascii=False)
+        prompt+='\n适用的品牌视觉规则：'+'；'.join(r['instruction'] for r in loaded['style']['rules'])
+        prompt+='\n保留原图可见的商品结构、原色及自身标记。构图以本图位实际测量及适配后的框为准。保留构图中的信息锚位与视觉层级，但只用留白或已观察到的局部图像表达，禁止抄来源文字、标志、性能和材质，不填未授权文案。'
+    elif slot['source_occurrence_ids'][0].startswith('main-variant-'):
+        prompt+='\n商品正面原图是唯一商品依据。保留目标自身可见的织标、刺绣、图案和领纹。禁止添加广告文字、装饰或来源商品的标记。'
+    else:
+        prompt+='\n只迁移当前配方的视觉呈现，不转移参考商品的品牌、材质、结构或性能事实。不添加标签、文字、标识或未知背面结构。'
     if repair:prompt+='\n依据上次实际图片检查修复：'+json.dumps(repair,ensure_ascii=False)
+    if slot.get('overlay_layers'):
+        prompt+='\n只生成底图，保留目标商品自身标识。文字、角标、卡片、色块、示意图与标志由程序叠加。为图层预留区域：'+json.dumps([r['box'] for r in slot['overlay_layers']],ensure_ascii=False)
     return Plan.model_validate({'prompt':prompt,'rule_ids':recipe['rule_ids'],'width':width,'height':height,'count':1,
         'is_mock':loaded['is_mock'],'presentation':layout}).model_dump()
 
@@ -360,8 +581,13 @@ def verify_run(store,job,run):
     saved=store.get(job,'generation_runs',run['id'])
     receipt=store.get(job,'image_operations',run['id']+'-image')
     request=store.job(job)['request']
-    if saved!=run or not receipt or receipt['status']!='succeeded' or receipt.get('result',{}).get('outputs')!=run['outputs']:
+    base_outputs=run.get('base_outputs') if run.get('album_composition_id') else run['outputs']
+    if saved!=run or not receipt or receipt['status']!='succeeded' or receipt.get('result',{}).get('outputs')!=base_outputs:
         raise AgentError('Image-set output lacks its exact successful image-tool receipt')
+    if run.get('album_composition_id'):
+        layer_receipt=store.get(job,'album_compositions',run['album_composition_id'])
+        if not layer_receipt or layer_receipt!=run.get('overlay_receipt') or layer_receipt['base']!=base_outputs or layer_receipt['outputs']!=run['outputs']:
+            raise AgentError('Image-set output lacks the matching album composition receipt')
     payload=receipt.get('payload',{})
     if payload.get('loaded_hash')!=run['skill_hash'] or payload.get('target_asset',{}).get('sha256')!=request.get('target_hash'):
         raise AgentError('Image-set tool receipt belongs to another target or skill')
@@ -435,9 +661,10 @@ def checked_report(store,job,report):
     return target
 
 
-def create_set_review(store,job,report,revision,skill_hash,skill):
-    ident=f'image-set-review-{revision}'
+def create_set_review(store,job,report,revision,skill_hash,skill,batch=None):
+    ident=f'image-set-batch-{batch["name"]}-{revision}' if batch else f'image-set-review-{revision}'
     snapshot={'id':ident,'job':job,'revision':revision,'skill_hash':skill_hash,'report':report,'store_skill':skill}
+    if batch:snapshot['batch']=batch
     row={'id':ident,'hash':digest(snapshot),'snapshot':snapshot}
     prior=store.get(job,'image_set_reviews',ident)
     if prior and prior!=row:raise AgentError('Immutable image-set review changed')
@@ -445,18 +672,69 @@ def create_set_review(store,job,report,revision,skill_hash,skill):
     return row
 
 
+def review_reason(row):
+    return BATCH_REVIEW if row['snapshot'].get('batch') else 'image_set_review'
+
+
+def call_tokens(row):
+    receipt=json.loads(row['receipt']) if row['receipt'] else None
+    if receipt:return int(receipt.get('prompt_tokens') or 0)+int(receipt.get('completion_tokens') or 0)
+    reserved=json.loads(row['reservation']).get('reserved',{})
+    return int(reserved.get('input_tokens') or 0)+int(reserved.get('output_tokens') or 0)
+
+
+def batch_forecast(store,job,row):
+    """Expected work of the next batch, from this run's own finished batch, against what is left.
+
+    Plan chunks are exact (ceil(n/4)); tokens and image calls per image are this run's observed
+    averages so far, never a model guess. Unsettled calls count at their reservation.
+    """
+    from .model_budget import ModelLedger
+    batch=row['snapshot']['batch'];info=store.job(job);config=info['config']
+    calls=store.db.execute('SELECT stage,status,reservation,receipt FROM model_calls WHERE job=?',(job,)).fetchall()
+    chunks=[call_tokens(c) for c in calls if re.search(r'^image-set-plan-[0-9a-f]+-'+batch['name']+r'-chunk-\d+$',c['stage'])]
+    slots=[call_tokens(c) for c in calls if c['stage'].startswith('generation-') and '-slot-' in c['stage']]
+    groups=[call_tokens(c) for c in calls if c['stage'].startswith('image-set-evaluate-')]
+    generated=len(row['snapshot']['report']['ordered_outputs'])
+    image_calls=store.counters(job).get('image_calls',0)
+    following=batch['next_occurrences']
+    plan_calls=ceil(following/PLAN_CHUNK_SIZE)
+    per_chunk=sum(chunks)/len(chunks) if chunks else 0
+    per_image=sum(slots)/generated if generated else 0
+    per_image_calls=image_calls/generated if generated else 1
+    tokens=ceil(plan_calls*per_chunk+following*per_image+(max(groups) if groups else 0))
+    expected_images=ceil(following*max(per_image_calls,1))
+    usage=ModelLedger(store).total_tokens(job)
+    remaining_images=config['limits']['image_calls']-image_calls
+    remaining_tokens=usage['remaining']
+    return {'batch':batch['next'],'label':batch['next_label'],'occurrences':following,'plan_calls':plan_calls,
+            'image_calls':expected_images,'tokens':tokens,
+            'used':{'tokens':usage['used'],'image_calls':image_calls},
+            'remaining':{'tokens':remaining_tokens,'image_calls':remaining_images},
+            'limits':{'tokens':usage['ceiling'],'image_calls':config['limits']['image_calls']},
+            'sufficient':remaining_images>=expected_images and (remaining_tokens is None or remaining_tokens>=tokens)}
+
+
 def validate_review_decision(store,job,review_id,decision,*,at_checkpoint=False):
     row=store.get(job,'image_set_reviews',review_id)
     waiting=store.get(job,'waiting','current',{})
     info=store.job(job)
-    if not row or digest(row['snapshot'])!=row['hash'] or waiting.get('review_id')!=review_id or waiting.get('reason')!='image_set_review' or (
-        not at_checkpoint and (info['status'],info['reason'])!=('waiting_input','image_set_review')):
+    reason=review_reason(row) if row else 'image_set_review'
+    if not row or digest(row['snapshot'])!=row['hash'] or waiting.get('review_id')!=review_id or waiting.get('reason')!=reason or (
+        not at_checkpoint and (info['status'],info['reason'])!=('waiting_input',reason)):
         raise AgentError('Task is not awaiting this image-set review')
-    if not isinstance(decision,dict) or set(decision)-{'action','hash','slots','feedback'} or decision.get('hash')!=row['hash'] or decision.get('action') not in {'approve','changes','reject'}:
+    actions={'approve','changes','reject'}|({'continue'} if reason==BATCH_REVIEW else set())
+    if not isinstance(decision,dict) or set(decision)-{'action','hash','slots','feedback','partial'} or decision.get('hash')!=row['hash'] or decision.get('action') not in actions:
         raise AgentError('Invalid or stale image-set decision')
     feedback=decision.get('feedback','')
     if not isinstance(feedback,str) or len(feedback)>10000:raise AgentError('Invalid image-set feedback')
     report=row['snapshot']['report'];ids={r['slot_id'] for r in report['ordered_outputs']}
+    plan=report.get('plan',{})
+    missing=bool(plan.get('album_sha256') and any(slot['id'] not in ids for slot in plan['slots']))
+    if 'partial' in decision and (decision['partial'] is not True or not missing or decision['action']!='approve'):
+        raise AgentError('部分交付只适用于仍有待补图位的主图任务。')
+    if missing and decision['action']=='approve' and not decision.get('partial'):
+        raise AgentError('仍有待补图位，请明确确认部分交付。')
     slots=decision.get('slots')
     if decision['action']=='changes':
         if not isinstance(slots,dict) or not slots or set(slots)-ids or any(reason not in ('保真','美工排版','模特站位') for reason in slots.values()):
@@ -464,6 +742,12 @@ def validate_review_decision(store,job,review_id,decision,*,at_checkpoint=False)
     elif 'slots' in decision or decision['action']=='approve' and not ids:
         raise AgentError('Approval requires generated images; slot selection is for changes only')
     if store.get(job,'image_set_reports','current')!=report:raise AgentError('Image-set report was superseded')
+    if decision['action']=='continue' and not at_checkpoint:
+        forecast=batch_forecast(store,job,row)
+        if not forecast['sufficient']:
+            raise AgentError(f"剩余额度不足以生成{forecast['label']}：预计需要 {forecast['tokens']:,} token、{forecast['image_calls']} 次图片调用，"
+                             f"剩余 {forecast['remaining']['tokens']:,} token、{forecast['remaining']['image_calls']} 次图片调用。"
+                             "可以选择到此结束、返修或拒绝；系统不会自动追加额度。")
     skill=row['snapshot']['store_skill']
     if file_hash(Path(skill['archive']))!=skill['sha256']:raise AgentError('Reviewed store Skill changed')
     checked_report(store,job,report)
@@ -542,7 +826,10 @@ def export_set(store,job):
     forecast=forecast_report(store,job)
     if forecast:files['forecast.json']=canonical(forecast).encode()
     files['README.md']=(f"# Python Agent 套图候选结果\n\n共 {len(report['ordered_outputs'])} 张，按 images 文件名顺序查看。\n\n自动检查：{'通过' if report['complete'] else '未全部通过'}；人工验收：{'通过' if accepted else '未通过' if verdict else '未进行'}。\n\n逐图检查见 qa，整套风格与顺序检查及图位替换记录见 report.json。未通过结果保留原样，不表示可直接发布。Token 与费用对账见 usage.json；分阶段预测与实际对比见 forecast.json（配置了预测时提供）。不以图片金额代替图片 Token。\n").encode()
-    manifest={'job':job,'skill_hash':skill_hash,'files':{n:hashlib.sha256(b).hexdigest() for n,b in sorted(files.items())}}
+    partial=bool(verdict and verdict['decision'].get('partial'))
+    if partial:files['README.md']='部分交付，原图位与缺项见 report.json。\n\n'.encode()+files['README.md']
+    manifest={'job':job,'skill_hash':skill_hash,'files':{n:hashlib.sha256(b).hexdigest() for n,b in sorted(files.items())},
+              **({'partial':True} if partial else {})}
     if v2:manifest['outputs']=output_entries
     files['manifest.json']=canonical(manifest).encode()
     stream=BytesIO()
@@ -552,6 +839,7 @@ def export_set(store,job):
             archive.writestr(item,data)
     sha=hashlib.sha256(stream.getvalue()).hexdigest();path=store.root/'jobs'/job/'image-set'/'deliveries'/sha/'image-set.zip'
     atomic_write(path,stream.getvalue())
-    result={'path':str(path.resolve()),'sha256':sha,'output_count':len(report['ordered_outputs']),'all_auto_checks_passed':report['complete'],'human_accepted':accepted}
+    result={'path':str(path.resolve()),'sha256':sha,'output_count':len(report['ordered_outputs']),'all_auto_checks_passed':report['complete'],'human_accepted':accepted,
+            **({'partial':True} if partial else {})}
     store.put(job,'image_set_deliveries',sha,result)
     return result

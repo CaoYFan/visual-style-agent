@@ -14,17 +14,21 @@ STAGES=('collection_analysis','distill','revise','eval','render')
 
 
 def profile(config,task):
-    vision={'observe','observe_collection','observe_palette','organize_collection','analyze_target','plan','evaluate','evaluate_style','evaluate_set'}
+    vision={'visual_measure','observe','observe_collection','observe_palette','organize_collection','analyze_target','plan','evaluate','evaluate_style','evaluate_set'}
     if config.text_model and config.learning_optimization and task=='organize_collection':return config.text_model
     return (config.vision_model if task in vision else config.text_model) if config.text_model else config
 
 
 def workload(store,job,config):
+    from .frozen_platform import uses_frozen_handoff
     policy=config.learning_optimization;settings=policy.forecast
     if settings.workload:return settings.workload
     n=config.reference_count+1;dims=len(policy.dimensions)
     result={s:{} for s in STAGES}
     result['distill']={'observe':n,'initialize':1,'choose':n-1,'compare':n-1,'revise':n-1,'synthesize':dims,'author':dims}
+    if uses_frozen_handoff(config):del result['distill']['choose']
+    if config.platform_options.get('reference_rule_delta')==1:
+        result['distill']['refine_style']=result['distill'].pop('revise')
     slot_bound=1
     if config.collection_design_version:
         manifest=config.platform_options.get('reference_manifest')
@@ -58,7 +62,9 @@ def workload(store,job,config):
             seed_data=json.loads(Path(products[0]['asset']).with_suffix('.source.json').read_text())
             occurrences=seed_data.get('media_occurrences') or seed_data.get('gallery',[])
             from .tmall_browser import PLATFORM_NOTICE_IMAGE
-            product_count=sum(not(r.get('role')=='notice' and PLATFORM_NOTICE_IMAGE in r.get('source_url','')) for r in occurrences)
+            product_count=sum(not(r.get('role')=='notice' and PLATFORM_NOTICE_IMAGE in r.get('source_url','')
+                or seed_data.get('collection_dataset_version')==1 and r.get('order_evidence')=='variant_binding'
+                and r.get('role') in {'sku','skc'}) for r in occurrences)
             slot_bound=min(60,product_count)
             from .image_sets import PLAN_CHUNK_SIZE
             result['distill'].update(analyze_target=1,plan_set=ceil(product_count/PLAN_CHUNK_SIZE))
@@ -114,6 +120,8 @@ def calibrated_unit(store,config,task):
         return {'input_tokens':ti*count,'output_tokens':to*count,'amount':amount*count,'calls_per_unit':count,'basis':'paid_history_mean','samples':len(rows),
             'sample_sha256':digest([{'job':r['job'],'call':r['id'],'receipt':receipt} for r,receipt in rows]),'model':selected.model_id,'price_version':digest(rates.model_dump())}
     configured=settings.unit_estimates.get(task)
+    if not configured and task=='refine_style' and config.platform_options.get('reference_rule_delta')==1:
+        configured=settings.unit_estimates.get('revise')
     if configured:
         ti=configured.input_tokens;to=configured.output_tokens;basis='configured_unit_estimate'
     else:
@@ -202,6 +210,31 @@ def ensure_forecast(store,job,config,*,work=None):
     record(store,job,'learning_forecasts',ident,value);record(store,job,'learning_forecast_active','current',{'id':ident})
     if violations:raise NeedsInput('stage_forecast_exceeded','Whole-stage forecast exceeds budget before execution: '+', '.join(v['stage'] for v in violations))
     return value
+
+
+def start_estimate(store,config):
+    """Read-only whole-run estimate shown at the authorized start gate. Records nothing,
+    reserves nothing and calls no model; the frozen forecast is still enforced at run time."""
+    policy=config.learning_optimization
+    if not policy or not policy.forecast or not config.model_budget:return None
+    from decimal import Decimal
+    work=workload(store,None,config);stages={};total={'tokens':0,'requests':0,'amount':0}
+    for name in STAGES:
+        summary={'tokens':0,'requests':0,'amount':0}
+        for task,units in work.get(name,{}).items():
+            if not units:continue
+            unit=calibrated_unit(store,config,task);calls=ceil(units*policy.forecast.retry_factor)
+            summary['tokens']+=calls*(unit['input_tokens']+unit['output_tokens'])
+            summary['requests']+=calls*unit.get('calls_per_unit',1);summary['amount']+=calls*unit['amount']
+        stages[name]=summary
+        for key in total:total[key]+=summary[key]
+    amount=lambda value:str((Decimal(value)/1_000_000_000).quantize(Decimal('0.0001')))
+    limits={'tokens':config.total_token_limit,'requests':config.limits.model_requests,'amount':nano(config.model_budget.run.amount)}
+    return {'currency':config.model_budget.currency,'retry_factor':policy.forecast.retry_factor,
+        'stages':{k:v|{'amount':amount(v['amount'])} for k,v in stages.items() if v['requests']},
+        'total':total|{'amount':amount(total['amount'])},'limits':limits|{'amount':amount(limits['amount'])},
+        'within_limits':all(total[k]<=limits[k] for k in total),
+        'note':'估算值，含重试系数；实际以供应商账单为准，运行中超出冻结预测会自动暂停。'}
 
 
 def check_burn(store,job,config,stage):

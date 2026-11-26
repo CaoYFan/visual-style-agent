@@ -400,7 +400,7 @@ def test_visible_official_detail_challenge_is_classified_as_captcha(tmp_path):
             page.route('**/*',lambda route:route.fulfill(status=200,content_type='text/html',
                 body=f'<title>Fixture product</title><iframe hidden src="{challenge}"></iframe>'
                 if route.request.is_navigation_request() and route.request.url.startswith('https://detail.tmall.com')
-                else '<title>验证码拦截</title>'))
+                else '<title>Fixture</title>'))
             session=ChromiumSession(config);session.page=page
             page.goto('https://detail.tmall.com/item.htm?id=100')
             assert not session.risk_signal()['challenge']
@@ -409,5 +409,8 @@ def test_visible_official_detail_challenge_is_classified_as_captcha(tmp_path):
             assert visible.value.reason=='captcha'
             page.locator('iframe').evaluate("frame => {frame.src=frame.src.replace('h5api.m.tmall.com','untrusted.example')}")
             assert not session.risk_signal()['challenge']
+            page.goto('https://passport.taobao.com/iv/normal_validate.htm')
+            with pytest.raises(NeedsInput) as passport:session.check_risk()
+            assert passport.value.reason=='captcha'
         finally:
             browser.close()
