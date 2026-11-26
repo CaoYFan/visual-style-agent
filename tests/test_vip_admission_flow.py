@@ -66,7 +66,7 @@ def test_vt01_03_07_17(package, tmp_path):
         service.close()
 
 
-def survey_fixture(package,tmp_path,monkeypatch):
+def survey_fixture(package,tmp_path,monkeypatch,*,recheck=False,blocked=False):
     url=package.config.canonical_url.format(product_id='11-202')
     fixture=(package.path/'fixtures/multi-color/page.html').read_text()
     fixture+='<div id="J_detail_crumbs"><a>首页</a><a>外套</a></div><form>COOKIE-PRIVATE user_id=private</form>'
@@ -79,15 +79,19 @@ def survey_fixture(package,tmp_path,monkeypatch):
         browser.close()
     class Session:
         def __init__(self,opts,*,mode):
-            assert mode=='survey' and opts['seed_url']==url
+            assert mode==('survey_recheck' if recheck else 'survey') and opts['seed_url']==url
         def __enter__(self):return self
         def __exit__(self,*args):pass
         def read(self,address):
             assert address==url
             return raw
+        def confirm_access(self,address):
+            assert recheck and address==url
+            if blocked:
+                raise NeedsInput('platform_restricted','fixture restriction')
     monkeypatch.setattr(survey,'ProductSession',Session)
     monkeypatch.setattr(survey,'choose',lambda *args:{})
-    return survey.observe(tmp_path,'vip',url)
+    return survey.observe(tmp_path,'vip',url,recheck=recheck)
 
 
 def decision(report,approved):
@@ -255,3 +259,22 @@ def test_vt13_14_frozen_skill_and_human_decision(package,tmp_path,monkeypatch,ap
     assert row['passed'] is approve and row['run_id']==result['job']
     assert row['skill_sha256']==report['items'][0]['skill_sha256'] and row['is_mock'] is True
     assert '真实 Skill 验收' in admission.missing_evidence(package)
+
+
+def test_operator_recheck_bound_to_original_and_live_confirmation(package,tmp_path,monkeypatch):
+    import time
+    original=package.config.canonical_url.format(product_id='11-202')
+    session=ProductSession(package.stamp | {'seed_url':original},mode='survey_recheck')
+    paused={'status':'paused','reason':'platform_restricted','verification_url':original}
+    for mismatch in ({'status':'active'},{'verification_url':original+'9'},{'reason':'login'},
+                     {'restricted_until':time.time()+600}):
+        with pytest.raises(NeedsInput):
+            session.check_pause_record(paused | mismatch)
+    session.check_pause_record(paused)
+    session.target_url=original
+    with pytest.raises(AgentError,match='已执行'):
+        session.read(original)
+    with pytest.raises(NeedsInput,match='fixture restriction'):
+        survey_fixture(package,tmp_path,monkeypatch,recheck=True,blocked=True)
+    assert not (evidence.directory(package)/'review.json').exists()
+    assert survey_fixture(package,tmp_path,monkeypatch,recheck=True)['status']=='observed'

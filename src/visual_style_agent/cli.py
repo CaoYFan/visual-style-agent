@@ -153,6 +153,7 @@ def main(argv=None):
     cmd.add_argument("--url",required=True)
     cmd.add_argument("--platform",required=True,choices=["vip"])
     cmd.add_argument("--profile-id")
+    cmd.add_argument("--recheck-original",action="store_true",help="人工恢复后复查暂停记录中的原商品一次")
     cmd=sub.add_parser("platform-admission-review",help="导出审核页或导入人工决定")
     cmd.add_argument("--platform",required=True,choices=["vip"])
     action=cmd.add_mutually_exclusive_group()
@@ -302,7 +303,7 @@ def main(argv=None):
             if args.command=='platform-tmall-offline-check':
                 result=offline_regression.run()
             elif args.command=='platform-survey':
-                result=survey.observe(args.data_dir,args.platform,args.url,args.profile_id)
+                result=survey.observe(args.data_dir,args.platform,args.url,args.profile_id,recheck=args.recheck_original)
             elif args.command=='platform-admission-review':
                 if args.decision_file:
                     result=admission_review.apply_decision(package,args.data_dir,json.loads(args.decision_file.read_bytes()),args.project)

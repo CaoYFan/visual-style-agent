@@ -13,7 +13,7 @@ from .dom_session import ProductSession
 from .registry import identify, installed
 
 
-def observe(root, platform, url, profile=None):
+def observe(root, platform, url, profile=None, *, recheck=False):
     link = identify(url)
     package = installed().get(platform)
     rules = package.config.model_extra.get('survey') if package else None
@@ -22,12 +22,14 @@ def observe(root, platform, url, profile=None):
     key = link['product_id']
     private = Path(root)/'admission-drafts'/platform/package.sha256/key
     options = choose(root,platform,profile) | package.stamp | {'asset_directory':str(private),'seed_url':link['canonical_url']}
-    with ProductSession(options,mode='survey') as session:
+    with ProductSession(options,mode='survey_recheck' if recheck else 'survey') as session:
         raw = session.read(link['canonical_url'])
         observed = package.factory()(options).snapshot(link,raw)
-    meta = raw['survey_meta']
-    if rules['store_field']=='campaign' and meta['campaign'] != key.partition('-')[0]:
-        raise NeedsInput('needs_evidence','页面档期与商品地址不一致')
+        meta = raw['survey_meta']
+        if rules['store_field']=='campaign' and meta['campaign'] != key.partition('-')[0]:
+            raise NeedsInput('needs_evidence','页面档期与商品地址不一致')
+        if recheck:
+            session.confirm_access(link['canonical_url'])
     media = [{k:r[k] for k in ('role','url','label','order_evidence')} for r in observed['images']]
     covers = []
     for cover in meta['covers']:

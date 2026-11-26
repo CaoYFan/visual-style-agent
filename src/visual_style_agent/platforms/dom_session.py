@@ -22,9 +22,10 @@ from .registry import identify, installed, pinned
 
 class ProductSession(AccountPacing):
     def __init__(self, options, *, pilot=False, mode=None):
-        if mode not in (None, 'survey'):
+        if mode not in (None, 'survey', 'survey_recheck'):
             raise AgentError('未知的浏览器模式')
-        self.survey = mode == 'survey'
+        self.survey = mode in ('survey', 'survey_recheck')
+        self.survey_recheck = mode == 'survey_recheck'
         self.pilot = pilot or self.survey
         self.options = options
         self.package = pinned(options)
@@ -32,6 +33,7 @@ class ProductSession(AccountPacing):
         self.page_snapshot = None
         self.target_url = None
         self.response_gate = None
+        self.risk_detail = ''
         self.stack = ExitStack()
         self.timeout=45
         self.random=random.SystemRandom()
@@ -77,10 +79,7 @@ class ProductSession(AccountPacing):
                     write_json(ledger,previous)
             risk_file=self.account_directory/'risk.json'
             risk=json.loads(risk_file.read_bytes()) if risk_file.is_file() else {}
-            if (risk.get('restricted_until') or 0)>time.time():
-                raise NeedsInput('platform_restricted','平台提示的限制时间尚未结束',retry_at=risk['restricted_until'])
-            if risk.get('status')=='paused' and not self.options.get('manual_product_recheck'):
-                raise NeedsInput(risk.get('reason','login'),'账号需要复查原商品')
+            self.check_pause_record(risk)
             self.directory = directory
             self.account_label = state['label']
             measurement=self.options.get('asset_directory') or self.account_directory
@@ -116,8 +115,17 @@ class ProductSession(AccountPacing):
     def check_account_pause(self):
         path=self.account_directory/'risk.json'
         risk=json.loads(path.read_bytes()) if path.is_file() else {}
-        if risk.get('status')=='paused' and not self.options.get('manual_product_recheck'):
-            raise NeedsInput(risk.get('reason','login'),'专用账号仍在等待人工复查')
+        self.check_pause_record(risk)
+
+    def check_pause_record(self, risk):
+        if (risk.get('restricted_until') or 0)>time.time():
+            raise NeedsInput('platform_restricted','平台提示的限制时间尚未结束',retry_at=risk['restricted_until'])
+        if self.survey_recheck:
+            if (risk.get('status')!='paused' or risk.get('reason')!='platform_restricted'
+                    or not risk.get('verification_url') or risk['verification_url']!=self.options.get('seed_url')):
+                raise NeedsInput('platform_restricted','本次复查须与原账号暂停记录中的商品一致')
+        elif risk.get('status')=='paused' and not self.options.get('manual_product_recheck'):
+            raise NeedsInput(risk.get('reason','login'),'账号需要复查原商品')
 
     def pause(self, reason):
         path = self.directory/'account.json'
@@ -130,7 +138,8 @@ class ProductSession(AccountPacing):
         original=prior.get('verification_url') if prior.get('status')=='paused' else None
         write_json(risk_file,prior | {'status':'paused','reason':reason,'verification_url':original or self.target_url,
                                    'detected_at':time.time()})
-        raise NeedsInput(reason, '专用账号需要人工复查')
+        detail = getattr(self,'risk_detail','')
+        raise NeedsInput(reason, '专用账号需要人工复查'+('（'+detail+'）' if detail else ''))
 
     def confirm_access(self, canonical):
         path = self.account_directory/'risk.json'
@@ -156,7 +165,9 @@ class ProductSession(AccountPacing):
         parts=urlsplit(response.url)
         if (response.request.resource_type in ('document','xhr','fetch') and parts.hostname and
                 any(parts.hostname==host or parts.hostname.endswith('.'+host) for host in self.package.config.risk['domains'])):
-            if response.status in (403,429):self.response_gate='platform_restricted'
+            if response.status in (403,429):
+                self.response_gate='platform_restricted'
+                self.risk_detail=f'{parts.hostname} 的 {response.request.resource_type} 请求返回 HTTP {response.status}'
             elif response.status==401 and not self.response_gate:self.response_gate='login'
         if response.request.resource_type!='image' or response.status!=200:
             return
@@ -195,6 +206,7 @@ class ProductSession(AccountPacing):
             /请完成安全验证|当前访问受限|请拖动滑块/.test(document.body.innerText.slice(0,3000));
         }""", self.package.config.risk.get("blocked_text", []))
         if gate:
+            self.risk_detail='页面出现可见验证或访问限制提示'
             self.pause('platform_restricted')
         if self.probe.current() != self.options['account_id']:
             self.pause('login')
@@ -206,6 +218,8 @@ class ProductSession(AccountPacing):
             raise AgentError('勘察仅允许指定的单个商品链接')
         if not link or link['platform'] != self.package.config.id:
             raise ProductUnavailable('链接没有指向所选平台的商品')
+        if self.survey_recheck and self.target_url is not None:
+            raise AgentError('本次原商品复查已执行')
         canonical = link['canonical_url']
         if self.page_snapshot and self.page_snapshot[0] == canonical and identify(self.page.url) == link:
             self.check_risk()
@@ -229,6 +243,7 @@ class ProductSession(AccountPacing):
             self.record_navigation_duration(time.monotonic()-start)
             self.finish_navigation_batch()
         if response and response.status in (401, 403, 429):
+            self.risk_detail=f'商品页返回 HTTP {response.status}'
             self.pause('platform_restricted')
         if response and response.status in (404, 410):
             raise ProductUnavailable('商品已下架或档期结束')

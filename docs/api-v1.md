@@ -241,7 +241,7 @@ Agent摘要及Run详情增加`codex_skill_exports`，每项含`name/entry/archiv
 
 ### 唯品会内部验收
 
-先运行 `./agent platform-tmall-offline-check`，再使用 `./agent platform-survey --platform vip --url 商品链接` 单页勘察。勘察使用专用账号和试采节奏，只保存商品 DOM 的脱敏片段与图位证据。页面缺少面包屑类目的样本保留记录，不计入勘察数量。离线天猫回归只适用于唯品会内部试采，证据绑定当前 HEAD、天猫包和日志哈希。查看计数与缺项使用 `./agent platform-admission-status --platform vip`。
+先运行 `./agent platform-tmall-offline-check`，再使用 `./agent platform-survey --platform vip --url 商品链接` 单页勘察。勘察使用专用账号和试采节奏，只保存商品 DOM 的脱敏片段与图位证据。页面缺少面包屑类目的样本保留记录，不计入勘察数量。离线天猫回归只适用于唯品会内部试采，证据绑定当前 HEAD、天猫包和日志哈希。账号持有人恢复原商品后，在同一勘察命令加 `--recheck-original`，仅复查已绑定账号暂停记录中的原链接一次。商品证据、身份和冷却期复核通过后恢复。查看计数与缺项使用 `./agent platform-admission-status --platform vip`。
 
 `./agent platform-admission-review --platform vip` 输出本地审核页。指定审核人 caoyifan 逐件核对，填写姓名并导出决定。使用 `./agent platform-admission-review --platform vip --import decision.json` 导入。全部待定稿样本获准后，Agent 回放夹具并冻结包含这些夹具的新包。勘察与有效离线基线可追溯到旧包，采集与 Skill 验收重新按新包绑定。审核页采用本机文件及手工署名，身份凭据由本机操作者管理。
 
