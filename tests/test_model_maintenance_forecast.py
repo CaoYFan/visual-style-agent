@@ -320,3 +320,18 @@ def test_node_context_capture_and_whole_forecast_survive_complete_offline_learni
         original=a.store.counters(j)['model_requests'];a.run(j)
         assert a.store.counters(j)['model_requests']==original
     finally:a.close()
+
+def test_second_round_budgets_the_planner_before_its_selected_work(tmp_path):
+    config=forecast_config(unit_estimates={'author':{'input_tokens':100,'output_tokens':30}})
+    agent=Agent(tmp_path,PROJECT)
+    try:
+        job=agent.create(config)
+        planner={'distill':{'visual_review_plan':2}}
+        expensive={'distill':{'visual_review_plan':2,'visual_author':10000}}
+        agent.store.put(job,'learning_forecast_work','current',{'workload':expensive,'planning_workload':planner})
+        forecast=ensure_forecast(agent.store,job,config)
+        assert forecast['approved_to_start'] and forecast['workload']==planner
+        assert calibrated_unit(agent.store,config,'visual_review_plan')['input_tokens']==100
+        agent.store.put(job,'learning_forecast_work','current',{'workload':expensive})
+        with pytest.raises(NeedsInput,match='forecast'):ensure_forecast(agent.store,job,config)
+    finally:agent.close()

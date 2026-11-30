@@ -366,6 +366,19 @@ def test_thin_divider_image_keeps_a_visible_contact_tile(tmp_path):
     with Image.open(payload['source_previews'][1]['path']) as preview:assert min(preview.size)>=32
 
 
+def test_color_specific_detail_preserves_its_scope_without_shared_claims(tmp_path):
+    snapshot=freeze_collection(album(tmp_path))
+    raw=observation(snapshot)
+    frame=raw['frames'][0]
+    frame.update(detail_scope='color_specific',shared_colors=['粉红'])
+    payload={'frames':snapshot['assets']}
+    with pytest.raises(AgentError,match='cannot assert shared'):
+        validate_collection_observation(raw,payload)
+    checked=validate_collection_observation(conservative_sharing(raw,payload),payload)['frames'][0]
+    assert checked['detail_scope']=='color_specific' and not checked['shared_colors']
+    assert checked['colors']==frame['colors'] and '粉红' in checked['uncertain'][-1] and frame['shared_colors']==['粉红']
+
+
 def test_identity_anchor_is_not_a_source_slot_and_arbitrary_foreign_ids_still_fail(tmp_path):
     snapshot=freeze_collection(album(tmp_path))
     payload=visual_batch(snapshot,snapshot['assets'][1:2],tmp_path/'previews')
@@ -387,6 +400,17 @@ def test_variant_groups_require_real_color_card_evidence_and_unique_aliases(tmp_
         'shared_modules':[],'uncertain':[],
         'variant_groups':[{'color':c,'aliases':[c],'color_card_asset_ids':['seed@1'],'reason':'visible card'} for c in ['黑色','白色']]}
     assert len(validate_collection_structure(structure,design)['variant_groups'])==2
+    from copy import deepcopy
+    proposal=deepcopy(structure)
+    proposal['variant_groups'][0]['aliases'].append('未经证实的别名')
+    with pytest.raises(AgentError,match='invents colors'):
+        validate_collection_structure(proposal,design)
+    checked=validate_collection_structure(conservative_structure(proposal,design),design)
+    assert checked['variant_groups'][0]['aliases']==['黑色'] and '未经证实的别名' in checked['uncertain'][-1]
+    assert proposal['variant_groups'][0]['aliases']==['黑色','未经证实的别名']
+    proposal['variant_groups'][0]['color_card_asset_ids']=['foreign']
+    with pytest.raises(AgentError):
+        validate_collection_structure(conservative_structure(proposal,design),design)
     structure['variant_groups'][1]['aliases']=['黑色']
     with pytest.raises(AgentError,match='duplicate'):validate_collection_structure(structure,design)
 

@@ -5,9 +5,9 @@ export const ENDPOINT='https://v3.model.yingchukeji.com/v3/chat/completions';
 const fail=code=>{throw new Error(code);};
 export function requestBody(model,context,settings={}) {
   if(model!=='glm-5.3')fail('yingchu_unverified_model');
-  if(Object.keys(settings).some(k=>!['tenant_id','project_id','user_id','max_tokens','reasoning_effort','timeout_ms'].includes(k)))fail('yingchu_unknown_option');
+  if(Object.keys(settings).some(k=>!['tenant_id','project_id','user_id','max_tokens','reasoning_effort','timeout_ms','temperature','response_format'].includes(k)))fail('yingchu_unknown_option');
   if(!Number.isSafeInteger(settings.tenant_id)||settings.tenant_id<1)fail('yingchu_tenant_required');
-  const body=relayBody(model,context,{max_tokens:settings.max_tokens??4096,stream:true});
+  const body=relayBody(model,context,{max_tokens:settings.max_tokens??4096,stream:true,temperature:settings.temperature,response_format:settings.response_format});
   delete body.stream_options; // Must not inject fields absent from the published model contract.
   if(body.max_tokens>131072)fail('yingchu_token_limit');
   for(const message of body.messages) {

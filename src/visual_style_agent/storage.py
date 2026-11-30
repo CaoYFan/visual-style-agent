@@ -393,6 +393,10 @@ class Store:
             used = row[0] if row else 0
             if used >= limit:
                 raise NeedsInput("budget_exceeded", f"{kind} budget exhausted ({used}/{limit})")
+            if kind=='model_requests':
+                ceiling=self.get(job,'learning_forecast_work','current',{}).get('request_ceiling')
+                if ceiling is not None and used>=ceiling:
+                    raise NeedsInput('stage_forecast_exceeded','本轮模型调用已达到冻结计划的预估上限')
             scopes=self.queue_budget_scopes(job)
             for scope,ident in scopes:
                 budget=self.db.execute("SELECT ceiling,used FROM budget_accounts WHERE scope=? AND id=? AND kind=?",(scope,ident,kind)).fetchone()

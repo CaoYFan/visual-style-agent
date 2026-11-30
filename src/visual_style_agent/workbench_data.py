@@ -51,6 +51,8 @@ def chain_state(item):
     if item.get('effect'):return effect_state(item)
     run = item.get('distill')
     if not run:return 'waiting_distill'
+    if run.get('pipeline_state')=='skill_accepted':return 'completed'
+    if item.get('can_redistill'):return 'distill_ended'
     review = item.get('skill_review') or {}
     if review.get('status') == 'submitting':return 'distilling'
     if item.get('collection_focus') and review.get('status') == 'approved':return 'completed'
@@ -204,20 +206,19 @@ class WorkbenchView:
 
     def handoff(self, ident, config, *, collection_focus=False):
         """采集任务与其蒸馏任务的双向关联；蒸馏沿用已冻结的采集集，不重新采集。"""
-        from .collection_handoff import EFFECT, HANDOFF, approved_skill, current_skill_review
+        from .collection_handoff import EFFECT, HANDOFF, approved_skill, can_restart, current_distillation, current_skill_review
         from .workbench_collection import CONTROL
         if config.get('collection_only'):
             item = self.store.db.execute("SELECT id FROM batch_items WHERE run_id=?", (ident,)).fetchone()
             value = item and self.store.get(item[0], CONTROL, HANDOFF)
             if not value:
                 return {"distill":None}
-            row = self.store.db.execute("""SELECT i.status AS item_status,i.reason AS item_reason,r.id,r.status,r.reason,r.config,r.command
-                FROM batch_items i LEFT JOIN runs r ON r.id=i.run_id WHERE i.batch_id=? ORDER BY i.position LIMIT 1""",
-                (value['batch_id'],)).fetchone()
-            run = dict(row) if row else {}
+            run = current_distillation(self.store,value)
             distill = {"batch_id":value['batch_id'], "run_id":run.get('id'), "status":run.get('status'),
                 "reason":run.get('reason') or run.get('item_reason'), "item_status":run.get('item_status'),
                 "learning_only":bool(json.loads(run.get('config') or '{}').get('learning_only')), "auto":bool(value.get('auto'))}
+            if run.get('stage_owner'):
+                distill.update(stage_owner=run['stage_owner'],pipeline_state=run.get('pipeline_state'))
             result = {"distill":distill, "effect":None, "token_gate":None, "final_review":None, "can_generate":False, "can_redistill":False, "call_overrun":None}
             effect = None if collection_focus else self.store.get(item[0], CONTROL, EFFECT)
             from .workbench_effects import effect_snapshot
@@ -228,6 +229,9 @@ class WorkbenchView:
             result['unknown_call_count']=len(self.unknown_calls(item[0], 'distill' if collection_focus else None))
             if collection_focus:result['collection_focus']=True
             ident = run.get('id')
+            review_job=self.store.get(ident,'visual_pipeline','result',{}).get('review_job',ident)
+            if review_job and self.store.records(review_job,'skill_reviews'):
+                result['skill_review_url']='/skill-review?run='+review_job
             review = current_skill_review(self.store, ident) if ident else None
             command = json.loads(run.get('command') or '{}')
             if review:
@@ -242,8 +246,7 @@ class WorkbenchView:
                     'decided_at':decided[0] if decided else None}
             retry = not effect_run or effect_run['status'] in {'failed','cancelled'} or result['effect']['verdict'] == 'reject'
             result['can_generate'] = bool(not collection_focus and run.get('status') == 'completed' and retry and approved_skill(self.store, ident, review))
-            ended = (run.get('status') in {'failed','cancelled'} or (review and review['status'] == 'rejected')
-                or (not ident and run.get('item_status') in {'invalid','needs_identity','removed'}))
+            ended = can_restart(run) or review and review['status']=='rejected'
             result['can_redistill'] = bool(ended and not effect)
             if ident and run['status'] == 'waiting_input':
                 from .model_budget import ModelLedger
@@ -265,6 +268,9 @@ class WorkbenchView:
             (r.key='effect_history' AND EXISTS(SELECT 1 FROM json_each(r.data) h WHERE json_extract(h.value,'$.run_id')=?)))""", (CONTROL, EFFECT, ident, ident)).fetchone()
         if effect:
             return {"source_run":effect[0], "effect_of":True}
+        pipeline = self.store.db.execute("""SELECT json_extract(snapshot,'$.collection_run') FROM runs WHERE id=?
+            AND json_extract(snapshot,'$.stage_owner') IN ('distill','acceptance')""", (ident,)).fetchone()
+        if pipeline and pipeline[0]:return {"source_run":pipeline[0]}
         batch = self.store.db.execute("SELECT batch_id FROM batch_items WHERE run_id=?", (ident,)).fetchone()
         source = batch and self.store.db.execute("""SELECT i.run_id FROM records r JOIN batch_items i ON i.id=r.job
             WHERE r.kind=? AND ((r.key=? AND json_extract(r.data,'$.batch_id')=?) OR
@@ -354,6 +360,9 @@ class WorkbenchView:
             loaded = load_skill(artifact)
         except (AgentError, OSError, ValueError, zipfile.BadZipFile) as error:
             raise ServiceError(409, 'Skill 文件与审核记录不符。') from error
+        if review['status']=='pending':
+            from .learning_review import release_candidate
+            release_candidate(self.store,job,review,adopt=True)
         previews = {r['asset_id']:artifact_url(job,r['sha256']) for r in loaded.get('presentation_previews', [])}
         visual=(loaded.get('learning_evidence') or {}).get('visual_inputs',{})
         covers={}
@@ -388,7 +397,8 @@ class WorkbenchView:
         if scope:risks.append({'code':'scope_narrowed', 'severity':'warning', 'details':scope})
         decision_at = self.store.db.execute("""SELECT created_at FROM change_events WHERE run_id=? AND entity_id=?
             AND event='learning_decision_committed' ORDER BY id DESC LIMIT 1""", (job, review['id'])).fetchone()
-        return {'review':{k:review[k] for k in ('id','hash','status')} | {'decided_at':decision_at[0] if decision_at else None},
+        return {'review_url':'/skill-review?run='+job,'review':{k:review[k] for k in ('id','hash','status')} | {'decided_at':decision_at[0] if decision_at else None},
+            'directory_url':artifact_url(job,(snapshot.get('store_skill') or artifact)['sha256']),
             'artifact':{k:loaded[k] for k in ('sha256','revision','is_mock')} | {'models':models},
             'rules':loaded['style']['rules'], 'recipes':loaded['recipes'], 'templates':templates,
             'coverage_matrix':snapshot.get('coverage_matrix') or loaded.get('quality'), 'usage':usage,
@@ -523,6 +533,11 @@ class WorkbenchView:
         summaries = [self.job_summary(job, collection_focus=collection_focus) for job in jobs]
         # 蒸馏任务并入其采集任务那一行展示整条链路，避免同一商品集出现两条任务。
         summaries = [row for row in summaries if not row.get('source_run')]
+        if collection_focus:
+            # Once handed over, progress and accepted Skills live on the pipeline cards.
+            # Keep the original item accessible when its user actions are needed.
+            summaries = [row for row in summaries if not (row.get('distill') or {}).get('stage_owner')
+                         or row.get('can_redistill') or row['distill']['status']=='waiting_input']
         result = {'cursor':self.service.cursor(), 'jobs':summaries, 'pending':pending}
         return result | {'skill_run_ids':visible_effects} if collection_focus else result
 
@@ -672,6 +687,9 @@ class WorkbenchView:
             from .collection_handoff import auto_config, EFFECT
             from .workbench_collection import CONTROL
             from .workbench_effects import effect_snapshot
+            public['can_start_distill'] = bool(job['status']=='completed' and not public.get('distill')
+                and not (job['config'].get('platform_options') or {}).get('visual_pipeline')
+                and self.store.get(ident,'reference_sets','complete'))
             public['attempts']=self.attempts(item)
             if not collection_focus:
                 public['effect_history']=[view for effect in self.store.get(item,CONTROL,'effect_history',[])
@@ -688,7 +706,17 @@ class WorkbenchView:
         artifacts = self.service.artifacts(ident)
         skills = self.skills([job], include_reused=True)
         distill = (public.get("distill") or {}).get("run_id")
-        if distill:
+        stage = (public.get('distill') or {}).get('stage_owner')
+        if stage:
+            active = public['distill']
+            state = active['status']
+            label = '蒸馏' if stage=='distill' else '验收'
+            if public.get('can_redistill'):label+='未通过'
+            elif active['pipeline_state']=='skill_accepted':label+='已通过'
+            else:label+= {'queued':'排队中','running':'中','waiting_input':'已暂停'}.get(state,'已结束')
+            phases['learn' if stage=='distill' else 'review'] = {'state':state,'reason':active['reason'],'label':label}
+            if stage=='acceptance':phases['learn'] = {'state':'succeeded','label':'已蒸馏','reason':None}
+        elif distill:
             # 采集任务这一行代表整条链路：后续节点与产物取自其蒸馏任务。
             linked = self.job(distill)
             linked_phases = self.chain(linked, self.job_summary(linked), collection)
@@ -883,26 +911,35 @@ class WorkbenchView:
             approvals = {r["sha256"] for r in self.store.records(ident, "accepted_learning")}
             reviews = {r["snapshot"]["artifact"]["sha256"]:r["status"] for r in self.store.records(ident, "learning_reviews")}
             preferred = {}
+            renderer = self.store.job(ident)['request'].get('store_skill_renderer_version',1)
             for kind in SKILL_RECORDS[1:]:
                 query = self.store.db.execute("SELECT key,data FROM records WHERE job=? AND kind=? ORDER BY key", (ident,kind))
-                preferred.update((row["key"],json.loads(row["data"])) for row in query)
+                for row in query:
+                    export=json.loads(row['data'])
+                    if kind=='codex_skill_exports' or export.get('renderer_version',1)==renderer:
+                        preferred[export.get('source_artifact_sha256',row['key'])]=export
             cover = next((row["cover"] for row in self.collection(job)["products"] if row["cover"]), None)
             for record in sorted(runtime, key=lambda r:r.get("revision", 0), reverse=True):
                 sha = record["sha256"]
                 inherited = reused.get("sha256") == sha
                 if (inherited and not include_reused) or sha in seen:
                     continue
+                if self.store.records(ident,'skill_reviews') and not preferred.get(sha,{}).get('accepted'):continue
                 seen.add(sha)
                 item = preferred.get(sha, record)
-                filename = Path(item["archive"]).name
+                filename = Path(item["archive"]).with_suffix(".zip").name
                 status = "approved" if item.get("accepted") or sha in approvals or self.store.get(ident, "accepted_skills", sha) else reviews.get(sha,"generated")
                 cards.append({
-                    "id":item["sha256"],"source_id":ident,"name":item.get("name") or filename.removesuffix(".skill"),
+                    "id":item["sha256"],"source_id":ident,"name":item.get("name") or Path(filename).stem,
                     "brand":job["brand"],"category":job["category"],"version":item.get("version",record.get("revision")),
                     "status":"reused" if inherited else status,"is_mock":record.get("is_mock",job["config"].get("execution") == "mock"),
-                    "filename":filename,"download":artifact_url(ident,item["sha256"]),"cover":cover,"runtime_id":sha,
+                    "filename":filename,"download":artifact_url(ident,item["sha256"])+"?layout=directory","cover":cover,"runtime_id":sha,
                 })
-        return cards + self.history.index().get('skills', []) if jobs is None else cards
+        if jobs is None:
+            for row in self.history.index().get('skills', []):
+                cards.append(row | {'filename':Path(row['filename']).with_suffix('.zip').name,
+                                    'download':'/v1/workbench/history/'+row['id']+'.zip'})
+        return cards
 
     def skill_runs(self):
         from .workbench_effects import registered_effects
@@ -998,19 +1035,15 @@ class WorkbenchView:
         albums.extend(generated.values())
         return albums
 
-    def skill_text(self, ident, sha):
+    def skill_text(self, ident, sha, selected="SKILL.md"):
         archived = next((card for card in self.history.index().get('skills', [])
             if card['source_id']==ident and card['id']==sha), None)
         card = archived or next((card for card in self.skills([self.job(ident)], include_reused=True) if card["id"] == sha), None)
         if not card:
             raise ServiceError(404, "找不到这个 Skill")
         try:
-            archive = self.history.file(sha+'.skill') if archived else self.service.artifact(ident, sha)
-            with zipfile.ZipFile(archive) as bundle:
-                entries = [entry for entry in bundle.infolist() if re.fullmatch(r"(?:[a-z0-9-]+/)?SKILL\.md", entry.filename)]
-                if len(entries) != 1 or entries[0].file_size > 1_000_000:
-                    raise ServiceError(422, "Skill 正文超出预览范围，可下载包查看")
-                text = bundle.read(entries[0]).decode("utf-8")
-        except (zipfile.BadZipFile, UnicodeError, OSError) as error:
-            raise ServiceError(422, "Skill 正文暂不可预览") from error
-        return {"skill":card,"markdown":text}
+            archive = self.history.file(sha+'.zip') if archived else self.service.artifact(ident, sha)
+            from .skill_directory import preview
+            return {"skill":card, **preview(archive, selected)}
+        except (AgentError, zipfile.BadZipFile, UnicodeError, OSError) as error:
+            raise ServiceError(422, "Skill 文件暂不可预览") from error

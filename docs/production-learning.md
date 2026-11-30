@@ -120,3 +120,12 @@ v2 天猫完整采集共用种子、目录和候选详情的浏览器会话。�
 6. M1/M2/M4–M9 的新流程实测目标、小规模和全量真实调用、人工质量对照与中断实测没有执行，不能宣称达到上线标准。新学习流程必须通过真实抽检后才能启用生产。
 
 本轮离线验收与基线结论见 [实施清单](implementation-v4.md)。
+
+
+## 店铺 Skill 的图位与内容检查
+
+新建的第二版生产流程把店铺 Skill 渲染器版本固定在任务中。导出目录为 `store-skills/<artifact_sha>/r2/`。历史审核和下载继续使用各自冻结的归档。规则按主题、图位与适用条件合并。证据数量相同的参数区间取交集，没有交集时暂停并记录待确认的参数。规则合并在编写配方之前完成，模型调用沿用原任务预算。
+
+审核快照中的 `store_skill_lint` 给出内容检查结果，`consolidation_receipt` 保存合并组和选用的参数，`auto_revisions` 保存自动修复记录。配置项 `store_skill_autofix_rounds` 可取 0、1 或 2，默认 2。仍有错误时任务停在 `store_skill_quality`。图位缺少已绑定的配方或线框时，审核页会列出提醒。
+
+使用导出的 Skill 时先读 `references/slots.md`，然后按适用品类读取规则。运行 `python3 scripts/check_missing_angles.py --confirmed front` 可直接检查包内蓝本；只有正面图时，背面图位会给出跳过原因，无法判定朝向的图位要求人工确认。

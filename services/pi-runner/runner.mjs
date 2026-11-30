@@ -4,7 +4,7 @@ import { EventStream } from '@earendil-works/pi-ai/compat';
 import { Type } from 'typebox';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
-import { visualFixture } from './visual-fixtures.mjs';
+import { visualFixture, example } from './visual-fixtures.mjs';
 import { stagePrompt,parseStageResult,estimateInput } from './stage-contract.mjs';
 import { tokenContext } from './token-context.mjs';
 
@@ -121,13 +121,18 @@ async function run(req) {
   const abort = new AbortController();
   const mockOutput=last=>{
     const result=mockResult(req.task,req.payload,last);
-    if(!req.learning_optimization)return result;
+    const storeRules=req.task==='synthesize' && req.payload.store_rule_contract?.version===2;
+    if(storeRules && !req.learning_optimization)result.rules=result.rules.map(r=>example(r,0));
+    if(!req.learning_optimization || req.task.startsWith('visual_'))return result;
     if(result.rules) {
       const dimension=req.payload.optimization_chunk;
       if(req.task==='synthesize'&&dimension)result.rules=[0,1].map(i=>({
         ...result.rules[0],id:`${dimension}-${i+1}`,dimension,
         instruction:`MOCK ${dimension} distinct rule ${i+1}; not real visual evidence`,
         evidence:req.payload.style.support_products}));
+      if(storeRules && dimension){
+        result.rules=[0,1,2].map(i=>example({...result.rules[0],id:dimension+'-'+(i+1)},i));
+      }
       for(const rule of result.rules) {
         rule.type='visual_style';rule.scope=rule.evidence.length>=2?'general':'product_specific';
       }
@@ -160,7 +165,9 @@ async function run(req) {
     initialState:{model:{id:req.model_id,name:req.model_id,api:'openai-responses',provider:'mock',
       baseUrl:'',input:req.model_role==='text'?['text']:['text','image'],reasoning:req.model_id==='glm-5.3',contextWindow:32768,maxTokens:4096,
       cost:{input:0,output:0,cacheRead:0,cacheWrite:0}},
-      systemPrompt:stagePrompt(req.task,req.response_schema,req.payload,req.validation_feedback),
+      systemPrompt:stagePrompt(req.task,req.response_schema,req.payload,req.validation_feedback)+
+        (req.task==='synthesize' && req.payload.store_rule_contract?.version===2 ?
+          ' 店铺 Skill 专项契约优先于通用规则条数。'+req.payload.store_rule_contract.instruction : ''),
       tools:tools.filter(t=>allowed.includes(t.name))},
     toolExecution:'sequential',
     beforeToolCall:async ({toolCall})=>{
@@ -183,7 +190,7 @@ async function run(req) {
         if(last?.role!=='toolResult')return streamMessage(message([
           {type:'toolCall',id:`tool-${modelCalls}`,name:allowed[0],arguments:{}}
         ],'toolUse'));
-        return streamMessage(message([{type:'text',text:JSON.stringify(mockResult(req.task,req.payload,last))}]));
+        return streamMessage(message([{type:'text',text:JSON.stringify(mockOutput(last))}]));
       } catch(error) {
         return streamMessage({...message([],'error'),errorMessage:String(error.message||error)});
       }

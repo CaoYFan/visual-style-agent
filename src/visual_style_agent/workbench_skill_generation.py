@@ -55,7 +55,7 @@ def generation_inputs(service, source_id, card_sha, *, real_only=False):
     if archived:
         if archived['status'] != 'approved':
             raise ServiceError(409, 'Skill 尚未通过审核。')
-        artifact = {'sha256':card_sha, 'archive':str(view.history.file(card_sha + '.skill'))}
+        artifact = {'sha256':card_sha, 'archive':str(view.history.file(card_sha + '.zip'))}
         source_config = None
     else:
         source = view.job(source_id)

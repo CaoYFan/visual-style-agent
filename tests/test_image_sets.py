@@ -331,6 +331,15 @@ def test_python_agent_runs_every_slot_and_group_quality_without_accepting_mock_r
         result=a.run(j)
         if production_v2:
             import json,zipfile
+            assert result['reason']=='learning_review' and not a.store.records(j,'image_operations')
+            source=result['waiting']['artifact']
+            with pytest.raises(AgentError,match='人工审核'):
+                a.create(c,target=str(target),skill_archive=source['archive'],skill_hash=source['sha256'])
+            # Image-set decisions downstream of a separately supplied, fixed historical Skill.
+            a.close()
+            a=Agent(tmp_path/'legacy-image-run',PROJECT)
+            j=a.create(c,target=str(target),skill_archive=source['archive'],skill_hash=source['sha256'])
+            result=a.run(j)
             assert result['reason']=='image_set_review' and not result['image_set']['complete']
             first=result['waiting'];records={r['slot']['id']:r for r in a.store.records(j,'image_set_outputs')}
             selected=next(iter(records));before=a.store.counters(j)['image_calls']
@@ -381,7 +390,7 @@ def test_python_agent_runs_every_slot_and_group_quality_without_accepting_mock_r
                 assert len([n for n in archive.namelist() if n.startswith('images/')])==11
                 assert len([n for n in archive.namelist() if n.startswith('qa/')])==11
                 assert not json.loads(archive.read('report.json'))['complete']
-                assert {'SKILL.md','visual-style.skill','manifest.json','usage.json'}<=set(archive.namelist())
+                assert {'visual-style/SKILL.md','visual-style/references/style.json','manifest.json','usage.json'}<=set(archive.namelist())
             assert a.store.counters(j)==before
         assert not a.store.records(j,'accepted_learning')
         if asynchronous:assert len(submissions)==len(set(submissions))==len(queries)==11

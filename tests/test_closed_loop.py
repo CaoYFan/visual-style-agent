@@ -221,14 +221,31 @@ def test_approved_frozen_skill_runs_effect_worker_and_preserves_replaced_attempt
         learned=worker.once()
         assert learned['reason']=='learning_review',service.store.get(source,'waiting','current')
         view=WorkbenchView(service)
-        pending_card=next(card for card in view.skills() if card['source_id']==source)
-        pending_path=f"/v1/workbench/skills/{source}/{pending_card['id']}/generation"
+        run=service.run(source);review=run['learning_reviews'][0]
+        candidate=review['snapshot']['store_skill']
+        assert not any(card['source_id']==source for card in view.skills())
+        pending_path=f"/v1/workbench/skills/{source}/{candidate['sha256']}/generation"
         with pytest.raises(ServiceError,match='尚未通过审核'):
             service.write(pending_path,{'product_info':{'category':'Polo','colors':['灰色'],'sizes':['S']}},'library-pending')
-        run=service.run(source);review=run['learning_reviews'][0]
-        service.write(f"/v1/runs/{source}/learning-reviews/{review['id']}/decision",
-                      {'action':'approve','hash':review['hash']},'approve',run['version'])
-        assert worker.once()['status']=='completed'
+        # Restore a pre-migration approved fixture to exercise downstream image workflows.
+        from visual_style_agent.codex_skill import _write_archive,selected_export_key,store_entry
+        from visual_style_agent.visual_distill import package_files
+        from visual_style_agent.skill_standard import validate_skill
+        from visual_style_agent.pipeline_workers import set_record
+        files=package_files(Path(candidate['entry']).parent)
+        fields,body=validate_skill(files,candidate['name']);fields['metadata']['accepted']=True
+        files['SKILL.md']=store_entry(fields,body)
+        accepted=candidate|_write_archive(Path(candidate['archive']).parent/'historical',candidate['name'],files)
+        runtime_sha=review['snapshot']['artifact']['sha256']
+        with store.transaction():
+            set_record(store,source,'accepted_store_skill_exports',selected_export_key(store,source,runtime_sha),
+                       accepted|{'accepted':True,'candidate_sha256':candidate['sha256']})
+            set_record(store,source,'learning_reviews',review['id'],review|{'status':'approved'})
+            set_record(store,source,'learning_decisions',review['id'],{'action':'approve','hash':review['hash']})
+            set_record(store,source,'accepted_learning',runtime_sha,{'sha256':runtime_sha,'review_id':review['id'],
+                       'review_hash':review['hash'],'revision':1,'mock_only':True,'scope':'learning'})
+            store.db.execute("UPDATE runs SET status='completed',reason=NULL WHERE id=?",(source,))
+        store.status(source,'completed')
         frozen_seed=store.job(source)['request']['seed']
         products=sorted(store.records(source,'products'),key=lambda p:p['id']!='seed')
         path=tmp_path/'manifest.json';path.write_text(canonical({'status':'collected','products':products}))

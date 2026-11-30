@@ -1,0 +1,15 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Skill 审核</title><link rel="stylesheet" href="/ui/skill-review.css"><script src="/ui/skill-review.js" defer></script></head>
+<body><main><header><small>视觉风格工作台 / Skill 审核</small><h1 id="title">Skill 审核</h1><p id="status" role="status"></p><div id="notice" role="status" hidden><p id="noticeText"></p><blockquote id="previous" hidden></blockquote></div></header>
+<section id="briefs" hidden><h2>逐图位出图单</h2><nav id="thumbnails" aria-label="主图出图单"></nav><article id="brief"></article></section>
+<section><h2>验收结果</h2><div id="layers"></div><div id="waitChoices"></div><div id="resolutions"></div><p id="sample"></p><details><summary>盲评分数与检查问题</summary><pre id="scores"></pre></details>
+<div id="roundPlan" hidden><h3>本轮补蒸馏计划</h3><table><thead><tr><th scope="col">你的原话</th><th scope="col">系统理解为要修改的内容</th></tr></thead><tbody id="planItems"></tbody></table></div>
+<details><summary>版本历史与文件差异</summary><ul id="versions"></ul><pre id="history"></pre></details></section>
+<section><h2>候选文件</h2><div class="browser"><nav aria-label="候选文件"><select id="paths" aria-label="选择文件" size="12"></select></nav>
+<article><strong id="selected"></strong><p id="derived"></p><div id="content" tabindex="0" aria-label="所选文件内容"></div></article></div></section>
+<section><h2>审核决定</h2><p id="availability"></p><div id="actions"></div><form hidden>
+<div id="second" hidden><label>优化意见<textarea id="opinion" placeholder="直接写哪里不满意、希望怎么改，例如『颜色太灰，不像品牌调性』『第 7 位应为单人雪地全身』。" maxlength="10000" rows="3"></textarea></label><label><input type="checkbox" id="selfCheck">让系统自查还需要加强补足的地方</label></div>
+<div id="fresh" hidden><label><input type="checkbox" id="reuse" checked>复用已有图片测量（省费用）</label><label>重新蒸馏原因（可选）<textarea id="reason"></textarea></label></div>
+<label id="ackBox" hidden><input type="checkbox" id="ack">已知盲评样本不足或单一，仍批准</label>
+<label id="reviewerBox" hidden>审核人姓名<input id="reviewer" autocomplete="off" maxlength="100"></label>
+<label id="personalBox" hidden><input type="checkbox" id="personal">本决定由我本人作出</label><p id="estimate"></p><button id="submit"></button></form><p id="message" role="status"></p></section></main></body></html>

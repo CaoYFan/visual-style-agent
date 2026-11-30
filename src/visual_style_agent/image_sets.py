@@ -811,15 +811,15 @@ def export_set(store,job):
     skill_hash=next(iter(hashes),None)
     artifact=store.get(job,'skill_artifacts',skill_hash)
     if artifact:
+        from .skill_directory import portable_files
         if v2:
-            skill=store.get(job,'accepted_store_skill_exports',skill_hash) or store.get(job,'store_skill_exports',skill_hash)
+            from .codex_skill import selected_export_key
+            key=selected_export_key(store,job,skill_hash)
+            skill=store.get(job,'accepted_store_skill_exports',key)
             if skill and accepted:
-                data=Path(skill['archive']).read_bytes()
-                if hashlib.sha256(data).hexdigest()!=skill['sha256']:raise AgentError('Approved store Skill archive changed')
-                files[skill['name']+'.skill']=data
+                files.update(portable_files(skill))
         else:
-            from .skills import load_skill
-            loaded=load_skill(artifact);files['visual-style.skill']=Path(artifact['archive']).read_bytes();files['SKILL.md']=loaded['instructions'].encode()
+            files.update(portable_files(artifact))
     from .model_audit import reconcile
     files['usage.json']=canonical(reconcile(store,job)).encode()
     from .learning_forecast import forecast_report

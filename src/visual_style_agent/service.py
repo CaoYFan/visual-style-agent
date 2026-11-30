@@ -66,6 +66,7 @@ class Service:
         from .model_budget import ModelLedger
         result['model_budget']=ModelLedger(self.store).snapshot(ident)
         result['learning_reviews']=sorted(self.store.records(ident,'learning_reviews'),key=lambda r:r['snapshot']['artifact']['revision'])
+        if self.store.records(ident,'skill_reviews'):result['skill_review_url']='/skill-review?run='+ident
         result['accepted_learning']=self.store.records(ident,'accepted_learning')
         result['codex_skill_exports']=self.store.records(ident,'codex_skill_exports')
         if row['config'].get('production_workflow_version')==2:
@@ -101,8 +102,10 @@ class Service:
                         'checks':[check for check in report['evaluation']['checks'] if check['slot_id']==slot['id']],
                         'issues':[issue['reason'] for issue in report['overview']['issues'] if issue['slot_id']==slot['id']]})
             result['image_set_deliveries']=self.store.records(ident,'image_set_deliveries')
-            accepted={asset['source_artifact_sha256']:asset for asset in self.store.records(ident,'accepted_store_skill_exports')}
-            result['store_skill_exports']=[accepted.get(asset['source_artifact_sha256'],asset) for asset in self.store.records(ident,'store_skill_exports')]
+            accepted={asset.get('candidate_sha256'):asset for asset in self.store.records(ident,'accepted_store_skill_exports')}
+            renderer=self.store.job(ident)['request'].get('store_skill_renderer_version',1) if job else None
+            result['store_skill_exports']=[accepted.get(asset['sha256'],asset) for asset in self.store.records(ident,'store_skill_exports')
+                                          if asset.get('renderer_version',1)==renderer]
         result['production_selection']=self.store.get(ident,'production_selection','current')
         result['style_acceptance']=self.store.records(ident,'style_acceptance')
         result["external_operations"]=[operation_view(op) for op in self.store.records(ident,"image_operations")]
@@ -254,7 +257,7 @@ class Service:
         return {"id":row["id"],"hash":row["hash"],"status":row["status"],"run_id":job,
                 "run_version":self.store.version("run",job),"bundle":row["bundle"],"notification":self.store.get(job,"outbox",ident)}
 
-    def artifacts(self, job):
+    def artifacts(self, job, *, review_preview=False):
         result={}
         for operation in self.store.records(job,'image_operations'):
             if operation['status']=='succeeded':
@@ -263,11 +266,18 @@ class Service:
             for output in run["outputs"]:result[output["sha256"]]=output | {"kind":"image"}
         selection=self.store.get(job,'production_selection','current')
         if selection:result.setdefault(selection['reference']['sha256'],selection['reference']|{'kind':'selected_reference'})
+        reviews=self.store.records(job,'skill_reviews')
+        approved={r['result']['package']['sha256'] for r in reviews if (r.get('decision') or {}).get('action')=='approve'}
+        approved.update(r['sha256'] for r in self.store.records(job,'accepted_store_skill_exports'))
+        approved_runtime={r['sha256'] for r in self.store.records(job,'accepted_learning')}
         for artifact in self.store.records(job,"skill_artifacts"):
+            if reviews and artifact['sha256'] not in approved_runtime and not review_preview:continue
             result[artifact["sha256"]]={"path":artifact["archive"],"sha256":artifact["sha256"],"kind":"skill"}
         for artifact in self.store.records(job,'codex_skill_exports'):
+            if reviews and artifact['sha256'] not in approved and not review_preview:continue
             result[artifact['sha256']]={'path':artifact['archive'],'sha256':artifact['sha256'],'kind':'codex_skill'}
         for artifact in self.store.records(job,'store_skill_exports')+self.store.records(job,'accepted_store_skill_exports'):
+            if reviews and artifact['sha256'] not in approved and not review_preview:continue
             result[artifact['sha256']]={'path':artifact['archive'],'sha256':artifact['sha256'],'kind':'store_skill'}
         for delivery in self.store.records(job,'deliveries'):
             result[delivery['sha256']]={'path':delivery['archive'],'sha256':delivery['sha256'],'kind':'delivery'}
@@ -295,8 +305,8 @@ class Service:
             result.setdefault(row['sha256'],{'path':row['path'],'sha256':row['sha256'],'kind':'source_album'})
         return [{"id":key,"kind":value["kind"],"sha256":key,"product_ids":value.get("product_ids",[]),"url":f"/v1/runs/{job}/artifacts/{key}"} for key,value in result.items()]
 
-    def artifact(self, job, ident):
-        if not any(a["id"]==ident for a in self.artifacts(job)):raise ServiceError(404,"Unknown artifact")
+    def artifact(self, job, ident, *, review_preview=False):
+        if not any(a["id"]==ident for a in self.artifacts(job,review_preview=review_preview)):raise ServiceError(404,"Unknown artifact")
         candidates=[]
         for operation in self.store.records(job,'image_operations'):
             if operation['status']=='succeeded':candidates.extend(o['path'] for o in operation['result']['outputs'] if o['sha256']==ident)
@@ -398,7 +408,7 @@ class Service:
                     raise ServiceError(409,'仅能重新采集等待更新平台包的任务')
                 options=options_for(row)
                 request={'url':json.loads(row['data'])['value']}
-                if options.get('visual_pipeline'):request['pipeline_version']=4
+                if options.get('visual_pipeline') or options.get('deferred_visual_pipeline'):request['pipeline_version']=4
                 if options.get('supplements'):
                     request['supplements']=[s['canonical_url'] for s in options['supplements'] if 'canonical_url' in s]
                 status,payload=self._dispatch('/v1/workbench/collections',request,key)
@@ -431,7 +441,11 @@ class Service:
                 if missing:raise ServiceError(503, package.config.display_name+'尚未开放。缺少'+'、'.join(missing))
             if os.environ.get(package.config.live_env)!='1':
                 raise ServiceError(503,'本机服务尚未启用真实'+package.config.display_name+'采集。')
-            existing=existing_item(self.store,link['canonical_url'],1 if body.get('pipeline_version')==4 else None)
+            from .pipeline_workers import configuration_file
+            ready = configuration_file(self.store.root).is_file()
+            pipeline = body.get('pipeline_version',4 if ready else None)
+            if pipeline not in (None,4):raise ServiceError(400,'未知流水线版本')
+            existing=existing_item(self.store,link['canonical_url'],1 if pipeline else None)
             if existing and body.get('profile_id') and Path(options_for_existing(existing).get('profile_directory','')).name!=body['profile_id']:
                 existing=None
             if existing and (existing['run_reason'] or existing['reason'])=='needs_platform_update' and options_for_existing(existing).get('platform_package_sha256')!=package.sha256:
@@ -452,9 +466,11 @@ class Service:
             if package.config.id!=registry.LEGACY:
                 from .platforms.accounts import choose
                 options.update(choose(self.store.root,package.config.id,body.get('profile_id')))
-            if 'pipeline_version' in body:
-                if body['pipeline_version']!=4:raise ServiceError(400,'未知流水线版本')
-                options.update(visual_pipeline=1,max_images=120)
+            if pipeline:
+                # The workbench can collect before a model profile is configured.
+                # Its frozen album will enter the same distill worker when authorized.
+                options['visual_pipeline' if ready else 'deferred_visual_pipeline']=1
+                options['max_images']=120
             config = {'execution':'custom', 'collection_only':True, 'collect_full_reference_set':True,
                 'platform_adapter':package.spec, 'image_adapter':'disabled',
                 'reference_count':REFERENCE_COUNT, 'platform_options':options, 'limits':{'image_calls':0}}
@@ -469,22 +485,22 @@ class Service:
             row=row_for(self.store,parts[3])
             if not row or row['status']=='removed':raise ServiceError(404,'找不到该采集任务。')
             if 'config' not in body:raise ServiceError(400,'请提供蒸馏使用的模型与预算配置。')
-            target=str(self.asset_path(body['target_asset'])) if body.get('target_asset') else None
-            try:value=start_distillation(self.store,self.ingress,row,production_config(body['config']),key,
-                brief=body.get('brief',''),target=target,product_info=body.get('product_info'))
+            if any(body.get(k) for k in ('target_asset','brief','product_info')):
+                raise ServiceError(409,'请在 Skill 通过验收后提交出图资料。')
+            try:value=start_distillation(self.store,self.scheduler,row,production_config(body['config']))
             except AgentError as error:raise ServiceError(409,str(error)) from None
             return 202,value|{'batch':self.batch(value['batch_id'])}
         if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4]=='model-switch':
-            from .collection_handoff import distill_run, handoff_state
+            from .collection_handoff import current_distillation, handoff_state
             from .model_recovery import confirm_model_switch
             from .workbench_collection import row_for
             row=row_for(self.store,parts[3])
             if not row or row['status']=='removed':raise ServiceError(404,'找不到该采集任务。')
             handoff=handoff_state(self.store,row['id'])
-            run=handoff and distill_run(self.store,handoff)
+            run=handoff and current_distillation(self.store,handoff)
             hash_value=body.get('hash')
             if not isinstance(hash_value,str):raise ServiceError(400,'请提供模型变更的确认编号。')
-            if not run:raise ServiceError(409,'当前没有可确认的蒸馏任务。')
+            if not run or not run.get('id'):raise ServiceError(409,'当前没有可确认的蒸馏任务。')
             try:
                 confirmed=self.store.get(run['id'],'model_switch_confirmations',hash_value)
                 if not confirmed:
@@ -492,34 +508,24 @@ class Service:
                     self.scheduler.enqueue(run['id'],'resume')
             except AgentError as error:raise ServiceError(409,str(error)) from None
             return 202,{'run_id':run['id'],'hash':hash_value}
+        if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4]=='skill-wait':
+            from .visual_wait import resolve
+            return 202,resolve(self.store,parts[3],body.get('hash'),body.get('choice'),via='页面')
         if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4]=='skill-review':
-            from .collection_handoff import current_skill_review, distill_run, handoff_state
-            from .learning_review import validate_learning_decision
-            from .workbench_collection import row_for
-            row=row_for(self.store,parts[3])
-            if not row or row['status']=='removed':raise ServiceError(404,'找不到该采集任务。')
-            decision={k:v for k,v in body.items() if k!='expected_version'}
-            action=decision.get('action')
-            if not isinstance(action,str) or action not in {'approve','changes','reject'}:
-                raise ServiceError(400,'请选择通过、返修或拒绝。')
-            feedback=decision.get('feedback','')
-            if not isinstance(feedback,str) or len(feedback)>10000 or (action=='changes' and not feedback.strip()):
-                raise ServiceError(400,'返修意见不能为空，意见最多 10000 字。')
-            if 'refresh_observations' in decision and (action!='changes' or type(decision['refresh_observations']) is not bool):
-                raise ServiceError(400,'仅返修时可以选择重新观察。')
-            handoff=handoff_state(self.store,row['id'])
-            run=handoff and distill_run(self.store,handoff)
-            review=current_skill_review(self.store,run['id']) if run else None
-            if not review or decision.get('hash')!=review['hash']:raise ServiceError(409,'Skill 审核已更新，请刷新后重试。')
-            result={'run_id':run['id'], 'review_id':review['id'], 'action':action}
-            prior=self.store.get(run['id'],'learning_decisions',review['id'])
-            if prior==decision:return 202,result
-            command={'review_id':review['id'],'decision':decision}
-            try:
-                validate_learning_decision(review,decision)
-                self.scheduler.enqueue(run['id'],'learning_decision',command)
-            except (AgentError, OSError, ValueError) as error:raise ServiceError(409,str(error)) from None
-            return 202,result
+            from .skill_release import decide
+            ident=parts[3]
+            review_id=body.get('review_id')
+            if not self.store.get(ident,'skill_reviews',review_id or ''):
+                from .workbench_collection import row_for
+                from .collection_handoff import current_distillation, handoff_state
+                item=row_for(self.store,ident)
+                handoff=item and handoff_state(self.store,ident)
+                if not handoff:raise ServiceError(409,'Skill 审核已更新，请刷新后重试。')
+                ident=current_distillation(self.store,handoff).get('id')
+                ident=self.store.get(ident,'visual_pipeline','result',{}).get('review_job',ident)
+            row=self.store.get(ident,'skill_reviews',review_id or '',{})
+            if row.get('snapshot',{}).get('pilot'):raise ServiceError(400,'请从唯品会准入审核页导出并导入决定')
+            return 200,decide(self.store,ident,{k:v for k,v in body.items() if k!='expected_version'})
         if len(parts)==6 and parts[:3]==['v1','workbench','skills'] and parts[5]=='generation':
             from .workbench_skill_generation import start_generation
             try:
@@ -552,17 +558,16 @@ class Service:
                     return 202,handoff.review_effect(self.store,self.scheduler,ident,body.get('action'),reason=body.get('reason'),
                                                      feedback=body.get('feedback',''),review_hash=body['review_hash'],slots=body.get('slots'),partial=body.get('partial'))
             except AgentError as error:raise ServiceError(409,str(error)) from None
-        if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4] in {'tokens','effects','effect-cancel','effect-assets','final-review','redistill'}:
+        if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4] in {'tokens','effects','effect-cancel','effect-assets','final-review','start-distill','redistill'}:
             # Workbench-cookie actions on an item's own distillation chain; each is an explicit user click.
             from . import collection_handoff as handoff
             from .workbench_collection import row_for
             row=row_for(self.store,parts[3])
             if not row or row['status']=='removed':raise ServiceError(404,'找不到该采集任务。')
             try:
-                if parts[4]=='redistill':
-                    config=handoff.auto_config(self.store.root)
-                    if config is None:raise AgentError('未开启自动蒸馏配置，不能重新蒸馏。')
-                    return 202,handoff.restart_distillation(self.store,self.ingress,row,config)
+                if parts[4] in {'start-distill','redistill'}:
+                    start = handoff.restart_distillation if parts[4]=='redistill' else handoff.start_distillation
+                    return 202,start(self.store,self.scheduler,row)
                 if parts[4]=='tokens':
                     from .model_budget import grant_tokens
                     from .workbench_data import WorkbenchView
@@ -726,6 +731,7 @@ class Service:
                 result=self.scheduler.enqueue(ident,'image_set_decision',{'review_id':parts[4],'decision':{k:v for k,v in body.items() if k!='expected_version'}})
             elif action=='learning-reviews' and len(parts)==6 and parts[5]=='decision':
                 from .learning_review import validate_learning_decision
+                if self.store.records(ident,'skill_reviews'):raise ServiceError(409,'请在 Skill 审核页提交决定')
                 review_id=parts[4];row=self.store.get(ident,'learning_reviews',review_id)
                 if not row:raise ServiceError(404,'Unknown learning review')
                 decision={k:v for k,v in body.items() if k!='expected_version'}
@@ -780,7 +786,10 @@ class Service:
         elif path.startswith('/v1/workbench/items/') and path.endswith('/effect-assets'):allowed={'data'}
         elif path.startswith('/v1/workbench/items/') and path.endswith('/effect-cancel'):allowed={'run_id','run_version'}
         elif path.startswith('/v1/workbench/items/') and path.endswith('/model-switch'):allowed={'hash'}
-        elif path.startswith('/v1/workbench/items/') and path.endswith('/skill-review'):allowed={'action','hash','feedback','refresh_observations'}
+        elif path.startswith('/v1/workbench/items/') and path.endswith('/skill-wait'):allowed={'choice','hash'}
+        elif path.startswith('/v1/workbench/items/') and path.endswith('/skill-review'):
+            from .skill_release import DECISION_FIELDS
+            allowed=DECISION_FIELDS
         elif path.startswith('/v1/workbench/items/') and path.endswith('/final-review'):allowed={'action','reason','feedback','review_hash','slots'}
         elif path.startswith('/v1/workbench/items/'):allowed=set()
         elif path=='/v1/productions':allowed={'url','config','brief','target_asset','product_info'}
@@ -799,7 +808,7 @@ class Service:
                     "replace-link":{"value","brand","category","product_id","series","substyle"}}.get(pieces[3])
             elif pieces[1]=="tasks":allowed={"alias","namespace"}
             elif pieces[1]=="budgets":allowed={"limits"}
-        if path.startswith('/v1/workbench/items/') and not path.endswith(('/distill','/tokens','/effects','/final-review','/skill-review','/model-switch','/effect-assets','/effect-cancel')) and body:raise ServiceError(400,"Unknown request fields")
+        if path.startswith('/v1/workbench/items/') and not path.endswith(('/distill','/tokens','/effects','/final-review','/skill-review','/skill-wait','/model-switch','/effect-assets','/effect-cancel')) and body:raise ServiceError(400,"Unknown request fields")
         if allowed is not None and set(body)-allowed-{"expected_version"}:raise ServiceError(400,"Unknown request fields")
         fingerprint=digest({"path":path,"body":body})
         parts=path.strip("/").split("/")
@@ -807,20 +816,32 @@ class Service:
             prior=self.store.db.execute("SELECT * FROM api_requests WHERE key=?",(key,)).fetchone()
             if prior:
                 if prior["request_hash"]!=fingerprint:raise ServiceError(409,"Idempotency key reused with different input")
-                return prior["status_code"],json.loads(prior["response"])
-            if len(parts)>=4 and parts[1] in {"runs","items","tasks"}:
-                kind={"runs":"run","items":"item","tasks":"task"}[parts[1]]
-                table={"run":"runs","item":"batch_items","task":"brand_tasks"}[kind]
-                if not self.store.db.execute(f"SELECT 1 FROM {table} WHERE id=?",(parts[2],)).fetchone():raise ServiceError(404,"Unknown entity")
-                version=expected if expected is not None else body.get("expected_version")
-                if type(version) is not int:raise ServiceError(428,"If-Match or expected_version is required")
-                if version!=self.store.version(kind,parts[2]):raise ServiceError(409,"State changed; reload before writing")
-            if (len(parts)==4 and parts[1]=="budgets") or path=="/v1/resources/unblock":
-                kind="budget" if parts[1]=="budgets" else "resource"
-                ident=parts[2]+"/"+parts[3] if kind=="budget" else body["resource"]
-                version=expected if expected is not None else body.get("expected_version")
-                if type(version) is not int:raise ServiceError(428,"An expected version is required")
-                if version!=self.store.version(kind,ident):raise ServiceError(409,"State changed; reload before writing")
-            status,response=self._dispatch(path,body,key)
-            self.store.db.execute("INSERT INTO api_requests VALUES(?,?,?,?,?)",(key,fingerprint,status,canonical(response),time.time()))
-            return status,response
+                status,response=prior["status_code"],json.loads(prior["response"])
+            else:
+                if len(parts)>=4 and parts[1] in {"runs","items","tasks"}:
+                    kind={"runs":"run","items":"item","tasks":"task"}[parts[1]]
+                    table={"run":"runs","item":"batch_items","task":"brand_tasks"}[kind]
+                    if not self.store.db.execute(f"SELECT 1 FROM {table} WHERE id=?",(parts[2],)).fetchone():raise ServiceError(404,"Unknown entity")
+                    version=expected if expected is not None else body.get("expected_version")
+                    if type(version) is not int:raise ServiceError(428,"If-Match or expected_version is required")
+                    if version!=self.store.version(kind,parts[2]):raise ServiceError(409,"State changed; reload before writing")
+                if (len(parts)==4 and parts[1]=="budgets") or path=="/v1/resources/unblock":
+                    kind="budget" if parts[1]=="budgets" else "resource"
+                    ident=parts[2]+"/"+parts[3] if kind=="budget" else body["resource"]
+                    version=expected if expected is not None else body.get("expected_version")
+                    if type(version) is not int:raise ServiceError(428,"An expected version is required")
+                    if version!=self.store.version(kind,ident):raise ServiceError(409,"State changed; reload before writing")
+                status,response=self._dispatch(path,body,key)
+                self.store.db.execute("INSERT INTO api_requests VALUES(?,?,?,?,?)",(key,fingerprint,status,canonical(response),time.time()))
+        if path.endswith('/skill-review'):
+            from .learning_review import resume_review
+            found=self.store.db.execute("SELECT job,data FROM records WHERE kind='skill_reviews' AND key=? AND json_extract(data,'$.hash')=?",
+                                        (body['review_id'],body['hash'])).fetchone()
+            if found:
+                row=json.loads(found['data'])
+                if row['snapshot']['profile']=='learning' and not self.store.db.execute('SELECT 1 FROM runs WHERE id=?',(found['job'],)).fetchone():
+                    from .engine import Agent
+                    agent=Agent(self.store.root)
+                    try:resume_review(agent,found['job'],row,body,response)
+                    finally:agent.close()
+        return status,response

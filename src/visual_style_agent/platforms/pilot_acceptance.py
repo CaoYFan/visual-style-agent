@@ -72,7 +72,7 @@ def approved_capture(root, manifest):
     raise AgentError('试采清单已改变或尚未完成审核')
 
 
-def start(root, project, manifest, config):
+def start(root, project, manifest, config, *, provider_token_limits=False, round_no=0):
     from ..engine import Agent
     manifest = Path(manifest).resolve()
     package, row = approved_capture(root,manifest)
@@ -82,13 +82,34 @@ def start(root, project, manifest, config):
     request = distill_request(collected,config)
     config = AgentConfig.model_validate(request['config'])
     binding = {'capture_id':row['capture_id'],'manifest_sha256':row['manifest_sha256'],**package.stamp}
-    job = 'pilot-'+digest([binding,config.model_dump()])[:24]
+    job = 'pilot-'+digest([binding,config.model_dump(),round_no])[:24]
     agent = Agent(Path(root)/'platform-pilot-runs'/job,project)
     try:
         if not agent.store.db.execute('SELECT 1 FROM jobs WHERE id=?',(job,)).fetchone():
             agent.create(config,collected['seed_url'],job_id=job,request_extra={'pilot_admission':binding})
-        if agent.store.job(job)['status'] in ('completed','cancelled','failed','waiting_input'):
+        info = agent.store.job(job)
+        if info['status'] in ('completed','cancelled','failed'):
             return agent.summary(job)
+        if info['status']=='waiting_input' and not (provider_token_limits and info['reason']=='model_output_truncated'):
+            return agent.summary(job)
+        if provider_token_limits:
+            # The signed capture and original config determine the same job and ledger on every invocation.
+            from ..model_audit import record
+            from ..model_budget import RELAY_OUTPUT_LIMITS
+            with single_task_lock(agent.root):
+                profiles = (config.vision_model,config.text_model)
+                relay = (Path(project)/'services/pi-runner/providers/relay-chat.mjs').resolve()
+                if (info['request'].get('pilot_admission')!=binding or not config.learning_only
+                        or not config.model_budget or not config.learning_optimization
+                        or any(not p or p.model_id not in RELAY_OUTPUT_LIMITS or Path(p.provider_module).resolve()!=relay for p in profiles)):
+                    raise AgentError('本轮 token 豁免需要已审核的试采清单和已定价的中转模型')
+                grant = {'binding':binding,'output_limits':{p.model_id:RELAY_OUTPUT_LIMITS[p.model_id] for p in profiles}}
+                prior = agent.store.get(job,'pilot_token_grant','current')
+                if prior and prior!=grant:
+                    raise AgentError('试采 token 豁免的清单或模型已变化')
+                if not prior:
+                    record(agent.store,job,'pilot_token_grant','current',grant)
+                    agent.store.event(job,'budget','pilot_token_limits_waived',grant)
         return agent.run(job)
     finally:
         agent.close()
@@ -101,9 +122,11 @@ def record_skill(store, job, review, decision):
     package = installed()['vip']
     if provenance(binding)!=package.stamp:
         raise AgentError('待验收的平台包已变化')
-    confirmation = store.get(job,'pilot_review',review['id'])
-    if not confirmation or confirmation['decision']!=decision or confirmation['reviewer']!='caoyifan':
-        raise AgentError('请由审核人在准入审核页导出决定')
+    row=store.get(job,'skill_reviews',job+'-'+review['id'])
+    if not row or row.get('reviewer')!='caoyifan' or row.get('status')!='decided' or row['decision']['action'] not in ('approve','discard'):
+        raise AgentError('请由 caoyifan 在 Skill 审核页导出决定')
+    if store.get(job,'learning_release_commands',review['id'])!=decision:raise AgentError('审核决定不匹配')
+    confirmation={'reviewer':row['reviewer']}
     put(package,'acceptance',job+'-'+review['id'],binding | {'run_id':job,'passed':decision['action']=='approve',
         'is_mock':review['snapshot']['is_mock'],'skill_sha256':review['snapshot']['artifact']['sha256'],
         'reviewer':confirmation['reviewer'],'reason':decision.get('feedback',''),'review_hash':review['hash']})

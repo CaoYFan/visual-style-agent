@@ -19,25 +19,25 @@ from visual_style_agent.visual_distill import package_files,partition
 from visual_style_agent.worker import Worker
 
 
-def album(directory,*,gap=False,fallback=False,single=False,six=False):
+def album(directory,*,gap=False,fallback=False,single=False,six=False,captured=False):
     products,archives=[],[]
     for idx in range(6):
         ident='seed' if idx==0 else str(idx)
         cat='外套' if single else ['外套','外套','裤子','裤子','帽','外套'][idx]
-        count=(27 if six else 26) if idx==0 else 3
+        count=(27 if six else 26) if idx==0 else 4
         gallery=[]
         for n in range(count):
             path=directory/f'image-{idx}-{n}.png'
-            frame=Image.new('RGB',(24,30),(idx*30,n*8,60))
+            frame=Image.new('RGB',(300,375),(idx*30,n*8,60))
             if idx==0 and n==3:
                 draw=ImageDraw.Draw(frame)
                 draw.rectangle((0,10,23,27),fill='white')
                 draw.text((0,12),'199',fill='black')
             frame.save(path)
             gallery.append({'path':str(path),'sha256':file_hash(path),'role':'main' if not n else 'gallery' if n<6 else 'detail',
-                            'source_url':f'https://fixture.invalid/{idx}/{n}','width':24,'height':30})
+                            'source_url':f'https://fixture.invalid/{idx}/{n}','width':300,'height':375})
         product={'id':ident,'category':cat,'brand':'Sample','series':'fixture','asset':gallery[0]['path'],
-                 'sha256':gallery[0]['sha256'],'source_url':f'mock://catalog/Sample/{cat}/{idx}','is_mock':True}
+                 'sha256':gallery[0]['sha256'],'source_url':f'mock://catalog/Sample/{cat}/{idx}','is_mock':not captured}
         sequence=[*gallery[:2],gallery[1],*gallery[2:]] if not idx and not six else gallery
         rows=[{'role':r['role'],'source_url':r['source_url'],'source_order':i+1,
                'order_evidence':'network_fallback' if fallback and i==1 else 'dom'} for i,r in enumerate(sequence)]
@@ -56,6 +56,44 @@ def test_incomplete(tmp_path,gap,fallback,message):
     # W02/W03
     with pytest.raises(AgentError,match=message):
         load_collection(collect_handoff(album(tmp_path,gap=gap,fallback=fallback),tmp_path))
+
+
+@pytest.mark.parametrize('owner', ['distill', 'acceptance'])
+def test_forecast_uses_the_frozen_holdout(tmp_path, monkeypatch, owner):
+    from math import ceil
+    from visual_style_agent import pi_runtime
+    from visual_style_agent.engine import Agent
+    from visual_style_agent.pipeline_collection import freeze_file
+    from visual_style_agent.pipeline_workers import execute
+    from test_model_maintenance_forecast import forecast_config
+
+    collection = collect_handoff(album(tmp_path), tmp_path)
+    data = load_collection(collection)
+    candidates = partition(data)
+    assert len(candidates) > 1
+    held = [next(iter(candidates.values()))['sha256']]
+    snapshot = {'stage_owner': owner, 'collection': collection, 'scope': {'brand': 'Sample'}}
+    if owner == 'distill':
+        snapshot['holdout'] = held
+    else:
+        snapshot['distilled'] = freeze_file(tmp_path/'candidate.json', {'holdout': held})
+    # Inspect the workload persisted by the normal worker before a model can run.
+    def stop_before_model(*args):
+        raise RuntimeError('forecast recorded')
+    monkeypatch.setattr(pi_runtime, 'PiRuntime', stop_before_model)
+    agent = Agent(tmp_path/'data')
+    try:
+        run = {'id': 'forecast', 'command': None, 'config': forecast_config().model_dump(), 'snapshot': snapshot}
+        with pytest.raises(RuntimeError, match='forecast recorded'):
+            execute(agent, run, None)
+        work = agent.store.get('forecast', 'learning_forecast_work', 'current')['workload']
+        if owner == 'distill':
+            assert work['collection_analysis']['visual_measure'] == ceil((len(data['assets']) - 1) / 4) + 1
+        else:
+            assert work['eval']['visual_answer'] == 4  # Both arms may retry an incomplete design once.
+            assert work['eval']['visual_grade'] == 1
+    finally:
+        agent.close()
 
 
 def test_collection_evidence(tmp_path):
@@ -77,6 +115,90 @@ def test_collection_evidence(tmp_path):
             with pytest.raises(AgentError):authorize(svc.store,'test',owner,cmd)
         assert len(svc.store.events('test'))==2
     finally:svc.close()
+
+
+def test_old_collection_restarts_after_four_layer_rejection(tmp_path,monkeypatch):
+    from visual_style_agent.pi_runtime import PiRuntime
+    from visual_style_agent.workbench_data import WorkbenchView
+
+    # Model responses are simulated against an offline fixture of a captured collection.
+    receipt=album(tmp_path,captured=True)
+    root=tmp_path/'data'
+    monkeypatch.setenv('VSA_AUTO_DISTILL_CONFIG',str(root/'auto-distill.json'))
+    monkeypatch.setenv('VSA_RELAY_LIVE_ENABLED','0')
+    worker=Worker(root,collection_links=False)
+    svc=Service(root)
+    try:
+        # Restore a completed unversioned collection at its frozen-album checkpoint.
+        from visual_style_agent.platforms import registry
+        config={'execution':'custom','collection_only':True,'collect_full_reference_set':True,
+                'platform_adapter':registry.installed()['tmall'].spec,'image_adapter':'disabled','limits':{'image_calls':0}}
+        item={'value':'https://detail.tmall.com/item.htm?id=100','brand':{'namespace':'tmall','name':'Sample'},'category':'外套'}
+        batch=worker.scheduler.intake.submit({'items':[item],'config':config},'collection-old')
+        item=batch+'-item-1'
+        source=worker.scheduler.batch(batch)['runs'][0]['id']
+        with svc.store.transaction():
+            svc.store.db.execute("UPDATE runs SET status='completed' WHERE id=?",(source,))
+        svc.store.put(source,'reference_sets','complete',receipt)
+        config=AgentConfig(learning_only=True,limits={'model_requests':240,'image_calls':0,'tool_calls':100})
+        write_json(root/'auto-distill.json',config.model_dump())
+        base='/v1/workbench/items/'+item
+        status,first=svc.write(base+'/start-distill',{},'start')
+        assert status==202 and first==svc.write(base+'/start-distill',{},'another-click')[1]
+        call=PiRuntime.run
+        def fail_boundary(runtime,key,task,payload):
+            answer=call(runtime,key,task,payload)
+            return answer | {'inferred':False} if task=='visual_boundary' else answer
+        with monkeypatch.context() as patch:
+            patch.setattr(PiRuntime,'run',fail_boundary)
+            rejected=worker.drain()
+        last=rejected[-1]
+        from visual_style_agent.skill_review_page import find_review
+        review=find_review(svc.store,last['id'])
+        assert svc.store.get(last['id'],KEY,'result')['state']=='awaiting_review'
+        assert review['snapshot']['actions']==['redistill','discard']
+        assert '边界题' in review['snapshot']['report']['layers'][-1]['reason']
+        assert not svc.store.get(source,KEY,'latest')
+        body={'review_id':review['id'],'hash':review['hash'],'action':'redistill','reuse_measurements':True}
+        status,retry=svc.write(base+'/skill-review',body,'retry')
+        assert status==200 and retry==svc.write(base+'/skill-review',body,'retry')[1]
+        def reuse(runtime,key,task,payload):
+            assert task!='visual_measure'
+            return call(runtime,key,task,payload)
+        with monkeypatch.context() as patch:
+            patch.setattr(PiRuntime,'run',reuse)
+            distill,accept=worker.drain()
+        assert distill['id']==retry['run_id'] and accept['stage_owner']=='acceptance'
+        assert distill['snapshot']['collection']==last['snapshot']['collection']
+        assert svc.store.get(accept['id'],KEY,'result')['state']=='awaiting_review'
+        assert find_review(svc.store,accept['id'])['snapshot']['report']['passed']
+    finally:
+        svc.close()
+        worker.close()
+
+
+def legacy_mock_publication(svc,run):
+    """Install a historical mock publication solely for downstream generation regression tests."""
+    from visual_style_agent.codex_skill import _write_archive
+    from visual_style_agent.pipeline_workers import set_record
+    from visual_style_agent.pipeline_generation import publication
+    job=run['id']
+    result=svc.store.get(job,KEY,'result')
+    assert result['state']=='awaiting_review' and 'package' not in result
+    with pytest.raises(ServiceError):publication(svc.store,job)
+    review=svc.store.records(job,'skill_reviews')[0]
+    assert review['snapshot']['is_mock'] and 'approve' not in review['snapshot']['actions']
+    handoff=read_receipt(result['distilled'])
+    root=Path(handoff['root'])
+    files=package_files(root)
+    files['FIDELITY.md']=Path(result['report']['path']).with_name('FIDELITY.md').read_bytes()
+    package=_write_archive(svc.store.root/'jobs'/job/'legacy-publication',root.name,files)
+    result=result | {'package':package,'state':'skill_accepted'}
+    with svc.store.transaction():
+        set_record(svc.store,job,KEY,'result',result)
+        set_record(svc.store,run['snapshot']['collection_run'],KEY,'latest',
+                   {'run_id':job,'version':result['version'],'revision':handoff['revision']})
+    return result
 
 
 @contextmanager
@@ -110,23 +232,24 @@ def fixture_pipeline(directory,*,six=False):
         runs=worker.drain()
     assert [(r['stage_owner'],r['status'],r['reason']) for r in runs]==[(s,'completed',None) for s in ('collection','distill','acceptance')]
     collect,draft,publish=[svc.store.get(r['id'],KEY,'result') for r in runs]
-    assert [collect['state'],draft['state'],publish['state']]==['collected','distilled','skill_accepted']
+    assert [collect['state'],draft['state'],publish['state']]==['collected','distilled','awaiting_review']
+    publish=legacy_mock_publication(svc,runs[-1])
     assert not any(r['usage'].get('image_calls') for r in runs)
     v=read_receipt(draft['distilled'])
     root=Path(publish['package']['entry']).parent
     files=package_files(root)
     slots=[json.loads(files[r['rule']]) for r in v['slots']]
     assert len(slots)==(6 if six else 7)
-    if not six:assert slots[1]['observation']==slots[2]['observation']
+    if not six:assert slots[1]['observation']!=slots[2]['observation'] and slots[1]['source_sha256']!=slots[2]['source_sha256']
     assert all(set(s['categories'])=={'外套','裤子','帽'} for s in slots)
-    assert len(json.loads(files['references/research/observations.json']))==(39 if six else 38)
+    assert len(json.loads(files['references/research/observations.json']))==(44 if six else 43)
     assert len([p for p in files if p.startswith('references/images/')])==len(slots)
     timeline=json.loads((Path(v['root']).parent/'measurement-start.json').read_bytes())
     assert timeline['prior_written_ns']<=timeline['before_image_read_ns']
     assert timeline['prior_sha256']==file_hash(root/'references/research/00-prior.md')
     assert len(set(v['reference_categories'].values()))>=2
-    assert '鞋' in json.loads(files['references/categories.json'])['inferred']
-    assert '推理' in files['FIDELITY.md'].decode() and read_receipt(publish['report'])['score_difference']>=2
+    assert '鞋' in json.loads(files['references/research/inferred.json']) and '鞋' not in files['references/categories.json'].decode()
+    assert '仅供参考' in files['FIDELITY.md'].decode() and read_receipt(publish['report'])['score_difference']>=2
     isolated=directory/'isolated'/root.name
     shutil.copytree(root,isolated)
     shutil.rmtree(isolated/'references/research')
@@ -195,6 +318,59 @@ def test_packaged_skill(accepted,tmp_path):
     finally:source.write_bytes(old)
 
 
+def test_workbench_standard_is_checked_again_at_acceptance(accepted,tmp_path):
+    from visual_style_agent.pipeline_collection import freeze_file
+    from visual_style_agent.visual_distill import inventory,skill_version
+    _,_,_,collect,draft,publish,_ = accepted
+    original = read_receipt(draft['distilled'])
+    summary = read_receipt(publish['report'])['standard']
+    assert summary==original['standard'] and summary['errors']==0
+    assert 15<=summary['rule_count']<=25 and min(summary['dimensions'].values())>=2
+    root = tmp_path/Path(original['root']).name
+    shutil.copytree(original['root'],root)
+    files = package_files(root)
+    groups = json.loads(files['references/slots.json'])['slots']
+    assert sum(len(s['positions']) for s in groups)==summary['bound_positions']
+    assert all(s['recipe_ids'] and files[s['wireframe']] for s in groups)
+    # A newly hashed archive is still rejected when a measured slot uses a different recipe.
+    step = root/'references/slots/slot-01.json'
+    write_json(step,json.loads(step.read_bytes()) | {'recipe_id':'wrong-recipe'})
+    sha = skill_version(package_files(root))
+    entry = root/'SKILL.md'
+    entry.write_bytes(entry.read_bytes().replace(original['skill_sha256'].encode(),sha.encode()))
+    forged = freeze_file(tmp_path/'handoff.json',original | {'root':str(root),'files':inventory(package_files(root)),'skill_sha256':sha})
+    report = read_receipt(acceptance(collect['collection'],forged,tmp_path/'check',lambda *args:pytest.fail('unexpected model call'),
+                                     model_name='offline',date='fixture',shuffle_seed=0))
+    assert not report['passed'] and '执行规则与配方不一致' in report['layers'][-1]['reason']
+
+
+def test_workbench_stops_after_two_unsuccessful_rule_repairs(accepted,monkeypatch):
+    from visual_style_agent.pi_runtime import PiRuntime
+    svc,worker,runs,collect,*_ = accepted
+    original = PiRuntime.run
+    attempts = []
+    def faulty(runtime,key,task,payload):
+        output = original(runtime,key,task,payload)
+        if task=='visual_style_rules':
+            output['rules'][0]['instruction']='加入反光板并保留来源商品货号 XZ0001'
+        if task=='patch_style':attempts.append(key)
+        return output
+    monkeypatch.setattr(PiRuntime,'run',faulty)
+    source = runs[0]
+    with svc.store.transaction():
+        job = enqueue(svc.store,source,'distill',runs[1]['config'],{
+            'collection_run':source['id'],'collection':collect['collection'],'revision':100,'attempt':0})
+    result = worker.once()
+    assert result['id']==job and result['status']=='completed'
+    assert len(attempts)==2 and len(svc.store.records(job,'auto_revisions'))==2
+    assert svc.store.get(job,'store_skill_lint','100')['errors']>=1
+    final=worker.once()
+    review=svc.store.records(final['id'],'skill_reviews')[0]
+    assert svc.store.get(final['id'],KEY,'result')['state']=='awaiting_review'
+    assert 'approve' not in review['snapshot']['actions']
+    assert worker.once() is None
+
+
 def test_render_batches_and_repair(accepted,tmp_path):
     # W31/W32/W33/W34/W35/W36/W37/W38/W39
     svc,worker,runs,_,_,publish,root=accepted
@@ -223,7 +399,11 @@ def test_render_batches_and_repair(accepted,tmp_path):
             assert [r['sha256'] for r in op['payload']['reference_images']]==(
                 [] if n==1 else [file_hash(root/f'references/images/slot-{n:02}.jpg')])
         assert all('不绘制文字' in o['payload']['plan']['prompt'] for o in ops)
-        assert [r['stage_owner'] for r in worker.drain()]==['distill','acceptance']
+        repaired=worker.drain()
+        assert [r['stage_owner'] for r in repaired]==['distill','acceptance']
+        assert repaired[0]['snapshot']['mode']=='second'
+        assert svc.store.get(runs[0]['id'],KEY,'latest')['version']==ver
+        legacy_mock_publication(svc,repaired[-1])
         newer=svc.store.get(runs[0]['id'],KEY,'latest')
         assert newer['version']!=ver
         revised_root=Path(svc.store.get(newer['run_id'],KEY,'result')['package']['entry']).parent
@@ -297,9 +477,9 @@ def test_blind_rejection_and_retry_limit(accepted,monkeypatch,tmp_path,flaw,expe
         enqueue(svc.store,source,'acceptance',source['config'],snapshot)
     result=worker.drain()
     states=[svc.store.get(r['id'],KEY,'result') for r in result]
-    assert [s['state'] for s in states]==['skill_rejected','distilled','skill_rejected','distilled','skill_blocked']
+    assert [s['state'] for s in states]==['awaiting_review'] and read_receipt(states[0]['report'])['passed']
     assert all(expected in read_receipt(s['report'])['layers'][-1]['reason'] for s in states[::2])
-    assert len({s['report']['path'] for s in states[::2]})==3
+    assert len(states)==1
     assert not any(r['usage'].get('image_calls') for r in result)
 
 
@@ -324,6 +504,36 @@ def test_measured_slot_and_format(accepted,tmp_path):
     with pytest.raises(AgentError,match='第 4 位'):
         coverage(files,load_collection(collect['collection']),read_receipt(draft['distilled']))
 
+
+def test_single_field_review_requires_exactly_one_enum_error(accepted):
+    from visual_style_agent.visual_measure_review import enum_issue
+    *_,root=accepted
+    slot=json.loads((root/'references/slots/slot-01.json').read_bytes())
+    layout=json.loads((root/'references/research/observations.json').read_bytes())[slot['source_sha256']]
+    layout.pop('categories')
+    raw={'is_mock':True,'frames':[{'image_id':'image-1','source_copy':[],'layout':layout}]}
+    assert enum_issue(raw) is None
+
+    layout['product_views']=['detail']
+    index,field,schema=enum_issue(raw)
+    assert (index,field)==(0,['layout','product_views'])
+    assert schema['items']['enum']==['front','side','back']
+    layout['role']='invalid'
+    assert enum_issue(raw) is None
+    layout['product_views']=[]
+    assert enum_issue(raw)[1]==['layout','role']
+    layout.pop('role')
+    assert enum_issue(raw) is None
+
+
+def test_source_copy_distinguishes_layout_vocabulary_from_literal_copy():
+    from visual_style_agent.source_copy import CopyCheck,policy
+    check=CopyCheck(policy(['/', '-', '85', '199', '正面', '黑色', '包邮', '防泼水', '¥299', '第二件半价']))
+    assert check.matches('正面/背面；用黑色作信息栏底色，主体高度比 0.85。')==[]
+    assert check.matches('在信息栏写上“黑色”。')==['黑色']
+    assert check.matches('售价199')==['199']
+    for value in ('包邮','防泼水','¥299','第二件半价'):
+        assert check.matches('图内使用“'+value+'”')==[value]
 
 def test_recover_submitted_visual_call(tmp_path):
     # W08. Simulate a crash between durable provider settlement and stage commit.
@@ -358,6 +568,41 @@ def test_recover_submitted_visual_call(tmp_path):
     finally:pi.close();agent.close()
 
 
+@pytest.mark.parametrize('invalid,expected',[('{"frames":','Expecting value'),('{"is_mock":true,"frames":[]}','frames')])
+def test_paid_measurement_error_binds_feedback_to_original_call(tmp_path,invalid,expected):
+    from test_v4_learning import policy
+    from visual_style_agent.adapters import Tools
+    from visual_style_agent.engine import Agent
+    from visual_style_agent.pi_runtime import PiRuntime
+
+    agent=Agent(tmp_path/'data')
+    config=AgentConfig(model_budget=policy(per_request_input_tokens=100000,per_request_output_tokens=4096))
+    job=agent.create(config)
+    pi=PiRuntime(agent.store,job,config,agent.project,Tools(agent.store,job,config))
+    path=tmp_path/'frame.png'
+    Image.new('RGB',(12,10)).save(path)
+    payload={'sources':[{'image_id':'image-1','size':[12,10],'path':str(path),'sha256':file_hash(path)}]}
+    try:
+        pi.run('batch','visual_measure',payload)
+        store=agent.store
+        input_hash=store.db.execute('SELECT input_hash FROM stages WHERE job=?',(job,)).fetchone()[0]
+        call=store.db.execute('SELECT id FROM model_calls WHERE job=?',(job,)).fetchone()[0]
+        saved=store.get(job,'provider_responses',call)
+        store.stage_started(job,'batch',input_hash,'visual_measure')
+        store.put(job,'provider_responses',call,saved | {'text':invalid})
+        pi._paid_collection_response('batch',payload,'changed-hash',saved['model'],'visual_measure')
+        assert store.get(job,'model_validation_feedback','batch') is None
+        pi._paid_collection_response('batch',payload,input_hash,saved['model'],'visual_measure')
+        pending=store.get(job,'model_validation_feedback','batch')
+        assert (pending['status'],pending['input_hash'],pending['source_call'])==('pending',input_hash,call)
+        assert expected in pending['feedback']['error']
+        assert pending['feedback']['previous_result']==(json.loads(invalid) if invalid.endswith('}') else invalid)
+        assert store.db.execute('SELECT count(*) FROM model_calls WHERE job=?',(job,)).fetchone()[0]==1
+    finally:
+        pi.close()
+        agent.close()
+
+
 def test_pipeline_workbench_chrome(accepted,tmp_path):
     # W31/W34/W39. The authenticated operator can inspect mocked fixtures.
     import threading
@@ -380,9 +625,18 @@ def test_pipeline_workbench_chrome(accepted,tmp_path):
             card=page.locator(f'[data-pipeline="{latest}"]')
             card.get_by_text('FIDELITY.md 验收报告').click()
             expect(card.locator('pre')).to_contain_text('两臂总分差')
+            card.get_by_role('button',name='查看 Skill 目录').click()
+            dialog=page.locator('#detail-dialog')
+            files=dialog.get_by_label('目录文件')
+            files.select_option('references/blueprint.json')
+            expect(dialog.locator('.skill-text pre')).to_be_visible()
+            files.select_option('references/images/slot-01.jpg')
+            expect(dialog.locator('.skill-text img')).to_be_visible()
+            assert dialog.locator('.skill-text img').evaluate('(img)=>img.decode().then(()=>img.naturalWidth>0)')
+            dialog.locator('[data-close]').first.click()
             with page.expect_download() as download:
                 card.get_by_role('button',name='下载 Skill').click()
-            assert download.value.suggested_filename.endswith('.skill')
+            assert download.value.suggested_filename.endswith('.zip')
             card.get_by_text('生成主图',exact=True).first.click()
             image=tmp_path/'target.png';Image.new('RGB',(48,48),'gray').save(image)
             card.get_by_label('目标商品原图').set_input_files(image)

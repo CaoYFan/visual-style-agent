@@ -264,7 +264,8 @@ QUALITY_CHECKS={
 
 
 def quality_targets(store,job,skill,delivery,mode):
-    targets={'skill':{'path':skill['archive'],'sha256':skill['sha256']},'image_set':None}
+    targets={'skill':{'directory':str(Path(skill['entry']).parent),'entry':skill['entry'],
+                     'path':skill['archive'],'sha256':skill['sha256']},'image_set':None}
     if mode=='B':targets['image_set']={'path':delivery['archive'],'sha256':delivery['sha256']}
     template={'skill_sha256':skill['sha256'],'image_set_sha256':delivery['sha256'] if mode=='B' else None,'reviewer':'',
         'checks':{key:{'passed':None,'notes':''} for key in QUALITY_CHECKS}}
@@ -285,6 +286,12 @@ def record_quality_review(report_path,review_path):
         artifact=targets[key]
         if artifact['sha256']!=review.get(key+'_sha256') or file_hash(Path(artifact['path']))!=artifact['sha256']:
             raise VerificationFailed('评审文件与当前 Skill 或套图哈希不一致。')
+    skill=targets['skill']
+    if 'directory' in skill:
+        from visual_style_agent.skill_directory import local_directory
+        actual=local_directory({'archive':skill['path'],'sha256':skill['sha256']})
+        if any(actual[key]!=skill.get(key) for key in ('directory','entry')):
+            raise VerificationFailed('评审目录与当前 Skill 不一致。')
     references=report['quality'].get('references',[])
     if not references or any(file_hash(Path(row['path']))!=row['sha256'] for row in references):
         raise VerificationFailed('对照原图缺失或哈希已改变。')
@@ -404,7 +411,7 @@ def main(argv=None):
             and not re.search(r'被套|家纺|鞋|帽类|斜挎包|床品',row['category']) for row in products)
         checks['no_midrun_approval']=not any(state['status']=='waiting_input' and state['reason'] not in {
             'production_start','learning_review','image_set_review','login','image_pending','image_timeout','platform_budget','resource_busy'} for state in report['states'])
-        report['delivery']={'archive':delivery['archive'],'sha256':delivery['sha256']}
+        report['delivery']={key:delivery[key] for key in ('directory','entry','archive','sha256') if key in delivery}
         completed=True
     except (AgentError,VerificationFailed,OSError,ValueError,KeyError,TypeError,zipfile.BadZipFile,subprocess.SubprocessError) as error:
         report['error']=str(error)

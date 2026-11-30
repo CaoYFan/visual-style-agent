@@ -118,6 +118,9 @@ def queue_main(args):
         elif args.command=="brand-alias":
             scheduler.intake.alias(args.task,args.alias,args.namespace)
             result={"task":args.task,"alias":args.alias}
+        elif args.command=="queue-resume-autofix":
+            from .model_recovery import resume_visual_autofix
+            result=resume_visual_autofix(scheduler,args.run)
         elif args.command=="queue-priority":
             scheduler.priority(args.run,args.priority);result=scheduler.run(args.run)
         elif args.command=="queue-unblock":
@@ -168,6 +171,7 @@ def main(argv=None):
     cmd=sub.add_parser("platform-pilot-accept",help="用已审核的试采清单启动冻结蒸馏")
     cmd.add_argument("--manifest",type=Path,required=True)
     cmd.add_argument("--config",type=Path,required=True)
+    cmd.add_argument("--provider-token-limits",action="store_true",help="仅本套已审核试采使用模型输出规格，保留金额、调用和审核限制")
     cmd=sub.add_parser("platform-admission-status",help="列出试采和正式准入的计数与缺项")
     cmd.add_argument("--platform",required=True,choices=["vip","taobao","jd","tmall"])
     cmd=sub.add_parser("platform-repair-propose",help="回放平台包修复建议并提交人工审核")
@@ -189,6 +193,21 @@ def main(argv=None):
         if command=="demo":
             cmd.add_argument("--crash-after-round",type=int)
             cmd.add_argument("--hard-crash",action="store_true")
+    cmd=sub.add_parser('skill-recheck',help='只读复查 Skill 目录')
+    cmd.add_argument('directory',type=Path)
+    cmd.add_argument('--measurement-map',type=Path,metavar='DIR',help='导出旧训练测量的逐图归并确认表')
+    cmd=sub.add_parser('skill-wait',help='定向重试冻结的蒸馏等待项')
+    cmd.add_argument('job')
+    cmd.add_argument('hash')
+    cmd.add_argument('choice',choices=['exclude','keep','retry'])
+    cmd=sub.add_parser('skill-review',help='浏览、纳入候选或导入页面导出的决定')
+    group=cmd.add_mutually_exclusive_group(required=True)
+    group.add_argument('--run')
+    group.add_argument('--adopt',type=Path)
+    group.add_argument('--import',dest='decision_file',type=Path)
+    cmd.add_argument('--export',action='store_true')
+    cmd=sub.add_parser("skill-directory",help="查看最新蒸馏版本的标准目录，也可从原归档恢复")
+    cmd.add_argument("job")
     for command in ["run","resume","status","review","cancel","notify-retry"]:
         cmd=sub.add_parser(command);cmd.add_argument("job")
     for command in ["approve","changes","reject"]:
@@ -260,6 +279,7 @@ def main(argv=None):
     cmd.add_argument("--category",required=True);cmd.add_argument("--product-id")
     cmd=sub.add_parser("brand-alias");cmd.add_argument("task");cmd.add_argument("--alias",required=True)
     cmd.add_argument("--namespace",default="user")
+    cmd=sub.add_parser("queue-resume-autofix",help="从已结算并拒绝的自动修正补丁续跑原蒸馏任务");cmd.add_argument("run")
     cmd=sub.add_parser("queue-priority");cmd.add_argument("run");cmd.add_argument("--priority",type=int,required=True)
     cmd=sub.add_parser("queue-unblock");cmd.add_argument("resource")
     cmd=sub.add_parser("queue-collection-recovery");cmd.add_argument("run");cmd.add_argument("action",choices=['retry','restart','skip'])
@@ -320,7 +340,7 @@ def main(argv=None):
                     result=admission_review.export(package,args.data_dir,args.job)
             elif args.command=='platform-pilot-accept':
                 from .production import production_config
-                result=compact(pilot_acceptance.start(args.data_dir,args.project,args.manifest,production_config(args.config)))
+                result=compact(pilot_acceptance.start(args.data_dir,args.project,args.manifest,production_config(args.config),provider_token_limits=args.provider_token_limits))
             else:
                 result={}
             print(json.dumps(result | {'admission':admission_records.status(installed()[package.config.id])},ensure_ascii=False,indent=2))
@@ -428,16 +448,59 @@ def main(argv=None):
         try:result=production_preflight(production_config(args.config))
         except (AgentError,ValueError,OSError):result={'ready':False,'missing':['invalid_configuration'],'network_calls':0}
         print(json.dumps(result,ensure_ascii=False,indent=2));return 0 if result['ready'] else 2
-    queue_commands={"batch","production","production-start","batch-status","queue-run","tasks","worker","identify","brand-alias","queue-priority","queue-unblock","queue-collection-recovery","queue-import-collection","queue-budget","serve","link-worker","nodes","snapshot","pending","events"}
+    queue_commands={"batch","production","production-start","batch-status","queue-run","tasks","worker","identify","brand-alias","queue-priority","queue-unblock","queue-collection-recovery","queue-import-collection","queue-resume-autofix","queue-budget","serve","link-worker","nodes","snapshot","pending","events"}
     if args.command in queue_commands:
         return queue_main(args)
+    if args.command=='skill-recheck':
+        from .skill_review_page import recheck
+        try:result=recheck(args.directory,args.measurement_map)
+        except (AgentError,ValueError,OSError) as error:
+            print(str(error),file=sys.stderr)
+            return 2
+        print(json.dumps(result,ensure_ascii=False,indent=2))
+        return 0
+    if args.command=='skill-review' and args.decision_file and not sys.stdin.isatty():
+        print('导入决定须由审核人在交互终端确认。',file=sys.stderr)
+        return 2
     agent=Agent(args.data_dir,args.project)
     try:
-        if args.command in {"demo","create","execute"}:
+        if args.command=='skill-wait':
+            from .visual_wait import resolve
+            result=resolve(agent.store,args.job,args.hash,args.choice,via='CLI',actor='user' if sys.stdin.isatty() else 'agent')
+        elif args.command=='skill-review':
+            from .skill_review_page import adopt, export_page, find_review
+            from .skill_release import decide
+            if args.decision_file:
+                decision=json.loads(args.decision_file.read_text())
+                from datetime import datetime
+                if (not isinstance(decision,dict) or decision.get('submitted_via')!='review_page'
+                        or decision.get('personal_confirmation') is not True or not isinstance(decision.get('reviewer'),str)
+                        or not decision['reviewer'].strip() or not isinstance(decision.get('exported_at'),str)
+                        or datetime.fromisoformat(decision['exported_at'].replace('Z','+00:00')).tzinfo is None):
+                    raise AgentError('请由审核人从新版审核页重新导出决定')
+                jobs=agent.store.db.execute("SELECT job FROM records WHERE kind='skill_reviews' AND key=? AND json_extract(data,'$.hash')=?",
+                                            (decision.get('review_id'),decision.get('hash'))).fetchall()
+                if len(jobs)!=1:raise AgentError('找不到唯一匹配的审核快照')
+                job=jobs[0][0]
+                print('审核人',decision['reviewer'],'动作',decision.get('action'))
+                print('意见原文',decision.get('opinion',''))
+                if 'redistill_reason' in decision:print('重新蒸馏原因',decision['redistill_reason'])
+                print(json.dumps(decision,ensure_ascii=False,indent=2))
+                if input('由本人确认提交，请输入 yes：')!='yes':raise AgentError('未确认，决定未导入')
+                result=decide(agent.store,job,decision)
+                from .learning_review import resume_review
+                resume_review(agent,job,find_review(agent.store,job,decision['review_id']),decision,result)
+            else:
+                row=adopt(agent.store,args.adopt) if args.adopt else find_review(agent.store,args.run)
+                result=export_page(agent.store,row)
+        elif args.command in {"demo","create","execute"}:
             job=agent.create(read_config(args.config),args.seed,args.mode,args.target,args.brief,
                              demo_target=args.command=="demo" and args.mode!="concept_design" and not args.target,
                              job_id=args.job_id,skill_archive=getattr(args,"skill",None),skill_hash=getattr(args,"hash",None))
             result=agent.run(job,crash_after_round=getattr(args,"crash_after_round",None),hard_crash=getattr(args,"hard_crash",False)) if args.command in {"demo","execute"} else agent.summary(job)
+        elif args.command=='skill-directory':
+            from .skill_directory import latest_directory
+            result=latest_directory(agent.store,args.job)
         elif args.command=='collection-design':
             result=agent.collection_design(args.job,args.manifest,args.output,batch_size=args.batch_size,analysis_id=args.analysis_id)
         elif args.command=='collection-review':

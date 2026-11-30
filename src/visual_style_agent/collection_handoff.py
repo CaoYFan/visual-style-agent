@@ -1,11 +1,4 @@
-"""Hand a finished collection task to distillation without collecting again.
-
-The collection task stays tokenless. Distillation is created as a v2 production run that reads
-the collection's frozen ``reference-set.json`` through FrozenPlatform (no browser, no HTTP) and
-then waits at ``production_start``. Auto-distillation (enabled by ``auto-distill.json`` in the data
-directory) starts the first completed collection, one at a time, and confirms that start itself;
-the run-wide token ceiling is then the only routine stop (see ``grant_tokens``).
-"""
+"""Hand completed workbench collections to the shared distillation and acceptance workers."""
 from .platforms.contract import provenance
 import copy
 from decimal import Decimal
@@ -71,42 +64,81 @@ def distill_request(collected, config, *, brief='', target=None, product_info=No
     return production_request(collected['seed_url'], effective, brief=brief, target=target, product_info=product_info)
 
 
-def start_distillation(store, ingress, row, config, key, *, brief='', target=None, product_info=None, auto=False):
-    if 'request' in row.keys() and json.loads(row['request'])['config'].get('platform_options',{}).get('visual_pipeline'):
-        raise AgentError('该采集任务已使用自动蒸馏流水线。')
+def start_distillation(store, scheduler, row, config=None, *, auto=False):
+    from .pipeline_collection import collect_handoff, load_collection
+    from .pipeline_workers import KEY, configured, enqueue, set_record
+
     existing = handoff_state(store, row['id'])
     if existing:return existing
-    collected = collected_set(store, row)
-    request = distill_request(collected, config, brief=brief, target=target, product_info=product_info)
-    batch = ingress.submit(request, 'distill-' + digest({'item': row['id'], 'key': key})[:24])
-    value = {'batch_id': batch, 'source_run_id': collected['run_id'], 'manifest_sha256': collected['sha256'],
-             'product_count': collected['product_count'], 'created_at': time.time(), 'auto': auto}
-    from .workbench_collection import CONTROL, record
-    record(store, row['id'], CONTROL, HANDOFF, value)
+    if not row['run_id']:raise AgentError('采集任务尚未完成，不能进入蒸馏。')
+    source = scheduler.run(row['run_id'])
+    if (source['config'].get('platform_options') or {}).get('visual_pipeline'):
+        raise AgentError('该采集任务已使用自动蒸馏流水线。')
+    if source['status']!='completed' or not source['config'].get('collection_only'):
+        raise AgentError('采集任务尚未完成，不能进入蒸馏。')
+    receipt = store.get(source['id'],'reference_sets','complete')
+    if not receipt:raise AgentError('采集结果缺少已冻结的商品集合。')
+    history = store.get(row['id'],'collection_control','distill_history',[])
+    if history and history[-1].get('manifest_sha256',receipt['sha256'])!=receipt['sha256']:
+        raise AgentError('冻结的图册与上次蒸馏绑定的采集回执不符。')
+    effective = configured(store.root,learning=True,config=config)
+    collection = collect_handoff(receipt,store.root/'jobs'/source['id']/'pipeline',require_complete=True)
+    data = load_collection(collection,verify_images=False)
+    source['snapshot'] = source['snapshot'] or scheduler.snapshot(source)
+    revision = history[-1].get('revision',len(history)-1)+1 if history else 0
+    run = enqueue(store,source,'distill',effective,
+                  {'collection_run':source['id'],'collection':collection,'revision':revision,'attempt':0})
+    value = {'run_id':run,'batch_id':source['batch_id'],'source_run_id':source['id'],'manifest_sha256':receipt['sha256'],
+             'product_count':len(data['products']),'created_at':time.time(),'auto':auto}
+    set_record(store,row['id'],'collection_control',HANDOFF,value)
+    set_record(store,source['id'],KEY,'result',{'stage_owner':'collection','state':'collected','collection':collection,
+               'run_id':source['id'],'collection_run':source['id'],'brand':source['snapshot']['scope']['brand']})
     return value
 
 
-def restart_distillation(store, ingress, row, config):
-    """Distill the same frozen collection again after the previous distillation was cancelled or failed.
+def current_distillation(store, value):
+    """Resolve the current worker, including automatic repairs and the separate acceptance run."""
+    if value.get('run_id'):
+        row = store.db.execute("""SELECT r.id,r.status,r.reason,r.command,r.config,
+            json_extract(r.snapshot,'$.revision') AS revision,json_extract(s.data,'$.state') AS pipeline_state,
+            json_extract(r.snapshot,'$.stage_owner') AS stage_owner
+            FROM runs r LEFT JOIN records s ON s.job=r.id AND s.kind='visual_pipeline' AND s.key='result'
+            JOIN runs first ON first.id=?
+            WHERE r.batch_id=first.batch_id AND json_extract(r.snapshot,'$.collection_run')=json_extract(first.snapshot,'$.collection_run')
+            AND json_extract(r.snapshot,'$.stage_owner') IN ('distill','acceptance')
+            ORDER BY revision DESC,(json_extract(r.snapshot,'$.stage_owner')='acceptance') DESC LIMIT 1""",
+            (value['run_id'],)).fetchone()
+        if not row:
+            row = store.db.execute('SELECT id,status,reason,command,config FROM runs WHERE id=?',(value['run_id'],)).fetchone()
+        return dict(row) if row else {}
+    row = store.db.execute("""SELECT i.status AS item_status,i.reason AS item_reason,r.id,r.status,r.reason,r.config,r.command
+        FROM batch_items i LEFT JOIN runs r ON r.id=i.run_id WHERE i.batch_id=? ORDER BY i.position LIMIT 1""",
+        (value['batch_id'],)).fetchone()
+    return dict(row) if row else {}
 
-    Nothing is re-collected: the new run reads the same verified ``reference-set.json``. The previous
-    hand-off is kept in ``distill_history`` so its run, tokens and receipts stay traceable.
-    """
+
+def can_restart(run):
+    return (run.get('status') in {'failed','cancelled'} or run.get('reason')=='learning_rejected'
+            or run.get('pipeline_state') in ('skill_blocked','discarded')
+            or not run.get('id') and run.get('item_status') in {'invalid','needs_identity','removed'})
+
+
+def restart_distillation(store, scheduler, row):
+    """Archive the ended attempt and submit the same collection in the caller's transaction."""
     from .workbench_collection import CONTROL, record
     previous = handoff_state(store, row['id'])
-    if not previous:raise AgentError('该采集任务还没有蒸馏过，请直接等待自动蒸馏。')
+    if not previous:raise AgentError('该采集任务还没有蒸馏过，请先开始蒸馏。')
     if store.get(row['id'], CONTROL, EFFECT):raise AgentError('已用该 Skill 生成过效果图，不能重新蒸馏。')
-    run = distill_run(store, previous)
-    batch = store.db.execute("SELECT status FROM batch_items WHERE batch_id=? ORDER BY position LIMIT 1",
-                             (previous['batch_id'],)).fetchone()
-    ended = (run['status'] in {'failed', 'cancelled'} or run['reason'] == 'learning_rejected') if run else bool(batch and batch['status'] in {'invalid', 'needs_identity', 'removed'})
-    if not ended:raise AgentError('上一次蒸馏尚未结束，不能重新蒸馏。')
-    history = store.get(row['id'], CONTROL, 'distill_history') or []
-    history = history + [previous | {'run_id': run['id'] if run else None, 'status': run['status'] if run else batch['status'],
-                                      'reason': run['reason'] if run else None, 'archived_at': time.time()}]
-    record(store, row['id'], CONTROL, 'distill_history', history)
+    run = current_distillation(store, previous)
+    if run.get('id') and store.records(run['id'],'skill_reviews'):raise AgentError('请在 Skill 审核页选择重新蒸馏。')
+    if not can_restart(run):raise AgentError('当前蒸馏状态不支持重新蒸馏。')
+    history = store.get(row['id'], CONTROL, 'distill_history',[])
+    archived = previous | {'run_id':previous.get('run_id') or run.get('id'), 'status':run.get('status') or run['item_status'],
+                           'reason':run.get('pipeline_state') or run.get('reason'), 'archived_at':time.time()}
+    if 'revision' in run:archived.update(revision=run['revision'],last_run_id=run['id'])
+    record(store, row['id'], CONTROL, 'distill_history', history+[archived])
     store.db.execute('DELETE FROM records WHERE job=? AND kind=? AND key IN (?,?)', (row['id'], CONTROL, HANDOFF, 'distill_blocked'))
-    return start_distillation(store, ingress, row, config, 'retry-%d' % len(history), auto=True)
+    return start_distillation(store,scheduler,row)
 
 
 def token_gated(data):
@@ -148,19 +180,21 @@ def distill_rows(store):
 
 
 def distill_run(store, value):
+    if value.get('run_id'):
+        return store.db.execute('SELECT id,status,reason,config FROM runs WHERE id=?',(value['run_id'],)).fetchone()
     row = store.db.execute("SELECT r.id,r.status,r.reason,r.config FROM batch_items i JOIN runs r ON r.id=i.run_id "
                            "WHERE i.batch_id=? ORDER BY i.position LIMIT 1", (value['batch_id'],)).fetchone()
     return row
 
 
-def auto_tick(store, ingress, scheduler, root):
+def auto_tick(store, scheduler, root):
     """One step of the automatic hand-off. Returns what it did, for logs and tests.
 
     Only one distillation is active at a time. A distillation is finished once its run completed,
     failed or was cancelled; failed or interrupted collections are never picked (manual handling).
     """
-    config = auto_config(root)
-    if config is None:return None
+    from .pipeline_workers import configuration_file
+    if not configuration_file(root).is_file():return None
     pending = None
     for row in distill_rows(store):
         if json.loads(row['request']).get('config',{}).get('platform_options',{}).get('visual_pipeline')==1:continue
@@ -169,11 +203,9 @@ def auto_tick(store, ingress, scheduler, root):
             if (pending is None and row['run_status'] == 'completed'
                     and not store.get(row['id'], 'collection_control', 'distill_blocked')):pending = row
             continue
-        run = distill_run(store, value)
-        batch = store.db.execute("SELECT status FROM batch_items WHERE batch_id=? ORDER BY position LIMIT 1",
-                                 (value['batch_id'],)).fetchone()
-        if not run:
-            if batch and batch['status'] in {'invalid', 'needs_identity', 'removed'}:continue
+        run = current_distillation(store,value)
+        if not run.get('id'):
+            if can_restart(run):continue
             return {'action': 'waiting_validation', 'item': row['id']}
         if run['status'] in FINAL:continue
         if value.get('auto') and (run['status'], run['reason']) == ('waiting_input', 'production_start'):
@@ -182,12 +214,11 @@ def auto_tick(store, ingress, scheduler, root):
         return {'action': 'active', 'item': row['id'], 'run_id': run['id']}
     if pending is None:return {'action': 'idle'}
     try:
-        value = start_distillation(store, ingress, pending, config, 'auto', auto=True)
-        store.db.commit()
+        with store.transaction():
+            value = start_distillation(store,scheduler,pending,auto=True)
     except AgentError as error:
         from .workbench_collection import CONTROL, record
-        store.db.rollback()
-        with store.db:
+        with store.transaction():
             record(store, pending['id'], CONTROL, 'distill_blocked', {'error': str(error)[:300], 'at': time.time()})
         return {'action': 'blocked', 'item': pending['id'], 'error': str(error)}
     return {'action': 'started', 'item': pending['id'], 'batch_id': value['batch_id']}

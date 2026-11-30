@@ -67,15 +67,14 @@ class Worker:
             mapped.append(item | {"id":"seed" if not index else "input-"+digest(item["item_id"])[:20]})
         agent.create(AgentConfig.model_validate({'collection_design_version':None}|run["config"]),seed=references[0]["value"],
             mode=run["mode"],target=inputs.get("target") or (targets[0] if targets else None),brief=brief,
-            job_id=run["id"],managed=True,request_extra={"queue_run":run["id"],"learning_scope":snapshot["scope"],"batch_inputs":mapped})
+            job_id=run["id"],managed=True,request_extra={"queue_run":run["id"],"learning_scope":snapshot["scope"],"batch_inputs":mapped,**{k:snapshot[k] for k in ("skill_lineage","learning_parent","parent_skill_sha256","reuse_observations") if k in snapshot}})
         return None
 
     def auto_distill(self):
         """Hand the first completed collection to distillation (one at a time); see collection_handoff."""
         from .collection_handoff import auto_tick
-        from .links import Ingress
         store=self.scheduler.store
-        try:self.last_auto=auto_tick(store,Ingress(store),self.scheduler,self.root)
+        try:self.last_auto=auto_tick(store,self.scheduler,self.root)
         except (AgentError,ValueError,OSError) as error:
             # Never block queued work; the reason stays visible to operators.
             self.last_auto={'action':'error','error':str(error)[:300]}

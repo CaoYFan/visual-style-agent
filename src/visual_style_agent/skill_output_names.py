@@ -16,9 +16,9 @@ def slot_filename(position, title, certainty, reason=''):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description='Name the marked and clean copies of a product image slot.')
-    parser.add_argument('position',type=int)
-    parser.add_argument('title')
-    parser.add_argument('certainty',choices=['确定','不确定','跳过'])
-    parser.add_argument('--reason',default='')
+    parser.add_argument('position',type=int,help='图位顺序，1–99')
+    parser.add_argument('title',help='图位名称')
+    parser.add_argument('certainty',help='图位的确定程度',choices=['确定','不确定','跳过'])
+    parser.add_argument('--reason',default='',help='不确定或跳过原因')
     args=parser.parse_args()
     print(json.dumps(slot_filename(args.position,args.title,args.certainty,args.reason),ensure_ascii=False))

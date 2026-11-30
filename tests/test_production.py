@@ -74,37 +74,35 @@ def test_v2_link_only_preflight_start_and_final_skill_review(tmp_path):
         service.write(f'/v1/runs/{run_id}/production-start',{},'approve-start',run['version'])
         assert worker.once()['reason']=='learning_review'
         run=service.run(run_id);first=run['learning_reviews'][0]
-        service.write(f"/v1/runs/{run_id}/learning-reviews/{first['id']}/decision",
-            {'action':'changes','hash':first['hash'],'feedback':'明确保留目标商品的原始颜色。'},'adjust-skill',run['version'])
-        assert worker.once()['reason']=='learning_review'
-        run=service.run(run_id);review=run['learning_reviews'][-1]
-        assert review['snapshot']['artifact']['revision']==2 and review['id']!=first['id']
-        service.write(f"/v1/runs/{run_id}/learning-reviews/{review['id']}/decision",{'action':'approve','hash':review['hash']},'approve-skill',run['version'])
-        assert worker.once()['status']=='completed'
-        run=service.run(run_id)
-        assert run['accepted_learning'][0]['sha256']==review['snapshot']['artifact']['sha256']
-        packaged=next(asset for asset in run['store_skill_exports'] if asset['source_artifact_sha256']==review['snapshot']['artifact']['sha256'])
-        candidate=review['snapshot']['store_skill']
-        assert packaged['candidate_sha256']==candidate['sha256']
-        assert packaged['sha256']!=candidate['sha256'] and packaged['accepted'] and packaged['version']==2
-        assert packaged['name']=='alpha-meigong'
-        from visual_style_agent.codex_skill import export_store_skill
+        from visual_style_agent.service import ServiceError
+        from visual_style_agent.skill_review_page import find_review
         from visual_style_agent.skill_standard import validate_skill
+        from visual_style_agent.codex_skill import export_store_skill
+        row=find_review(service.store,run_id)
+        assert row['snapshot']['actions']==['redistill','discard']
+        candidate=first['snapshot']['store_skill']
+        assert candidate['name']=='alpha-meigong' and candidate['renderer_version']==2
         timestamp=Path(candidate['archive']).stat().st_mtime_ns
-        assert export_store_skill(service.store,run_id,review['snapshot']['artifact'])==candidate
+        assert export_store_skill(service.store,run_id,first['snapshot']['artifact'])==candidate
         assert Path(candidate['archive']).stat().st_mtime_ns==timestamp
-        with zipfile.ZipFile(service.artifact(run_id,packaged['sha256'])) as archive:
-            assert f"{packaged['name']}/SKILL.md" in archive.namelist()
-            assert not any(Path(name).suffix in {'.png','.jpg'} for name in archive.namelist())
+        with zipfile.ZipFile(candidate['archive']) as archive:
             files={name.split('/',1)[1]:archive.read(name) for name in archive.namelist()}
-            assert 'scripts/check_missing_angles.py' in files and 'references/design-language.md' in files
-            assert 'evals/evals.json' not in files and (Path(packaged['entry']).parent/'evals/evals.json').is_file()
-            fields,_=validate_skill(files,packaged['name'])
-            assert fields['metadata']['accepted'] is True
-            assert '保留目标商品的原始颜色' in files['references/qa-feedback.md'].decode()
-        assert run['usage'].get('image_calls',0)==0
-        assert delivery_summary(service.store,run_id)['flow_complete']
-        assert export_delivery(service.store,run_id)['sha256']==packaged['sha256']
+            assert {'scripts/check_missing_angles.py','references/slots.md','references/slots.json'}<=files.keys()
+            assert 'evals/evals.json' not in files and (Path(candidate['entry']).parent/'evals/evals.json').is_file()
+            fields,_=validate_skill(files,candidate['name'])
+            assert fields['metadata']['accepted'] is False
+        with pytest.raises(ServiceError,match='审核页'):
+            service.write(f"/v1/runs/{run_id}/learning-reviews/{first['id']}/decision",
+                          {'action':'approve','hash':first['hash']},'old-approve',run['version'])
+        endpoint=f'/v1/workbench/items/{run_id}/skill-review'
+        decision={'review_id':row['id'],'hash':row['hash']}
+        with pytest.raises(ServiceError):service.write(endpoint,decision|{'action':'approve'},'mock-approve')
+        service.write(endpoint,decision|{'action':'discard'},'discard')
+        assert worker.once()['status']=='cancelled'
+        assert not service.store.records(run_id,'accepted_store_skill_exports')
+        assert not service.run(run_id)['accepted_learning']
+        assert service.run(run_id)['usage'].get('image_calls',0)==0
+        with pytest.raises(AgentError):export_delivery(service.store,run_id)
         with pytest.raises(AgentError):service.scheduler.enqueue(run_id,'production_start')
     finally:links.close();worker.close();service.close()
 
@@ -121,7 +119,7 @@ def test_v2_target_is_frozen_with_the_validated_seed(tmp_path):
         batch_id=Ingress(queue.store).submit(request)
         links.drain(mock_only=True)
         run_id=queue.batch(batch_id)['runs'][0]['id'];run=queue.run(run_id)
-        assert not run['config']['require_learning_review'] and run['config']['image_set_version']==1
+        assert run['config']['require_learning_review'] and run['config']['image_set_version']==1
         queue.enqueue(run_id,'production_start')
         claimed=queue.claim()
         assert [item['role'] for item in claimed['snapshot']['items']]==['reference','target']
@@ -187,7 +185,8 @@ def test_one_link_to_learning_review_own_target_generation_and_independent_image
         exported=export_delivery(a.store,job);assert export_delivery(a.store,job)==exported
         with zipfile.ZipFile(exported['archive']) as z:
             summary=json.loads(z.read('summary.json'));manifest=json.loads(z.read('manifest.json'))
-            assert 'target.png' in z.namelist() and 'visual-style.skill' in z.namelist()
+            assert {'target.png','visual-style/SKILL.md','visual-style/references/style.json'} <= set(z.namelist())
+            assert summary['learning']['artifact']['entry']=='visual-style/SKILL.md'
             assert len([n for n in z.namelist() if n.startswith('images/')])==1
             assert summary['is_mock'] and not summary['real_effects_validated']
             import hashlib

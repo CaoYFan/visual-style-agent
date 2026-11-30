@@ -183,80 +183,47 @@ def distill_config(estimates=True):
 
 
 def distill_from_collection(monkeypatch,service,worker,links,item,navigated,downloads):
-    """采集完成 → 授权蒸馏：复用已冻结的六款商品，不再打开天猫页面，启动前展示预估费用。"""
+    """An unversioned collection starts one standard worker on the verified album."""
+    from visual_style_agent.pipeline_collection import load_collection
     from visual_style_agent.pi_runtime import PiRuntime
-    monkeypatch.setenv('VSA_RELAY_LIVE_ENABLED','1');monkeypatch.setenv('VSA_RELAY_API_KEY','offline-dummy')
-    visited=(list(navigated),list(downloads))
-    path='/v1/workbench/items/'+item+'/distill'
-    from visual_style_agent.collection_handoff import collected_set,distill_request
-    from visual_style_agent.learning_forecast import start_estimate
-    from visual_style_agent.domain import AgentConfig
+    from visual_style_agent.service import ServiceError
     from visual_style_agent.workbench_collection import row_for
-    ceiling=distill_request(collected_set(service.store,row_for(service.store,item)),distill_config(False))
-    ceiling=start_estimate(service.store,AgentConfig.model_validate(ceiling['config']))
-    assert not ceiling['within_limits'] and ceiling['total']['tokens']>2_000_000  # 超出额度会在启动前如实显示
     from visual_style_agent.workbench_data import WorkbenchView
-    view=WorkbenchView(service);source=row_for(service.store,item)['run_id']
-    labels=lambda ident:[view.detail(ident)['phases'][key]['label'] for key in ('prepare','validate','capture','learn','generate','review')]
-    assert labels(source)==['已完成','已通过','已采集 6/6','已采集，待蒸馏','未开始','未开始']
+
+    visited=(list(navigated),list(downloads))
+    row=row_for(service.store,item)
+    source=row['run_id']
+    assert not {'visual_pipeline','deferred_visual_pipeline'} & json.loads(row['request'])['config']['platform_options'].keys()
+    view=WorkbenchView(service)
+    assert view.detail(source)['can_start_distill']
+    receipt=service.store.get(source,'reference_sets','complete')
+    manifest=json.loads(Path(receipt['manifest']).read_bytes())
+    archive=Path(manifest['product_archives'][-1]['manifest'])
+    original=archive.read_bytes()
+    archive.write_bytes(original+b' ')
+    path='/v1/workbench/items/'+item+'/distill'
+    with pytest.raises(ServiceError,match='哈希'):
+        service.write(path,{'config':distill_config()},'bad-start')
     assert view.job_summary(view.job(source))['distill'] is None
+    archive.write_bytes(original)
     status,handoff=service.write(path,{'config':distill_config()},'distill-once')
-    assert status==202 and handoff['product_count']==6
-    assert service.write(path,{'config':distill_config()},'distill-twice')[1]['batch_id']==handoff['batch_id']
-    assert links.once()['reason']=='frozen_collection_evidence'
-    run_id=service.batch(handoff['batch_id'])['runs'][0]['id'];run=service.run(run_id)
-    assert run['reason']=='production_start' and run['production_start']['products']==6
-    estimate=run['production_start']['estimate']
-    assert estimate['within_limits'] and estimate['total']['tokens']>0 and estimate['currency']=='credit'
-    from visual_style_agent.learning_forecast import workload
-    frozen_config=AgentConfig.model_validate(service.scheduler.run(run_id)['config'])
-    assert 'choose' not in workload(service.store,run_id,frozen_config)['distill']
-    assert worker.once() is None  # 未经授权启动，不会产生模型调用
-    # 采集任务那一行代表整条链路；蒸馏任务不再单独占一行，且不显示“已完成”。
-    assert [row['id'] for row in view.overview()['jobs']]==[source]
-    linked=view.job_summary(view.job(source))['distill']
-    assert linked['run_id']==run_id and (linked['status'],linked['reason'])==('waiting_input','production_start')
-    assert labels(source)==['已完成','已通过','已采集 6/6','待确认启动','待补商品图','未开始']  # 未提供目标商品图：效果图节点如实提示
-    assert labels(run_id)[2:4]==['沿用已采集 6/6','待确认启动'] and view.detail(run_id)['source_run']==source
-    assert len(view.detail(run_id)['collection']['products'])==6
+    run=service.scheduler.run(handoff['run_id'])
+    snap=run['snapshot']
+    assert status==202 and run['status']=='queued' and snap['stage_owner']=='distill'
+    assert snap['collection_run']==source and run['batch_id']==row['batch_id']
+    assert service.write(path,{'config':distill_config()},'distill-twice')[1]['run_id']==run['id']
+    album=load_collection(snap['collection'])
+    assert album['manifest_sha256']==receipt['sha256'] and len(album['products'])==handoff['product_count']==6
+    assert links.once() is None and view.detail(source)['distill']['run_id']==run['id']
     calls=[]
     def stop(self,key,task,payload):
-        calls.append((key,task))
-        if key=='seed-observe':
-            return {'product_id':'seed','asset_ids':['seed'],'facts':['fixture seed'],'is_mock':False}
-        if key=='seed-initialize':
-            return {'support_products':['seed'],'validation_status':'unvalidated','is_mock':False,
-                    'missing_dimensions':['product','lighting','detail','outfit'],'missing_layers':['category','task_recipe'],
-                    'rules':[{'id':'layout','instruction':'fixture rule','dimension':'layout','layer':'brand_visual','evidence':['seed']}]}
-        assert (key,task,payload['product']['id'])==('round-1-observe','observe','101')
-        raise NeedsInput('fixture_stop','Stop after selecting the first frozen reference')
-    monkeypatch.setattr('visual_style_agent.collection_refinement.analyze_collection',lambda *args,**kwargs:None)
+        calls.append(task)
+        raise NeedsInput('fixture_stop','Stop at first measured frame')
     monkeypatch.setattr(PiRuntime,'run',stop)
-    service.write(f'/v1/runs/{run_id}/production-start',{},'start-distill',run['version'])
     result=worker.once()
-    assert result['id']==run_id and result['reason']=='fixture_stop'
-    assert calls==[('seed-observe','observe'),('seed-initialize','initialize'),('round-1-observe','observe')]
-    phases=view.detail(source)['phases']
-    assert phases['learn']['state']=='waiting_input' and phases['learn']['reason']=='fixture_stop'
-    assert phases['review']['label']=='未开始'  # 未经最终人工确认，绝不显示已完成
-    assert (navigated,downloads)==visited  # 蒸馏没有重新采集
-    config=service.store.job(run_id)['config']
-    assert config['platform_adapter']=='visual_style_agent.frozen_platform:FrozenPlatform' and config['reference_count']==5
-    assert config['platform_options']['reference_manifest_sha256']==handoff['manifest_sha256']
-    from visual_style_agent.adapters import Tools
-    from visual_style_agent.domain import AgentError
-    from visual_style_agent.frozen_platform import FrozenPlatform
-    frozen=FrozenPlatform(config['platform_options'])
-    assert len(frozen.discover(frozen.collect('seed')))==5  # 品牌级：六款全部参与，不按品类过滤
-    tools=Tools(service.store,run_id,AgentConfig.model_validate(config))
-    assert [tools.collect(p['id'])['category'] for p in frozen.products]==[p['category'] for p in frozen.products]
-    # A changed source receipt is rejected even when the top-level manifest still has its original hash.
-    source_receipt=Path(frozen.products[-1]['asset']).with_suffix('.source.json')
-    source_receipt.write_bytes(source_receipt.read_bytes()+b'\n')
-    with pytest.raises(AgentError,match='Frozen product archive changed'):
-        FrozenPlatform(config['platform_options'])
-    with pytest.raises(AgentError,match='Frozen product archive changed'):
-        frozen.collect(frozen.products[-1]['id'])
+    assert result['id']==run['id'] and result['reason']=='fixture_stop' and calls==['visual_measure']
+    assert view.detail(source)['phases']['learn']['reason']=='fixture_stop'
+    assert (navigated,downloads)==visited
 
 
 def auto_distill_from_collection(monkeypatch,tmp_path,service,worker,links,item,navigated,downloads):
@@ -273,8 +240,14 @@ def auto_distill_from_collection(monkeypatch,tmp_path,service,worker,links,item,
     config_path=tmp_path/'auto-distill.json'
     config_path.write_text(json.dumps(distill_config()))
     monkeypatch.setenv('VSA_AUTO_DISTILL_CONFIG',str(config_path))
-    started=worker.auto_distill()
-    assert started['action']=='started' and started['item']==item
+    # Restore an already handed-off historical v2 batch. Its approved budget and
+    # pause/resume contract still apply until the user starts a fresh attempt.
+    from visual_style_agent.collection_handoff import auto_config, collected_set, distill_request
+    collected=collected_set(service.store,row_for(service.store,item))
+    request=distill_request(collected,auto_config(service.store.root))
+    batch=service.ingress.submit(request,'historical-distill')
+    service.store.put(item,'collection_control','distill',{'auto':True,'batch_id':batch,
+        'source_run_id':source,'product_count':collected['product_count'],'manifest_sha256':collected['sha256']})
     linked=view.job_summary(view.job(source))['distill']
     assert linked['auto'] and linked['run_id'] is None
     assert worker.auto_distill()=={'action':'waiting_validation','item':item}  # 同一时间只有一个蒸馏
@@ -336,15 +309,26 @@ def auto_distill_from_collection(monkeypatch,tmp_path,service,worker,links,item,
     assert service.run(run_id)['status']=='cancelled'
     summary=view.job_summary(view.job(source))
     assert summary['can_redistill'] and summary['token_gate'] is None
+    receipt=service.store.get(source,'reference_sets','complete')
+    previous=service.store.get(item,CONTROL,'distill')
+    saved_history=service.store.get(item,CONTROL,'distill_history',[])
+    service.store.put(source,'reference_sets','complete',receipt | {'sha256':'0'*64})
+    with pytest.raises(ServiceError,match='采集回执'):
+        service.write(redistill,{},'redistill-stale-album')
+    assert service.store.get(item,CONTROL,'distill')==previous
+    assert service.store.get(item,CONTROL,'distill_history',[])==saved_history
+    service.store.put(source,'reference_sets','complete',receipt)
     status,again=service.write(redistill,{},'redistill-1')
-    assert status==202 and again['batch_id']!=first and again['auto']
+    assert status==202 and again['batch_id']!=first and not again['auto']
     history=service.store.get(item,CONTROL,'distill_history')
     assert [(h['batch_id'],h['run_id'],h['status']) for h in history]==[(first,run_id,'cancelled')]
     assert service.write(redistill,{},'redistill-1')==(status,again)  # 幂等：同一次点击不会开第二个
-    assert worker.auto_distill()=={'action':'waiting_validation','item':item}
-    assert links.once()['reason']=='frozen_collection_evidence'
+    assert worker.auto_distill()=={'action':'active','item':item,'run_id':again['run_id']}
+    assert links.once() is None
+    assert service.scheduler.run(again['run_id'])['config']['learning_optimization']['forecast'] is not None
     result=worker.once()
-    assert worker.last_auto['action']=='confirmed_start' and result['id']!=run_id and result['reason']=='fixture_stop'
+    assert result['id']==again['run_id'] and result['id']!=run_id and result['reason']=='fixture_stop'
+    assert result['stage_owner']=='distill' and calls[-1]=='visual_measure'
     summary=view.job_summary(view.job(source))
     assert summary['distill']['run_id']==result['id'] and not summary['can_redistill']
     assert (navigated,downloads)==visited
@@ -746,7 +730,7 @@ def test_collection_chain_state(status,updates,expected):
     assert chain_state({'status':status}|updates)==expected
 
 
-@pytest.mark.parametrize('action,next_state', [('approve','ready_to_generate'),('reject','distill_ended'),('changes','skill_review')])
+@pytest.mark.parametrize('action,next_state', [('approve','skill_review'),('discard','distill_ended'),('second','skill_review')])
 def test_workbench_skill_review_queue_archive_and_decision(tmp_path,monkeypatch,action,next_state):
     from test_queue import submit
     from test_v4_learning import collection,policy
@@ -797,31 +781,21 @@ def test_workbench_skill_review_queue_archive_and_decision(tmp_path,monkeypatch,
         assert invalid.value.status==409
         archive.write_bytes(contents)
         base='/v1/workbench/items/'+item
-        for suffix,body,status in [('effects',{},409),('skill-review',{'action':'changes','hash':review['hash']},400),
-            ('skill-review',{'action':'changes','hash':review['hash'],'feedback':'x','new_references':['other']},400),
-            ('skill-review',{'action':'approve','hash':'stale'},409)]:
-            with pytest.raises(ServiceError) as denied:service.write(base+'/'+suffix,body,'denied-'+canonical(body))
-            assert denied.value.status==status
-        decision={'action':action,'hash':review['hash']}
-        if action=='changes':decision.update(feedback='Clarify layout evidence',refresh_observations=True)
-        first=service.write(base+'/skill-review',decision,'decision-1')
-        assert first==service.write(base+'/skill-review',decision,'decision-2')
-        queued=view.job_summary(view.job(source))
-        assert queued['chain_state']==('skill_revising' if action=='changes' else 'distilling')
-        used=sum(model['tokens'] for model in rendered['usage'])
-        worker.once()
+        frozen=store.records(job,'skill_reviews')[0]
+        assert frozen['snapshot']['actions']==['redistill','discard']
+        body={'action':action,'review_id':frozen['id'],'hash':frozen['hash']}
+        with pytest.raises(ServiceError) as stale:service.write(base+'/skill-review',body | {'hash':'stale'},'stale')
+        assert stale.value.status==409
+        if action=='discard':
+            first=service.write(base+'/skill-review',body,'decision-1')
+            assert first==service.write(base+'/skill-review',body,'decision-2')
+            assert worker.once()['status']=='cancelled'
+        else:
+            with pytest.raises(ServiceError) as invalid:service.write(base+'/skill-review',body,'mock-denied')
+            assert invalid.value.status==400 and worker.once() is None
         public=view.job_summary(view.job(source))
         assert public['chain_state']==next_state
-        assert public['can_generate']==(action=='approve')
-        assert public['can_redistill']==(action=='reject')
-        assert len(store.records(job,'accepted_learning'))==int(action=='approve')
-        if action=='changes':
-            updated=view.reviewed_skill(item)
-            assert updated['review']['id']=='learning-review-2' and updated['review']['hash']!=review['hash']
-            assert sum(model['tokens'] for model in updated['usage'])>used
-            assert store.db.execute('SELECT COUNT(*) FROM runs').fetchone()[0]==2
-        else:
-            assert view.reviewed_skill(item)['review']['decided_at'] is not None
+        assert not public['can_generate'] and not store.records(job,'accepted_learning')
     finally:worker.close();service.close()
 
 

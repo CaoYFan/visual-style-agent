@@ -31,13 +31,16 @@ def test_v2_workbench_pending_start_and_accepted_skill_download(tmp_path):
             start=page.get_by_role('button',name='确认启动');expect(start).to_be_visible(timeout=30000)
             page.screenshot(path=str(tmp_path/'v2-desktop.png'),full_page=True);start.click()
             expect(page.get_by_role('heading',name='Skill 质检摘要')).to_be_visible(timeout=30000)
+            page.get_by_text('查看 Skill 目录', exact=True).click()
+            files=page.get_by_label('目录文件')
+            expect(files).to_have_value('SKILL.md')
+            files.select_option('references/slots.md')
+            expect(page.locator('.skill-text')).to_contain_text('图位清单')
             page.set_viewport_size({'width':390,'height':844});page.screenshot(path=str(tmp_path/'v2-mobile.png'),full_page=True)
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
-            page.get_by_role('button',name='接受学习包',exact=True).click()
-            page.locator('#action-form').get_by_role('button',name='确认提交').click()
-            download=page.get_by_role('button',name='下载 Skill');expect(download).to_be_visible(timeout=30000)
-            with page.expect_download() as pending:download.click()
-            assert pending.value.suggested_filename=='alpha-meigong.skill'
+            page.get_by_role('link',name='打开 Skill 审核页').click()
+            expect(page.get_by_role('button',name='批准',exact=True)).to_be_disabled()
+            expect(page.get_by_role('button',name='作废',exact=True)).to_be_enabled()
             business=browser.new_page(viewport={'width':1440,'height':1000})
             business.on('pageerror',lambda error:errors.append(str(error)))
             writes=[]
@@ -228,24 +231,14 @@ def chain_ui(page,server):
     assert posts[-1]==('tokens',{'add_tokens':300000})
     state.clear();state.update(chain_state='skill_review', skill_review={'id':'review-1','hash':'skill-hash','status':'pending'})
     skill_route='**/v1/workbench/items/*/skill'
-    skill={'review':{'id':'review-1','hash':'skill-hash','status':'pending'},'artifact':{'sha256':'abc'},
+    skill={'review_url':'/skill-review?run=test','review':{'id':'review-1','hash':'skill-hash','status':'pending'},'artifact':{'sha256':'abc'},
            'rules':[],'recipes':[],'templates':[],'usage':[],'risks':[],'processing_log':[]}
     page.route(skill_route,lambda route:route.fulfill(json=skill))
     panel=workflow.get_by_role('region',name='Skill 审核')
     expect(panel.locator('.audit-stat-grid strong')).to_have_text(['0','0','0'],timeout=10000)
-    expect(panel.get_by_role('button',name='返修',exact=True)).to_be_enabled()
+    expect(panel.get_by_role('link',name='打开 Skill 审核页')).to_have_attribute('href','/skill-review?run=test')
     expect(workflow.get_by_role('region',name='生成参考效果图')).to_have_count(0)
-    page.once('dialog',lambda dialog:dialog.dismiss())
-    panel.get_by_role('button',name='拒绝').click()
     assert posts[-1][0]=='tokens'
-    panel.get_by_role('button',name='返修',exact=True).click()
-    expect(panel.get_by_role('button',name='提交返修')).to_be_disabled()
-    panel.get_by_label('返修意见').fill('核对标签字重')
-    panel.get_by_label('重新观察已冻结的图片').check()
-    page.route('**/v1/workbench/items/*/skill-review',write)
-    with page.expect_response(lambda r:r.request.method=='POST' and r.url.endswith('/skill-review')):
-        panel.get_by_role('button',name='提交返修').click()
-    assert posts[-1]==('skill-review',{'action':'changes','hash':'skill-hash','feedback':'核对标签字重','refresh_observations':True})
     skill['review']['status']='approved'
     state.clear();state.update(chain_state='completed',can_generate=True,
         skill_review={'id':'review-1','hash':'skill-hash','status':'approved','sha256':'abc0123456'})
@@ -267,7 +260,7 @@ def chain_ui(page,server):
     expect(workflow.get_by_role('progressbar',name='出图进度')).to_have_attribute('value','2',timeout=10000)
     page.once('dialog',lambda dialog:dialog.dismiss())
     workflow.get_by_role('button',name='取消生成').click()
-    assert posts[-1][0]=='skill-review'
+    assert posts[-1][0]=='tokens'
     page.once('dialog',lambda dialog:dialog.accept())
     with page.expect_response(lambda r:r.request.method=='POST' and r.url.endswith('/effect-cancel')):
         workflow.get_by_role('button',name='取消生成').click()
@@ -324,7 +317,7 @@ def chain_ui(page,server):
     with page.expect_response(lambda r:r.request.method=='POST' and '/v1/workbench/items/' in r.url):
         workflow.get_by_role('button',name='重新蒸馏').click()
     assert posts[-1]==('redistill',{})
-    assert [name for name,_ in posts]==['tokens','skill-review','effect-cancel','final-review','final-review','final-review','redistill']  # 只有用户点击才会提交
+    assert [name for name,_ in posts]==['tokens','effect-cancel','final-review','final-review','final-review','redistill']  # 只有用户点击才会提交
     state.clear()
     page.unroute(runs)
     page.unroute(skill_route)

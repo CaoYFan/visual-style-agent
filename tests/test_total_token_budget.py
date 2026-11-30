@@ -245,3 +245,34 @@ def test_explicit_monetary_increase_keeps_unknown_holds_and_existing_usage(tmp_p
             assert changed['ceiling']==(nano('30') if changed['kind']=='amount' else original['ceiling'])
         assert agent.store.job(job)['config']['model_budget']['prices']==budget.model_dump()['prices']
     finally:agent.close()
+
+
+def test_pilot_token_grant_preserves_money_receipts_and_other_jobs(tmp_path):
+    from visual_style_agent.model_audit import budget_version
+    money_cap={'input_tokens':5,'output_tokens':5,'amount':'0.015'}
+    budget=policy(run=money_cap,per_request_input_tokens=6000)
+    agent=Agent(tmp_path/"pilot",PROJECT)
+    sibling=Agent(tmp_path/"other",PROJECT)
+    try:
+        config=AgentConfig(total_token_limit=10,model_budget=budget)
+        job=agent.create(config)
+        other=sibling.create(config)
+        other_ledger=ModelLedger(sibling.store)
+        store=agent.store
+        ledger=ModelLedger(store)
+        old_version=budget_version(store,job)
+        store.put(job,'pilot_token_grant','current',{'binding':{'manifest_sha256':'test-manifest'},'output_limits':{'mock-style-v1':4000}})
+        assert budget_version(store,job)!=old_version
+        assert ledger.total_tokens(job)['ceiling'] is None
+        assert other_ledger.total_tokens(other)['ceiling']==10
+        with pytest.raises(NeedsInput):
+            other_ledger.reserve(other,'blocked','stage','mock-style-v1',10,4000,budget,Limits())
+        ledger.reserve(job,'first','stage','mock-style-v1',10,4000,budget,Limits())
+        ledger.settle(job,'first',usage(5000,completion_tokens=3000))
+        assert ledger.total_tokens(job)['used']==8000
+        with pytest.raises(NeedsInput,match='amount'):
+            ledger.reserve(job,'blocked','next','mock-style-v1',10,4000,budget,Limits())
+        assert ledger.total_tokens(job)['reserved']==0
+    finally:
+        agent.close()
+        sibling.close()

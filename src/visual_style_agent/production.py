@@ -67,7 +67,7 @@ def production_preflight(config: AgentConfig,environ=None):
         if any(k.casefold() in {'token','api_key','authorization','secret','sk','business_sk','api_token','password','cookies','cookie'} for k in values):
             missing.append('credentials_must_use_environment')
     return {'ready':not missing,'execution':config.execution,'missing':sorted(set(missing)),
-            'require_learning_review':not v2 or config.learning_only,'target_required':generation,'live_services_verified':False,
+            'require_learning_review':True,'target_required':generation,'live_services_verified':False,
             'network_calls':0,'notes':['Offline preflight only. No token values are returned.','Provider quota and actual prices require confirmation; local estimates do not guarantee the provider bill.']}
 
 
@@ -89,7 +89,7 @@ def production_request(url,config,*,brief='',target=None,product_info=None):
         elif config.reference_count not in (5,6):raise AgentError('v2 requires six or seven products including the seed')
         effective=config.model_dump()
         if 'total_token_limit' not in config.model_fields_set:effective['total_token_limit']=2_000_000
-        effective.update(learning_only=not target,require_learning_review=not target,controlled_production=False)
+        effective.update(learning_only=not target,require_learning_review=True,controlled_production=False)
         if registry.for_adapter(config.platform_adapter) and not config.platform_options.get('capture_manifest'):
             effective['collect_full_reference_set']=True
             effective['learning_images']=True

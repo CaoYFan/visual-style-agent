@@ -116,7 +116,7 @@ def render_batch(store,run,tools,model):
         base = {'position':n,'version':sha}
         try:
             slot = json.loads(resource(root,entry['rule'],hashes).read_bytes())
-            check_slot(slot,entry,categories['covered'])
+            layout=check_slot(slot,entry,categories['covered'],historical=True)
             references = []
             if not snap['switches'].get(str(n),slot['pure_rules']):
                 ref = resource(root,slot['reference'],hashes)
@@ -125,12 +125,11 @@ def render_batch(store,run,tools,model):
             outcomes[n] = base | {'state':'pending_distill','reason':str(exc)}
             missing.append(n)
             continue
-        layout = slot['layout']
         # The provider sees only photographic directions. Overlay geometry stays in the local compositor.
-        photo = {k:layout[k] for k in ('subject','crop','whitespace','people','light_direction','light_quality','background','background_color')}
+        photo = {k:layout[k] for k in ('subject','crop','whitespace','people','light_direction','light_quality','background','background_kind','light_kind','background_note','light_note','background_color') if k in layout}
         prompt = '按目标商品原图保留商品结构与颜色，仅生成摄影底图，不绘制文字、Logo、色块或卖点卡。'+canonical(
             {'category':snap['category'],'purpose':slot['purpose'],'layout':photo,
-             'adaptation':categories['covered'].get(snap['category'],categories['inference_method'])})
+             'adaptation':categories['covered'].get(snap['category']) or categories['inferred'].get(snap['category']) or categories.get('inference_method','缺少该类目的适用规则，须人工核对')})
         width,height = tools.config.width,tools.config.height
         try:
             layers = fill_layers(layout,snap | {'target_sha256':target['sha256']},analysis,target=target)
@@ -178,6 +177,16 @@ def queue_repair(store,run,receipt):
     new = {k:parent[k] for k in ('collection_run','collection')}
     repair_key = digest([latest['version'],sorted(req['slots'])])
     if not store.get(snap['collection_run'], 'pipeline_repairs',repair_key):
+        active=store.db.execute("""SELECT 1 FROM runs WHERE json_extract(snapshot,'$.collection_run')=?
+            AND json_extract(snapshot,'$.stage_owner') IN ('distill','acceptance') AND status IN ('queued','running','waiting_input')""",(snap['collection_run'],)).fetchone()
+        if active:return
+        history=store.get(snap['collection_run'],'skill_lineage',snap['collection_run'],[])
+        plan=[{'target':f'slots/slot-{n:02}.json','source':['generation'],'instruction':'补足出图缺位','quotes':[]} for n in sorted(set(req['slots']))]
+        from .skill_revision import scope_for
+        scope=scope_for(plan)
+        round_no=max((r['round'] for r in history),default=0)+1
+        receipt=freeze_file(store.root/'jobs'/snap['collection_run']/'pipeline'/f'round-{round_no}'/'plan.json',req | {'plan':plan,'scope':scope})
+        new.update(scope_plan=scope,mode='second',parent_sha256=latest['version'],round=round_no)
         child = enqueue(store,run,'distill',config,new | {'revision':version['revision']+1,'attempt':0,
                         'previous':parent['distilled'],'feedback':receipt})
         set_record(store,snap['collection_run'],'pipeline_repairs',repair_key,child)

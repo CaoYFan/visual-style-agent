@@ -90,7 +90,8 @@ class Handler(BaseHTTPRequestHandler):
     def _auth(self,path,write):
         self._origin()
         auth=self.headers.get("Authorization","")
-        if hmac.compare_digest(auth.encode(),("Bearer "+self.server.token).encode()):return False
+        review_write=write and path.startswith('/v1/workbench/items/') and path.endswith(('/skill-review','/skill-wait'))
+        if not review_write and hmac.compare_digest(auth.encode(),("Bearer "+self.server.token).encode()):return False
         parts=path.strip('/').split('/')
         workbench = parts[:2] == ['v1','workbench']
         skill_generation = workbench and len(parts)==6 and parts[2]=='skills' and parts[5]=='generation'
@@ -99,7 +100,7 @@ class Handler(BaseHTTPRequestHandler):
         account_action=workbench and len(parts)==4 and parts[2]=="platform-accounts" and parts[3] in {"add","login","confirm"}
         repair_action=workbench and len(parts)==5 and parts[2]=='platform-repairs' and parts[4] in {'approve','reject','recollect'}
         allowed = (repair_action or account_action or pipeline_action or skill_generation or effect_action or path=='/v1/workbench/collections' or workbench and len(parts)==5 and parts[2]=='items'
-            and parts[4] in {'verify','retry','recheck','tokens','effects','effect-cancel','effect-assets','final-review','redistill','skill-review','model-switch'} or workbench and len(parts)==4 and parts[2]=='items' and self.command=='DELETE') if write else (workbench or len(parts)==5 and parts[:2]==['v1','runs'] and parts[3]=='artifacts')
+            and parts[4] in {'verify','retry','recheck','tokens','effects','effect-cancel','effect-assets','final-review','start-distill','redistill','skill-review','skill-wait','model-switch'} or workbench and len(parts)==4 and parts[2]=='items' and self.command=='DELETE') if write else (workbench or len(parts)==5 and parts[:2]==['v1','runs'] and parts[3]=='artifacts')
         if allowed and self._same_origin_browser():
             try:cookie=SimpleCookie(self.headers.get('Cookie','')).get('vsa_workbench')
             except CookieError:cookie=None
@@ -147,9 +148,17 @@ class Handler(BaseHTTPRequestHandler):
                 import os
                 ready=Path(os.environ.get('VSA_AUTO_DISTILL_CONFIG') or service.store.root/AUTO_CONFIG).is_file()
                 return 200,view.overview(collection_focus=collection_focus) | {'pipeline':overview(service.store,self.workbench_request),'pipeline_configured':ready}
+            if len(parts)==5 and parts[2]=='items' and parts[4]=='skill-review':
+                from .skill_review_page import find_review,next_review,presentation
+                row=find_review(service.store,parts[3],query.get('review',[None])[0])
+                if 'progress' in query:return 200,next_review(service.store,row)
+                return 200,presentation(service.store,row)
             if parts[2:3]==['pipeline'] and (len(parts)==5 and parts[4]=='download' or len(parts)==6 and parts[4]=='images'):
                 from .pipeline_workbench import download
                 path=download(service.store,parts[3],parts[5] if len(parts)==6 else None)
+                if len(parts)==5 and 'file' in query:
+                    from .skill_directory import preview
+                    return 200,preview(path,query['file'][0])
                 binary=path.read_bytes()
                 self._headers(200,'image/png' if len(parts)==6 else 'application/zip',len(binary))
                 self.wfile.write(binary)
@@ -193,13 +202,17 @@ class Handler(BaseHTTPRequestHandler):
                 from .workbench_skill_generation import checked_sample
                 data=checked_sample(service.store.root,parts[3],parts[4]).read_bytes()
                 self._headers(200,'image/png',len(data));self.wfile.write(data);return None
-            if len(parts)==5 and parts[2]=="skills":return 200,view.skill_text(parts[3],parts[4])
+            if len(parts)==5 and parts[2]=="skills":return 200,view.skill_text(parts[3],parts[4],query.get("file",["SKILL.md"])[0])
             if len(parts)==5 and parts[2]=="captures":
                 data=view.capture_image(parts[3],parts[4]).read_bytes()
                 self._headers(200,"image/png",len(data));self.wfile.write(data);return None
             if len(parts)==4 and parts[2]=='history':
-                file=view.history.file(parts[3]);data=file.read_bytes()
-                kind={'.png':'image/png','.jpg':'image/jpeg','.skill':'application/zip'}[file.suffix]
+                file=view.history.file(parts[3])
+                if parts[3].endswith('.zip'):
+                    from .skill_directory import directory_zip
+                    data=directory_zip(file)
+                else:data=file.read_bytes()
+                kind={'.png':'image/png','.jpg':'image/jpeg','.skill':'application/zip','.zip':'application/zip'}[file.suffix]
                 self._headers(200,kind,len(data));self.wfile.write(data);return None
         if path=="/v1/health":return 200,{"status":"ok","production_worker":"running" if self.server.production_thread and self.server.production_thread.is_alive() else "independent","link_worker":"running"}
         if path=='/v1/production-capabilities':
@@ -264,7 +277,14 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts)==4 and parts[1]=="runs" and parts[3]=="events":
             return 200,service.events(int(query.get("after",[0])[0]),int(query.get("limit",[100])[0]),parts[2])
         if len(parts)==5 and parts[1]=="runs" and parts[3]=="artifacts":
-            file=service.artifact(parts[2],parts[4]);data=file.read_bytes()
+            file=service.artifact(parts[2],parts[4],review_preview='file' in query)
+            if 'file' in query and file.suffix in {'.skill','.zip'}:
+                from .skill_directory import preview
+                return 200,preview(file,query['file'][0])
+            if query.get('layout')==['directory'] and file.suffix in {'.skill','.zip'}:
+                from .skill_directory import directory_zip
+                data=directory_zip(file)
+            else:data=file.read_bytes()
             kind='application/zip' if file.suffix in {'.skill','.zip'} else 'image/jpeg' if file.suffix in {'.jpg','.jpeg'} else 'image/png'
             self._headers(200,kind,len(data));self.wfile.write(data);return None
         if len(parts)==3 and parts[1]=="assets":
@@ -281,14 +301,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             url=urlsplit(self.path);path=unquote(url.path)
             static={'/':'business.html','/operator':'index.html',
-                    '/ui/business.js':'business.js','/ui/business.css':'business.css',
-                    '/ui/app.js':'app.js','/ui/style.css':'style.css'}
+                    '/ui/skill-directory.js':'skill-directory.js','/ui/business.js':'business.js','/ui/business.css':'business.css',
+                    '/skill-review':'skill-review.html','/ui/skill-review.js':'skill-review.js','/ui/skill-review.css':'skill-review.css','/ui/app.js':'app.js','/ui/style.css':'style.css'}
             if not write and path in static:
                 self._origin()
                 data=(Path(__file__).parent/'workbench'/static[path]).read_bytes()
                 mime='text/html' if not path.startswith('/ui/') else 'text/javascript' if path.endswith('.js') else 'text/css'
                 self._headers(200,mime+'; charset=utf-8',len(data),{
-                    'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+                    'Content-Security-Policy':"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
                     'Referrer-Policy':'no-referrer'})
                 self.wfile.write(data);return
             if self.command=='POST' and path=='/v1/workbench/session':

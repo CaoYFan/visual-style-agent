@@ -2,7 +2,7 @@
 <meta name="referrer" content="no-referrer"><title>唯品会采集审核</title>
 <style>__REVIEW_STYLE__
 fieldset{margin:1.2rem 0;padding:1rem;border:1px solid var(--line);background:var(--surface);border-radius:12px;min-width:0}
-legend,b,summary{font-weight:650}summary{cursor:pointer}figure{margin:0}figure img{width:100%;height:115px;object-fit:contain;background:var(--bg)}.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(115px,1fr));gap:12px;margin:12px 0}label,select,textarea{display:block}textarea{width:min(100%,42rem);min-height:56px}code{overflow-wrap:anywhere}figcaption{font-size:14px}button{margin-top:1rem}label{margin-top:.5rem}
+[hidden]{display:none!important}legend,b,summary{font-weight:650}summary{cursor:pointer}figure{margin:0}figure img{width:100%;height:115px;object-fit:contain;background:var(--bg)}.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(115px,1fr));gap:12px;margin:12px 0}label,select,textarea{display:block}textarea{width:min(100%,42rem);min-height:56px}code{overflow-wrap:anywhere}figcaption{font-size:14px}button{margin-top:1rem}label{margin-top:.5rem}
 </style></head><body><main><header><h1>唯品会采集审核</h1><p id="intro"></p></header>
 <form id="audit"><div id="items"></div><label for="reviewer">审核人姓名</label><input id="reviewer" required autocomplete="name">
 <button type="submit">导出审核决定</button><p id="status" role="status"></p></form></main>
@@ -11,12 +11,21 @@ legend,b,summary{font-weight:650}summary{cursor:pointer}figure{margin:0}figure i
 const data=JSON.parse(document.getElementById('payload').textContent);
 const labels={survey:'页面样本',captures:'档期采集',skill:'蒸馏 Skill',main:'主图',sku:'规格图',detail:'详情图',video_cover:'已排除的视频封面',notice:'公告图'};
 const el=(tag,text)=>{const node=document.createElement(tag);if(text!==undefined)node.textContent=text;return node};
-document.querySelector('#intro').textContent=data.job?'下载并核对本次蒸馏的 Skill，再填写决定。':'按页面顺序核对种子颜色的主图、其他颜色的规格图和详情图。发现错误请注明图位。';
+document.querySelector('#intro').textContent=data.job?'打开 SKILL.md 和 references/ 核对本次蒸馏内容。':'按页面顺序核对种子颜色的主图、其他颜色的规格图和详情图。发现错误请注明图位。';
 const controls=[];
 for(const item of data.items){
   let category;
   const box=el('fieldset');box.append(el('legend',labels[item.section]+' · '+item.id));
-  if(item.skill){const a=el('a','打开本次 Skill 文件');a.href=item.skill;box.append(a,el('p','SHA-256 '+item.skill_sha256));}
+  if(item.skill){
+    for(const [label,url] of [['打开 Skill 目录',item.skill],['SKILL.md',item.entry],['references/',item.references]]){
+      const link=el('a',label);link.href=url;link.target='_blank';link.rel='noopener';box.append(link,'　');
+    }
+    box.append(el('p','目录对应归档 SHA-256 '+item.skill_sha256));
+    if(item.decision){
+      box.append(el('p','已提交 · '+({approve:'通过',reject:'拒绝',changes:'返修'}[item.decision.action])),el('p',item.decision.feedback));
+      document.querySelector('#items').append(box);continue;
+    }
+  }
   for(const product of item.products){
     const group=el('details');group.open=item.products.length===1;
     group.append(el('summary',[product.product_id,product.brand,product.category].filter(Boolean).join(' · ')));
@@ -55,6 +64,7 @@ for(const item of data.items){
   const reason=el('textarea');reason.maxLength=2000;const explanation=el('label','原因或图位说明');explanation.append(reason);box.append(explanation);
   state.onchange=()=>reason.required=state.value==='no';controls.push({item,state,reason,category});document.querySelector('#items').append(box);
 }
+if(!controls.length){for(const node of document.querySelectorAll('label[for=reviewer],#reviewer,button[type=submit]'))node.hidden=true;}
 document.querySelector('#audit').onsubmit=event=>{
   event.preventDefault();const reviewer=document.querySelector('#reviewer').value.trim();
   if(reviewer!=='caoyifan'){document.querySelector('#status').textContent='请由指定审核人 caoyifan 填写。';return;}

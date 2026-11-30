@@ -14,7 +14,7 @@ from .storage import atomic_write, canonical,digest, file_hash, write_json
 VERSION = 1
 
 
-def freeze_collection(product):
+def freeze_collection(product, *, replay=None):
     """File deduplication never removes a page occurrence. Legacy gaps stay explicit."""
     primary=Path(product['asset']).resolve()
     source=primary.with_suffix('.source.json')
@@ -44,6 +44,11 @@ def freeze_collection(product):
     inputs=[{'path':str(source),'sha256':file_hash(source)}]
     issues=[];occurrences=data.get('media_occurrences')
     basis='recorded_occurrences'
+    if replay is not None:
+        if occurrences is not None:raise AgentError('Recorded collection order already exists')
+        occurrences=replay['occurrences']
+        inputs.append(replay['receipt'])
+        basis='replayed_dom'
     if occurrences is None:
         capture=primary.with_suffix('.capture.json')
         if capture.is_file():
@@ -215,6 +220,9 @@ def conservative_sharing(value,payload=None):
         if frame['detail_scope']=='shared_explicit':
             frame['uncertain'].append('共用候选，尚未独立核对：'+frame['evidence'])
             frame['detail_scope']='unknown';frame['shared_colors']=[]
+        elif frame['shared_colors']:
+            frame['uncertain'].append('图位未确认跨颜色共用，未采纳的共用颜色：'+'、'.join(frame['shared_colors']))
+            frame['shared_colors']=[]
     return result
 
 
@@ -380,6 +388,18 @@ def conservative_structure(value,design):
             'evidence_asset_ids':[f['asset_id'] for f in design['frames'] if color in f['colors']],
             'reason':'颜色及证据由实际色卡和逐图匹配计算；主图出现色为主视觉色'} for color in design['color_appearances']]
         result['variant_groups']=design['palette']['variants']
+    elif result['variant_groups']:
+        observed=set(design['color_appearances'])
+        cards={f['asset_id']:set(f['colors']) for f in design['frames'] if f.get('is_color_card')}
+        for group in result['variant_groups']:
+            refs=group['color_card_asset_ids']
+            name=group['color']
+            extras=[alias for alias in group['aliases'] if alias not in observed]
+            if (extras and [a for a in group['aliases'] if a in observed]==[name] and refs
+                    and all(name in cards.get(ref,()) for ref in refs)):
+                result['uncertain'].append('色卡已确认'+name+'，其余别名待核对：'+'、'.join(extras))
+                group['aliases']=[name]
+                group['reason']='引用的已观察色卡包含'+name
     # This node can infer layout reuse, not prove cross-color product facts.
     # Retain its original claims in the paid receipt, not as accepted assertions.
     modules=[];sequence={r['occurrence_id']:r for r in design['sequence']}

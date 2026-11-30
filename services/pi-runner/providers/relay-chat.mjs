@@ -19,8 +19,9 @@ function content(parts) {
 }
 
 export function requestBody(model,context,settings={}) {
-  if(Object.keys(settings).some(k=>!['base_url','max_tokens','stream','timeout_ms','reasoning_effort','thinking','response_format'].includes(k)))throw failure('relay_unknown_options');
+  if(Object.keys(settings).some(k=>!['base_url','max_tokens','stream','timeout_ms','reasoning_effort','thinking','response_format','temperature'].includes(k)))throw failure('relay_unknown_options');
   const glm=model==='glm-5.3';
+  if(settings.temperature!==undefined&&(!glm||!Number.isFinite(settings.temperature)||settings.temperature<0||settings.temperature>0.2))throw failure('relay_invalid_temperature');
   if(settings.reasoning_effort!==undefined) {
     if(!glm||!['low','high','max'].includes(settings.reasoning_effort))throw failure('relay_invalid_reasoning');
   }
@@ -50,7 +51,7 @@ export function requestBody(model,context,settings={}) {
     } else throw failure('relay_invalid_context_role');
   }
   const body={model,messages,max_tokens:settings.max_tokens??4096,stream:settings.stream??false};
-  for(const key of ['reasoning_effort','thinking','response_format'])if(settings[key]!==undefined)body[key]=structuredClone(settings[key]);
+  for(const key of ['reasoning_effort','thinking','response_format','temperature'])if(settings[key]!==undefined)body[key]=structuredClone(settings[key]);
   if(!integer(body.max_tokens,1,model==='qwen3.5-omni-plus'?65536:128000)||typeof body.stream!=='boolean')throw failure('relay_invalid_options');
   if(body.stream)body.stream_options={include_usage:true};
   if(context.tools?.length) {

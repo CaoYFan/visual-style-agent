@@ -13,7 +13,8 @@ from .storage import file_hash
 def overview(store,real_only):
     rows = store.db.execute("""SELECT r.id,r.status,r.reason,r.snapshot,r.config,b.name
         FROM runs r JOIN brand_tasks t ON t.id=r.task_id JOIN brands b ON b.id=t.brand_id
-        WHERE (json_extract(r.snapshot,'$.stage_owner') IS NOT NULL OR json_extract(r.config,'$.platform_options.visual_pipeline')=1)
+        WHERE (json_extract(r.snapshot,'$.stage_owner') IS NOT NULL OR json_extract(r.config,'$.platform_options.visual_pipeline')=1
+               OR EXISTS(SELECT 1 FROM records s WHERE s.job=r.id AND s.kind='visual_pipeline' AND s.key='result'))
         ORDER BY r.created_at,r.id""")
     result = []
     for row in rows:
@@ -28,6 +29,8 @@ def overview(store,real_only):
             'tokens':ModelLedger(store).total_tokens(ident)['used']}
         waiting = store.get(ident,'waiting','current',{})
         if waiting.get('reason')==public['reason']:public['reason']=waiting.get('message',public['reason'])
+        if rec.get('review_id') or store.records(ident,'skill_reviews') or store.get(ident,'visual_manual_fields','current') or (owner in ('acceptance','distill') and row['status'] in ('waiting_input','failed')):
+            public['review_url']='/skill-review?run='+rec.get('review_job',ident)
         if rec.get('report') and not rec.get('package'):
             failure=read_receipt(rec['report'])
             public['failed_checks']=[{'name':layer['name'],'reason':layer['reason']} for layer in failure['layers'] if not layer['passed']]

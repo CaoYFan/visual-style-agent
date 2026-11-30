@@ -10,7 +10,10 @@ V4 方案与进度：[技术方案](docs/design-v4.md)、[实施清单](docs/imp
 
 新增完整制作入口：`./agent production LINK --config CONFIG`，先审核学习包，再补自己的目标图并生成、审核图片；`./agent delivery RUN --export` 导出带图片、规则/证据及审核回执的结果包。离线示例见 [production-offline](config/production-offline.example.json)，真实配置草稿保持未授权；[操作顺序与费用边界](docs/model-learning-v4.md)。
 
-技术方案 v2 在配置中显式启用 `production_workflow_version: 2`。`production` 先让 worker 校验链接，预检通过后在工作台确认启动，也可运行 `./agent production-start RUN`。只给链接会在 Skill 质检后提供 `.skill` 包。使用 `--target FILE --product-info INFO.json` 则进入套图流程，资料 JSON 包含 `category`、`colors`、`sizes`。P7 报告先生成，人工可挑选图位返修，最终通过后交付标注版和干净文件名版。详见 [v2 实施记录](docs/implementation-v4.md#技术方案-v2-增量实施)。
+技术方案 v2 在配置中显式启用 `production_workflow_version: 2`。`production` 先让 worker 校验链接，预检通过后在工作台确认启动，也可运行 `./agent production-start RUN`。只给链接会在 Skill 质检后交付品牌 Skill 目录，可直接打开 `SKILL.md` 和 `references/`。用 `./agent skill-directory JOB` 可查本地目录，历史任务也可用此命令从原归档恢复目录。工作台支持逐文件预览，下载 ZIP 后解压即可得到同一目录结构。使用 `--target FILE --product-info INFO.json` 则进入套图流程，资料 JSON 包含 `category`、`colors`、`sizes`。P7 报告先生成，人工可挑选图位返修，最终通过后交付标注版和干净文件名版。详见 [v2 实施记录](docs/implementation-v4.md#技术方案-v2-增量实施)。
+
+视觉蒸馏和引擎店铺 Skill 共用人工审核页。验收结束后，在工作台打开「Skill 审核」，或运行 `./agent skill-review --run RUN --export` 打开输出的本地 HTML。可选择批准、二次蒸馏、重新蒸馏或作废。本地导出时须填写审核人姓名并勾选本人确认，再由审核人在交互终端运行 `./agent skill-review --import decision.json`，核对动作与意见后输入 `yes`。旧格式决定不能导入。批准后才更新发布版本。已有候选可用 `./agent skill-review --adopt 蒸馏回执或候选目录` 纳入审核，历史 Skill 可用 `./agent skill-recheck Skill目录` 只读复查。复用旧测量时，可用 `./agent skill-recheck Skill目录 --measurement-map 数据目录/measurement-mappings` 导出绑定候选哈希的逐图归并表。人工核对 values、补齐未归并项并将 confirmed 改为 true 后，蒸馏读取该表。封存件保留原测量。
+
 
 工作台从已完成采集启动蒸馏时，会校验冻结集合和其中的新版商品归档，按采集顺序学习同店同品牌商品，允许跨品类。GLM 文本阶段按已配置的 `model_budget.per_request_output_tokens` 预留输出额度，首次请求沿用阶段 `max_tokens`。供应商回执确认截断且还有重试额度时，下一次流式请求才使用已配置的单次上限。
 
@@ -219,7 +222,7 @@ API 为 `POST /v1/runs/{id}/refine-learning`，沿用认证、幂等及队列。
 复用固定 V4 包，跳过学习，建立新的执行与审核：
 
 ```sh
-./agent execute --job-id reuse --skill /绝对路径/visual-style.skill --hash ARCHIVE_SHA256 --target /绝对路径/新商品.png
+./agent execute --job-id reuse --skill /绝对路径/visual-style.zip --hash ARCHIVE_SHA256 --target /绝对路径/新商品.png
 ```
 
 缺目标图时仍等待输入；概念模式使用 `--mode concept_design --brief '设计简报'`。复用任务显示本次 rounds=0，审核中的 effective_reference_count 来自归档证据，learning_source=archive；不伪造本次学习调用。

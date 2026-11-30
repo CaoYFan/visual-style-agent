@@ -138,6 +138,10 @@ class Agent:
             if not skill_hash:
                 raise AgentError("Reusing a skill requires its fixed SHA-256")
             artifact={"archive":str(Path(skill_archive).resolve()),"sha256":skill_hash}
+            owners=self.store.db.execute("SELECT job FROM records WHERE kind='skill_artifacts' AND key=?",(skill_hash,)).fetchall()
+            if owners and any(self.store.records(row['job'],'skill_reviews') for row in owners):
+                if not any(self.store.get(row['job'],'accepted_learning',skill_hash) for row in owners):
+                    raise AgentError('该 Skill 尚未通过人工审核')
             loaded=load_skill(artifact)
             if loaded["is_mock"]!=(config.execution=="mock"):
                 raise AgentError("Reused skill provenance does not match execution mode")
@@ -152,14 +156,19 @@ class Agent:
         with (run_lock(self.root,job_id) if managed else single_task_lock(self.root,reentrant=False)):
             request={"seed":seed,"mode":mode,"target":None,"brief":brief,"workflow_version":4}
             if request_extra:request.update(request_extra)
+            if config.production_workflow_version==2:
+                from .codex_skill import STORE_SKILL_RENDERER_VERSION
+                request['store_skill_renderer_version']=STORE_SKILL_RENDERER_VERSION
             if config.production_workflow_version==2 and config.collect_full_reference_set and registry.for_adapter(config.platform_adapter):
                 request['shared_collection_session']=True
             from .model_budget import ModelLedger
             ModelLedger(self.store).validate_parent(request.get('budget_parent'),config)
             if artifact:
-                destination=self.root/"jobs"/job_id/"skills"/artifact["sha256"]/"visual-style.skill"
+                destination=self.root/"jobs"/job_id/"skills"/artifact["sha256"]/"visual-style.zip"
                 atomic_write(destination,Path(artifact["archive"]).read_bytes())
-                request["skill_artifact"]=artifact | {"archive":str(destination)}
+                from .skill_directory import local_directory
+                copied=artifact | {"archive":str(destination)}
+                request["skill_artifact"]=copied | local_directory(copied)
             self.store.create(job_id,config.model_dump(),request)
             if config.controlled_production:
                 from .model_budget import ModelLedger
@@ -201,6 +210,20 @@ class Agent:
         self.pi=pi
 
         def model(key, task, payload):
+            reuse=self.store.get(job,'learning_observation_reuse','current') if task=='observe' else None
+            if reuse:
+                from .learning_refinement import effective_observations
+                product=payload['product']
+                loaded=load_skill(reuse['artifact'])
+                original=next((r for r in loaded['reference_index'] if r['id']==product['id']),{})
+                if original.get('sha256')!=product['sha256']:raise AgentError('复用观察与当前原图不一致')
+                obs=next(r for r in effective_observations(loaded['learning_evidence']) if r['product_id']==product['id'])
+                if digest(obs)!=reuse['observations'][product['id']]:raise AgentError('观察回执哈希不匹配')
+                if config.learning_images:
+                    from .learning_inputs import prepare_inputs
+                    selected,_=prepare_inputs(self.store,job,product)
+                    if selected!=loaded['learning_evidence']['visual_inputs'][product['id']]:raise AgentError('复用观察的选图已变化')
+                return obs
             return pi.run(key,task,payload)
 
         def in_reference_scope(product,origin):
@@ -374,9 +397,24 @@ class Agent:
                 raise InjectedCrash(f"Injected crash after committed round {index}")
             return s | {"products":products,"style":style,"round":index}
 
+        store_rules = self.store.job(job)['request'].get('store_skill_renderer_version') == 2
+        store_contract = {'store_rule_contract': {
+            'version': 2, 'instruction': '每条规则给出 topic，适用图位填 slot_role，子风格或品类限制填 condition。相同条件使用同一名称。'
+            '数字区间用同一单位写进 params 和正文（如 primary_font_ratio 与 0.04–0.08）。每个维度提炼 3–5 条有证据的规则。'
+            '来源编号、货号、标题和具体配色组合不得写入规则；按目标 SKU 事实保留商品。光影只描述可见成片效果。'
+        }} if store_rules else {}
+
+        def prepare_store(style, products, revision):
+            from .store_skill_quality import prepare_style
+            return prepare_style(self.store,job,style,products,model,revision,
+                                 config.store_skill_autofix_rounds,config.learning_optimization)
+
         def synthesize(s):
-            style=model("style-synthesize","synthesize",{"style":s["style"]})
-            return s | {"style":validate_style(style,s["products"])}
+            style=model("style-synthesize","synthesize",{"style":s["style"], **store_contract})
+            style=validate_style(style,s["products"])
+            if store_rules:
+                style,_=prepare_store(style,s['products'],s['skill_revision'])
+            return s | {"style":style}
 
         def package(s):
             rev=s["skill_revision"]
@@ -435,15 +473,48 @@ class Agent:
             if not isinstance(decision,dict) or decision.get('_learning_review')!=row['id']:
                 raise NeedsInput('learning_review','Use the learning decision endpoint with the current review hash')
             decision={k:v for k,v in decision.items() if k!='_learning_review'}
-            commit_decision(self.store,job,row,decision)
-            if decision['action']=='approve' and row['snapshot'].get('store_skill'):
-                from .codex_skill import accept_store_skill
-                accept_store_skill(self.store,job,row['snapshot']['store_skill'])
-            exhausted=config.production_workflow_version==2 and decision['action']=='changes' and s['skill_revision']>config.max_redo_rounds
-            return s | {'learning_decision':decision,'learning_review_id':row['id'],'redo_limit_reached':exhausted}
+            governed=decision['action']=='changes' and self.store.get(job,'learning_release_requests',str(s['skill_revision']+1))
+            if governed:
+                if self.store.get(job,'learning_release_commands',row['id'])!=decision:
+                    raise AgentError('请在 Skill 审核页提交决定')
+            else:commit_decision(self.store,job,row,decision)
+            return s | {'learning_decision':decision,'learning_review_id':row['id'],'redo_limit_reached':False}
 
         def learning_changes(s):
             revision=s['skill_revision']+1;feedback=s['learning_decision']['feedback']
+            request=self.store.get(job,'learning_release_requests',str(revision))
+            release_plan=self.store.get(job,'learning_release_plan',str(revision))
+            if request and not release_plan:
+                from .skill_revision import resolve_plan
+                from .pipeline_collection import freeze_file
+                from .review_forecast import finish_learning_work,save_learning_work
+                from .pipeline_workers import set_record
+                from .pipeline_collection import read_receipt
+                from .learning_review import commit_decision
+                ident=request.get('review_id',job+'-'+s['learning_review_id'])
+                request=request | {'review_id':ident}
+                frozen_request=read_receipt(request['receipt']) if request.get('receipt') else request
+                allowed=frozen_request['allowed']
+                opinion=bool(frozen_request['opinion'].strip())
+                save_learning_work(self.store,job,config,request,allowed if opinion else
+                                   [i['target'] for i in frozen_request['self_items']],2 if opinion else 0,'before_plan')
+                outcome=resolve_plan(model,frozen_request | {'review_id':ident},allowed)
+                targets=[p['target'] for p in outcome['plan']]
+                save_learning_work(self.store,job,config,request,targets,outcome['planner_calls'],'planned')
+                directory=tools.directory/'pipeline'/f"round-{request['round']}"
+                if outcome['state']=='plan_unresolved':
+                    freeze_file(directory/ident/'unresolved.json',outcome)
+                    with self.store.transaction():
+                        set_record(self.store,job,'learning_plan_unresolved','pending',{'review_id':ident,'state':outcome['state'],'reason':outcome['reason']})
+                        finish_learning_work(self.store,job)
+                    return s | {'plan_unresolved':True,'active_refinement_request':None}
+                release_plan={k:request[k] for k in ('parent_sha256','feedback_sha256','review_id')}
+                release_plan.update(outcome,targets=targets)
+                freeze_file(directory/'plan.json',release_plan)
+                native=self.store.get(job,'learning_reviews',s['learning_review_id'])
+                if native['status']=='pending':commit_decision(self.store,job,native,s['learning_decision'])
+                self.store.put(job,'learning_release_plan',str(revision),release_plan)
+            if release_plan:feedback='\n'.join(p['target']+' '+p['instruction'] for p in release_plan['plan'])
             evidence=s.get('source_evidence') or {'seed':self.store.get(job,'seed_learning','seed'),'rounds':self.store.rounds(job)}
             from .learning_refinement import effective_observations,revision_evidence,apply_delta
             evidence=revision_evidence(self.store,job,evidence,revision)
@@ -464,7 +535,7 @@ class Agent:
             if set(additions)&{p['id'] for p in products}:raise AgentError('Refinement repeats an already learned reference')
             if len(products)+len(additions)>config.max_learning_products:raise NeedsInput('needs_evidence','Additional references exceed the frozen learning-product limit')
             from .learning_forecast import extend_revision_work
-            extend_revision_work(self.store,job,config,revision,
+            if not release_plan:extend_revision_work(self.store,job,config,revision,
                 refresh_count=len(products)+len(additions) if s['learning_decision'].get('refresh_observations') else 0,added_products=additions)
             for ident in additions:
                 product=tools.collect(ident)
@@ -482,21 +553,26 @@ class Agent:
                 self.store.commit_round(job,record['index'],ident,record)
                 evidence=evidence|{'rounds':evidence['rounds']+[record]};products.append(product)
             observations=effective_observations(evidence)
-            refreshed=s['learning_decision'].get('refresh_observations',False)
+            refresh_ids={k.removeprefix('观察/') for k in release_plan['targets'] if k.startswith('观察/')} if release_plan else None
+            refreshed=bool(refresh_ids) if release_plan else s['learning_decision'].get('refresh_observations',False)
             if refreshed:
+                prior_observations={o['product_id']:o for o in observations}
                 observations=[]
                 for product in products:
+                    if refresh_ids is not None and product['id'] not in refresh_ids:
+                        observations.append(prior_observations[product['id']])
+                        continue
                     observation=model(f'learning-reobserve-{revision}-{product["id"]}','observe',{
                         'product':product,'focus':'design_presentation','feedback':feedback})
                     observations.append(validate_observation(observation,product,self.store.get(job,'visual_inputs',product['id'])))
-            if config.learning_refinement_version:
+            if config.learning_refinement_version or release_plan:
                 parent=load_skill(s['artifact'])
                 if parent['style']!=s['style']:raise AgentError('Refinement parent no longer matches the active checkpoint')
                 delta_payload={'style':s['style'],'feedback':feedback,'observations':observations,
                     'collections':[{'product_id':d['product']['id'],'counts':d['counts'],'variants':d.get('variants',[]),
                         'variant_relationships':d.get('variant_relationships')} for d in self.store.records(job,'collection_designs')]}
                 patch_receipt=None
-                if config.learning_optimization:
+                if config.learning_optimization or release_plan:
                     from .learning_quality import feedback_items,apply_patch_once
                     items=feedback_items(feedback,revision)
                     patch=model(f'learning-patch-{revision}','patch_style',delta_payload|{'feedback_items':items})
@@ -514,10 +590,19 @@ class Agent:
             else:
                 style=validate_style(model(f'learning-revise-{revision}','synthesize',{'style':s['style'],'feedback':feedback,'observations':observations}),products)
                 lineage=None
+            if store_rules:
+                style, automatic=prepare_store(style,products,revision)
+                if lineage and automatic:
+                    lineage.update(auto_revisions=automatic,output_style=style)
+            if release_plan:
+                original={r['id']:r for r in parent['style']['rules']}
+                current={r['id']:r for r in style['rules']}
+                if any(original.get(k)!=current.get(k) for k in (current.keys()|original.keys())-set(release_plan['targets'])):
+                    raise AgentError('keep_integrity：计划外的规则发生变化')
             row={'revision':revision,'feedback':feedback,'refreshed':refreshed,'observations':observations}
             if lineage:row['lineage']=lineage
             self.store.put(job,'learning_revisions',str(revision),row)
-            return s | {'style':style,'products':products,'skill_revision':revision,'skill_feedback':feedback,'source_evidence':evidence}
+            return s | {'plan_unresolved':False,'style':style,'products':products,'skill_revision':revision,'skill_feedback':feedback,'source_evidence':evidence}
 
         def analyze_target(s):
             if config.controlled_production and s.get('decision',{}).get('action')=='changes':
@@ -604,7 +689,7 @@ class Agent:
 
         def set_review(s):
             from .image_sets import create_set_review,commit_set_review,export_set
-            from .codex_skill import accept_store_skill,export_store_skill
+            from .codex_skill import export_store_skill
             skill=export_store_skill(self.store,job,s['artifact'])
             row=create_set_review(self.store,job,s['set_report'],s['review_revision'],s['artifact']['sha256'],skill)
             decision=interrupt({'reason':'image_set_review','review_id':row['id'],'hash':row['hash'],
@@ -614,7 +699,6 @@ class Agent:
             decision={k:v for k,v in decision.items() if k!='_image_set_review'}
             commit_set_review(self.store,job,row,decision)
             if decision['action']=='approve':
-                accept_store_skill(self.store,job,skill)
                 export_set(self.store,job)
             if decision['action']!='changes':return s|{'decision':decision,'set_redo':{}}
             if s['review_revision']>config.max_redo_rounds:return s|{'decision':decision,'set_redo':{},'redo_limit_reached':True}
@@ -624,7 +708,7 @@ class Agent:
         def batch_review(s):
             # Stop after a non-final album batch; the next batch is planned only after the user continues.
             from .image_sets import BATCHES,BATCH_LABELS,BATCH_REVIEW,create_set_review,commit_set_review,export_set,plan_batches
-            from .codex_skill import accept_store_skill,export_store_skill
+            from .codex_skill import export_store_skill
             from .image_sets import register_sources
             skill=export_store_skill(self.store,job,s['artifact'])
             loaded=load_skill(s['artifact'],tools.directory/'loaded'/s['artifact']['sha256'])
@@ -643,7 +727,6 @@ class Agent:
             commit_set_review(self.store,job,row,decision)
             if decision['action']=='continue':return s|{'decision':decision,'set_redo':{},'image_set_batch':following}
             if decision['action']=='approve':
-                accept_store_skill(self.store,job,skill)
                 export_set(self.store,job)
             if decision['action']!='changes':return s|{'decision':decision,'set_redo':{}}
             if s['review_revision']>config.max_redo_rounds:return s|{'decision':decision,'set_redo':{},'redo_limit_reached':True}
@@ -873,9 +956,9 @@ class Agent:
         builder.add_edge("reuse","learning_review" if config.learning_only or config.require_learning_review else "task_input")
         builder.add_edge("seed","reference")
         builder.add_conditional_edges("reference",lambda s:"reference" if s["round"]<config.reference_count else "synthesize")
-        builder.add_edge("synthesize","package");builder.add_edge("package","learning_review" if config.learning_only or config.require_learning_review else "task_input")
+        builder.add_edge("synthesize","package");builder.add_edge("package","learning_review" if config.learning_only or config.require_learning_review or config.production_workflow_version==2 or config.learning_compilation_version==1 else "task_input")
         builder.add_conditional_edges('learning_review',lambda s:END if s.get('redo_limit_reached') else 'learning_changes' if s['learning_decision']['action']=='changes' else END if s['learning_decision']['action']=='reject' or config.learning_only else 'task_input')
-        builder.add_edge('learning_changes','package')
+        builder.add_conditional_edges('learning_changes',lambda s:'learning_review' if s.get('plan_unresolved') else 'package')
         builder.add_edge('task_input','production_input' if config.controlled_production else 'analyze_target')
         builder.add_edge('production_input','analyze_target');builder.add_edge("analyze_target","set_plan" if config.image_set_version else "generate")
         builder.add_edge('set_plan','set_select')
@@ -949,6 +1032,13 @@ class Agent:
                     graph.update_state(config,{k:v for k,v in snapshot.values.items() if not k.startswith('__')},as_node='package')
                     snapshot=graph.get_state(config)
                 initial={"job":job,"round":0,"products":[],"skill_revision":1,"review_revision":1,"attempt":0}
+                def wait_at(value):
+                    reason=value['reason']
+                    self.store.status(job,'waiting_confirmation' if reason=='confirmation' else 'waiting_input',reason)
+                    self.store.put(job,'waiting','current',value)
+                    if reason=='learning_review' and not self._managed(job):
+                        from .learning_review import reopen_unresolved
+                        reopen_unresolved(self.store,job)
                 if resume is not None:
                     current=snapshot.interrupts[0].value if snapshot.interrupts else {}
                     review_marker={'learning_review':'_learning_review','image_set_review':'_image_set_review','image_batch_review':'_image_set_review'}.get(current.get('reason'))
@@ -972,9 +1062,7 @@ class Agent:
                             raise AgentError("Task is not waiting at an input/confirmation checkpoint")
                     else:arg=Command(resume=resume)
                 elif snapshot.interrupts:
-                    reason=snapshot.interrupts[0].value["reason"]
-                    self.store.status(job,"waiting_confirmation" if reason=="confirmation" else "waiting_input",reason)
-                    self.store.put(job,"waiting","current",snapshot.interrupts[0].value)
+                    wait_at(snapshot.interrupts[0].value)
                     return self.summary(job)
                 elif snapshot.values:
                     arg=None
@@ -985,9 +1073,7 @@ class Agent:
                 self.store.check_cancel(job)
                 latest=graph.get_state(config)
                 if latest.interrupts:
-                    reason=latest.interrupts[0].value["reason"]
-                    self.store.status(job,"waiting_confirmation" if reason=="confirmation" else "waiting_input",reason)
-                    self.store.put(job,"waiting","current",latest.interrupts[0].value)
+                    wait_at(latest.interrupts[0].value)
                 elif latest.values.get('redo_limit_reached'):
                     self.store.status(job,'waiting_input','redo_limit_reached')
                     self.store.put(job,'waiting','current',{'reason':'redo_limit_reached','message':'已达到启动前确认的返修上限；继续需要新任务。'})
@@ -1045,6 +1131,9 @@ class Agent:
         from .learning_review import validate_learning_decision
         row=self.store.get(job,'learning_reviews',review_id)
         if not row:raise AgentError('Unknown learning review')
+        if (self.store.get(job,'skill_reviews',job+'-'+review_id) and
+                self.store.get(job,'learning_release_commands',review_id)!=decision):
+            raise AgentError('请在 Skill 审核页提交决定')
         prior=self.store.get(job,'learning_decisions',review_id)
         if prior:
             if prior!=decision:raise AgentError('Conflicting repeated learning decision')
@@ -1163,7 +1252,7 @@ class Agent:
             if latest['snapshot']['artifact']['sha256']!=base_hash:return self.summary(job)
             pending=[r for r in self.store.records(job,'learning_reviews') if r['snapshot']['artifact']['sha256']==base_hash and r['status']=='pending']
             if pending and info['reason']=='learning_review':return self.decide_learning(job,pending[0]['id'],prior['decision'])
-            if info['status']=='completed' and prior.get('started_from_accepted'):
+            if prior.get('started_from_accepted') and (info['status']=='completed' or info['reason']=='learning_review'):
                 return self.run(job,refinement_request=prior)
             return self.run(job)
         row,decision=validate_start(self.store,job,**payload)

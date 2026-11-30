@@ -1,4 +1,6 @@
 """Explicit bounded continuation; original calls, bills and caches are retained."""
+from pathlib import Path
+
 from .domain import AgentError
 from .storage import canonical, digest
 
@@ -202,3 +204,233 @@ def configure_compact_learning(store,job,call,note):
         store.put(job,'model_response_rejections',call,{'stage':row['stage'],'response_hash':digest(saved),'reason':'empty_or_incomplete_json','bill_retained':True})
     store.event(job,'recovery','compact_learning_recovery_configured',value)
     return value
+
+
+def authorize_rule_evidence_retry(store,job,key,note):
+    """Grant one additional call on the failed pilot delta and its exact paid input."""
+    import json
+    from .model_audit import record,require_reconciled
+    with store.transaction():
+        prior=store.get(job,'pilot_rule_evidence_retry','current')
+        if prior:
+            if prior['key']!=key or prior['note']!=note:raise AgentError('A different rule retry is already frozen')
+            return prior
+        info=store.job(job)
+        binding=info['request'].get('pilot_admission')
+        if (not note.strip() or not binding or binding.get('platform')!='vip' or not info['config'].get('learning_only')
+                or (info['status'],info['reason'])!=('failed','Refinement cites unknown evidence')):
+            raise AgentError('Rule retry requires a failed evidence check on a frozen VIP pilot')
+        require_reconciled(store,job)
+        stage=store.db.execute('SELECT task,input_hash FROM stages WHERE job=? AND key=?',(job,key)).fetchone()
+        calls=store.db.execute('SELECT id,status,receipt FROM model_calls WHERE job=? AND stage=? ORDER BY rowid',(job,key)).fetchall()
+        pending=store.get(job,'model_validation_feedback',key)
+        max_retries=info['config']['learning_optimization']['stages']['refine_style']['max_retries']
+        if (not stage or stage['task']!='refine_style' or len(calls)!=max_retries+1
+                or any(r['status']!='settled' or not r['receipt'] for r in calls)
+                or not pending or pending['input_hash']!=stage['input_hash'] or pending['status']!='pending'
+                or pending['feedback']['error']!=info['reason']):
+            raise AgentError('The failed retry and its input must match the settled calls')
+        parent=calls[-1]['id']
+        request=store.get(job,'model_request_inputs',parent)
+        if request['input_hash']!=stage['input_hash'] or request['payload']['compilation_contract']['purpose']!='round_style_delta':
+            raise AgentError('Evidence retry is outside the frozen reference round')
+        ids=[row['product_id'] for row in request['payload']['observations']]
+        grant={'key':key,'parent_call_id':parent,'attempt':len(calls)+1,'input_hash':stage['input_hash'],
+               'binding':binding,'product_ids':ids,'note':note}
+        record(store,job,'model_validation_feedback_history',digest(pending),pending)
+        message='规则 evidence 数组只能逐字复制这些商品 ID：'+json.dumps(ids,ensure_ascii=False)+'。描述、框坐标和图片编号只写在 instruction 或 rationale。修改已有规则时保留旧证据，并引用当前商品。'
+        record(store,job,'model_validation_feedback',key,pending|{'feedback':pending['feedback']|{'error':message}})
+        record(store,job,'pilot_rule_evidence_retry','current',grant)
+        store.db.execute('INSERT INTO events(job,stage,type,data) VALUES(?,?,?,?)',(job,key,'rule_evidence_retry_authorized',canonical(grant)))
+        return grant
+
+
+def resume_visual_measurement(scheduler,job,call,note):
+    """Authorize one schema correction after a settled measurement stopped the distiller."""
+    import json
+    from pydantic import ValidationError
+    from .domain import VisualMeasure
+    from .model_audit import record
+    store=scheduler.store
+    if not isinstance(note,str) or not note.strip():raise AgentError('需要明确的模型纠正授权')
+    with store.transaction():
+        run=scheduler.run(job)
+        prior=store.get(job,'visual_measure_recovery','current')
+        if prior and prior['call_id']==call:return prior
+        row=store.db.execute("SELECT * FROM model_calls WHERE job=? ORDER BY rowid DESC LIMIT 1",(job,)).fetchone()
+        details=store.get(job,'model_call_details',call,{})
+        response=store.get(job,'provider_responses',call,{})
+        inputs=store.get(job,'model_request_inputs',call,{})
+        stopped=run['status']=='failed' or (run['status'],run['reason'])==('waiting_input','model_output_invalid')
+        if (run['snapshot'].get('stage_owner')!='distill' or not stopped
+                or not row or row['id']!=call or row['status']!='settled' or not row['receipt']
+                or details.get('task')!='visual_measure' or details.get('validation_result')!='failed'
+                or response.get('stop_reason')!='stop' or response.get('stage')!=row['stage'] or response.get('model')!=row['model']
+                or store.db.execute("SELECT 1 FROM model_calls WHERE job=? AND status!='settled'",(job,)).fetchone()):
+            raise AgentError('仅可恢复已结算且未通过结构校验的视觉测量')
+        stage=store.db.execute("SELECT input_hash,status FROM stages WHERE job=? AND key=?",(job,row['stage'])).fetchone()
+        if not stage or stage['status']=='succeeded' or stage['input_hash']!=inputs.get('input_hash'):
+            raise AgentError('视觉测量输入与原调用不一致')
+        config=store.job(job)['config']
+        attempt=details.get('attempt',0)
+        if not 1<=attempt<config['limits']['stage_requests']:
+            raise AgentError('视觉测量已达到该图组的调用上限')
+        result=json.loads(response['text'])
+        try:VisualMeasure.model_validate(result)
+        except ValidationError as error:failure=str(error)[:2000]
+        else:raise AgentError('已结算的测量符合现有格式，无需纠正')
+        grant={'call_id':call,'stage':row['stage'],'input_hash':stage['input_hash'],'response_sha256':digest(response),
+               'prior_reason':run['reason'],'validation_error':failure,'note':note}
+        pending=store.get(job,'model_validation_feedback',row['stage'])
+        if pending:record(store,job,'model_validation_feedback_history',digest(pending),pending)
+        if prior:record(store,job,'visual_measure_recovery',prior['call_id'],prior)
+        record(store,job,'visual_measure_recovery','current',grant)
+        record(store,job,'model_validation_feedback',row['stage'],{'input_hash':stage['input_hash'],'source_call':call,
+            'status':'pending','feedback':{'error':failure+'。逐帧核对原图，使用紧凑 JSON 和 schema 允许的枚举。','previous_result':result}})
+        store.db.execute("UPDATE runs SET status='queued',reason=NULL,next_run_at=0,command=NULL WHERE id=?",(job,))
+        store.db.execute("INSERT INTO events(job,stage,type,data) VALUES(?,?,?,?)",(job,row['stage'],'visual_measure_recovery_authorized',canonical(grant)))
+        return grant
+
+
+def authorize_visual_output_retry(scheduler,job,call,output_tokens,note):
+    """Allow bounded retries of truncated visual measurements in this distillation run."""
+    from .model_audit import record
+    from .pi_runtime import output_truncated
+    store=scheduler.store
+    if not isinstance(note,str) or not note.strip():raise AgentError('需要记录截断重试的授权')
+    with store.transaction():
+        run=scheduler.run(job)
+        prior=store.get(job,'visual_output_retry','current')
+        if prior:
+            if prior['source_call']==call and prior['output_tokens']==output_tokens:return prior
+            raise AgentError('本次蒸馏的截断重试额度已冻结')
+        cfg=run['config']
+        row=store.db.execute('SELECT * FROM model_calls WHERE job=? ORDER BY rowid DESC LIMIT 1',(job,)).fetchone()
+        details=store.get(job,'model_call_details',call,{})
+        saved=store.get(job,'provider_responses',call,{})
+        if (run['snapshot'].get('stage_owner')!='distill' or (run['status'],run['reason'])!=('waiting_input','model_output_truncated')
+                or not row or row['id']!=call or row['status']!='settled' or not row['receipt'] or details.get('task')!='visual_measure'
+                or saved.get('stage')!=row['stage'] or saved.get('model')!=cfg['vision_model']['model_id'] or not output_truncated(saved)
+                or store.db.execute("SELECT 1 FROM model_calls WHERE job=? AND status!='settled'",(job,)).fetchone()):
+            raise AgentError('截断重试需要已结算的同一视觉测量和冻结的原图')
+        call_limit=min(3,cfg['limits']['stage_requests'])
+        wire_limit=cfg['vision_model']['provider_options']['max_tokens']
+        if (type(output_tokens) is not int or not details['max_tokens']<output_tokens<=min(wire_limit,cfg['model_budget']['per_request_output_tokens'])
+                or not 1<=details['attempt']<call_limit):
+            raise AgentError('该图组的输出或重试次数超出可授权范围')
+        grant={'source_call':call,'output_tokens':output_tokens,'max_calls':call_limit,
+               'model':saved['model'],'source_response_hash':digest(saved),'note':note}
+        record(store,job,'visual_output_retry','current',grant)
+        store.db.execute("UPDATE runs SET status='queued',reason=NULL,next_run_at=0,command=NULL WHERE id=?",(job,))
+        store.db.execute("INSERT INTO events(job,stage,type,data) VALUES(?,?,?,?)",(job,row['stage'],'visual_output_retry_authorized',canonical(grant)))
+        return grant
+
+
+def resume_rule_revision(scheduler,job,note):
+    """Start a fresh rule candidate using the same verified measurements and budget."""
+    import json
+    from .model_audit import record
+    store=scheduler.store
+    with store.transaction():
+        run=scheduler.run(job)
+        if not note.strip() or run['snapshot'].get('stage_owner')!='distill' or (run['status'],run['reason'])!=('waiting_input','store_skill_quality'):
+            raise AgentError('新规则版本需要已停在质量检查的蒸馏任务')
+        prev=store.get(job,'visual_rule_revision','current')
+        revision=prev['revision'] if prev else run['snapshot']['revision']
+        lint=store.get(job,'store_skill_lint',str(revision))
+        if not lint or not lint['errors']:raise AgentError('缺少该候选版本的质量检查记录')
+        cached={}
+        for row in store.db.execute("SELECT key,result FROM stages WHERE job=? AND task='visual_measure' AND status='succeeded'",(job,)):
+            response=json.loads(row['result'])
+            if 'frames' in response:cached[row['key']]=digest(response)
+        if not cached:raise AgentError('缺少可复用的实测图组')
+        value={'revision':revision+1,'collection':run['snapshot']['collection']['sha256'],'note':note,
+               'measurements':cached,'previous_lint':lint,'rule_feedback':[r for r in lint['issues'] if r['code']!='source_copy']}
+        record(store,job,'visual_rule_revision',str(revision+1),value)
+        record(store,job,'visual_rule_revision','current',value)
+        store.db.execute("UPDATE runs SET status='queued',reason=NULL,next_run_at=0,command=NULL WHERE id=?",(job,))
+        store.db.execute("INSERT INTO events(job,stage,type,data) VALUES(?,?,?,?)",(job,'distill','rule_revision_authorized',canonical({'revision':revision+1,'note':note})))
+        return value
+
+def rejected_autofix(store,job,key):
+    """Authenticate the corrected response and reproduce its semantic failure locally."""
+    import json
+    from .learning_quality import apply_patch
+    stage=store.db.execute('SELECT input_hash,task,status FROM stages WHERE job=? AND key=?',(job,key)).fetchone()
+    if not stage or stage['task']!='patch_style' or stage['status']=='succeeded':return
+    call=store.db.execute('SELECT * FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(job,key)).fetchone()
+    if not call or call['status']!='settled' or not call['receipt']:return
+    meta=store.get(job,'model_call_details',call['id'],{})
+    request=store.get(job,'model_request_inputs',call['id'],{})
+    response=store.get(job,'provider_responses',call['id'],{})
+    if (meta.get('attempt',0)<2 or meta.get('validation_result')!='failed' or meta.get('sub_stage')!=key
+            or request.get('input_hash')!=stage['input_hash'] or response.get('stage')!=key
+            or response.get('model')!=call['model'] or response.get('stop_reason')!='stop'):return
+    previous=store.db.execute("SELECT 1 FROM model_calls WHERE job=? AND id=? AND stage=? AND status='settled' AND receipt IS NOT NULL",
+                              (job,meta.get('parent_call_id'),key)).fetchone()
+    if not previous:return
+    payload=request['payload']
+    if 'validation_style' in request:payload=payload | {'style':request['validation_style']}
+    if payload.get('consolidation_groups'):return
+    try:patch=json.loads(response['text'])
+    except ValueError:return
+    try:apply_patch(payload['style'],patch,[{'id':i} for i in payload['style']['support_products']],payload['feedback_items'])
+    except (AgentError,ValueError) as exc:
+        message=str(exc)[:1000]
+        if message==meta.get('validation_error'):
+            return {'key':key,'call_id':call['id'],'input_hash':stage['input_hash'],'response_sha256':digest(response),
+                    'style_sha256':digest(payload['style']),'feedback_sha256':digest(payload['feedback_items']),'error':message}
+
+
+def resume_visual_autofix(scheduler,job):
+    """Resume one terminal distillation at a paid, rejected quality patch."""
+    import json
+    from .model_audit import record,require_reconciled
+    store=scheduler.store
+    with store.transaction():
+        run=scheduler.run(job)
+        prior=store.get(job,'visual_autofix_recovery','current')
+        if prior and run['status']!='failed':return prior
+        snap=run['snapshot'] or {}
+        if snap.get('stage_owner')!='distill' or run['status']!='failed':
+            raise AgentError('需要已在自动修正规则时失败的蒸馏任务')
+        row=store.db.execute("SELECT stage,id,status FROM model_calls WHERE job=? ORDER BY rowid DESC LIMIT 1",(job,)).fetchone()
+        rendering=False
+        if row and row['stage'].startswith('visual-standard-store-autofix-'):
+            rejected=rejected_autofix(store,job,row['stage'])
+            if not rejected or rejected['error']!=run['reason']:raise AgentError('任务失败与已结算的无效补丁不匹配')
+            if prior and prior['rejected']==rejected:raise AgentError('此失败回执已经恢复过')
+        elif prior and not prior.get('render_cached') and row and row['status']=='settled':
+            cached=store.db.execute("SELECT result,input_hash FROM stages WHERE job=? AND key=? AND task='visual_author' AND status='succeeded'",
+                                    (job,row['stage'])).fetchone()
+            request=store.get(job,'model_request_inputs',row['id'],{})
+            if not cached or cached['input_hash']!=request.get('input_hash'):raise AgentError('写作阶段缺少可重放的回执')
+            refs=[r['reference'] for r in request['payload']['references']]
+            cards=[r['reference'] for r in json.loads(cached['result'])['cards']]
+            bound=[]
+            for ref in cards:
+                matches=[path for path in refs if Path(path).stem==ref]
+                bound.append(matches[0] if len(matches)==1 and ref not in refs else ref)
+            changed={repr(a) for a,b in zip(cards,bound) if a!=b}
+            if run['reason'] not in changed or sorted(bound)!=sorted(refs):
+                raise AgentError('写作失败与冻结参考图的短名不匹配')
+            rejected=prior['rejected']
+            rendering=True
+        else:raise AgentError('缺少可恢复的已结算补丁或写作回执')
+        busy=store.db.execute("""SELECT 1 FROM runs WHERE id!=? AND json_extract(snapshot,'$.collection_run')=?
+            AND json_extract(snapshot,'$.stage_owner') IN ('distill','acceptance') AND
+            (created_at>? OR status IN ('queued','running','waiting_input'))""",(job,snap['collection_run'],run['created_at'])).fetchone()
+        if busy:raise AgentError('该谱系已有后续或进行中的任务')
+        require_reconciled(store,job)
+        if store.db.execute("SELECT 1 FROM model_calls WHERE job=? AND status IN ('unknown','reserved','overrun')",(job,)).fetchone():
+            raise AgentError('任务仍有待对账的模型调用')
+        rules={r['key']:digest(json.loads(r['result'])) for r in store.db.execute("""SELECT key,result FROM stages
+            WHERE job=? AND status='succeeded' AND task IN ('visual_rules','visual_style_rules','visual_measure')""",(job,))}
+        grant={'job':job,'rejected':rejected,'cached':rules,'collection':snap['collection']['sha256']}
+        if rendering:
+            grant['render_cached']={r['key']:digest(json.loads(r['result'])) for r in store.db.execute(
+                "SELECT key,result FROM stages WHERE job=? AND status='succeeded'",(job,))}
+        record(store,job,'visual_autofix_recovery','current',grant)
+        store.db.execute("UPDATE runs SET status='queued',reason=NULL,next_run_at=0,command=NULL WHERE id=?",(job,))
+        store.db.execute("INSERT INTO events(job,stage,type,data) VALUES(?,?,?,?)",(job,rejected['key'],'visual_autofix_resumed',canonical(grant)))
+        return grant

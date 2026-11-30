@@ -4,6 +4,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+from pydantic.json_schema import SkipJsonSchema
 from pydantic import BaseModel, ConfigDict, Field, model_validator, model_serializer
 
 
@@ -219,6 +220,7 @@ class AgentConfig(StrictModel):
     skill_main_only: bool = Field(default=False, exclude_if=lambda value: not value)
     production_workflow_version: Literal[2] | None = None
     max_redo_rounds: int = Field(default=2,ge=0,le=2)
+    store_skill_autofix_rounds: int = Field(default=2, ge=0, le=2, exclude_if=lambda value: value==2)
     store_skill_name: str | None = Field(default=None,max_length=64,pattern=r'^[a-z0-9]+(?:-[a-z0-9]+)*$')
     candidate_limit: int = Field(default=20, ge=5, le=100)
     output_count: int = Field(default=1, ge=1, le=4)
@@ -315,6 +317,28 @@ class Product(StrictModel):
     is_mock: bool
 
 
+StyleTopic = Literal['hero_composition','label_stack','spec_card','front_back_pair','back_view',
+    'detail_closeup','flatlay_sku','recommendation_board','icon_row','typography','scene_lighting',
+    'color_accuracy','model_pose','structure_preservation','sequence','background']
+ROLE_LABELS = {'hero':'主视觉', 'worn':'上身', 'flatlay':'平铺', 'detail':'细节', 'information':'信息',
+               'care':'洗护', 'navigation':'导航', 'brand_story':'品牌介绍', 'other':'其他', 'unknown':'待确认'}
+Purpose = Literal['product_showcase','model_display','selling_point','detail','spec_table','color_variant','care','brand_story','section_header','promotion','other']
+BackgroundKind = Literal['pure_white','light_solid','dark_solid','gradient','outdoor_snow','outdoor_other','indoor_scene','graphic']
+LightKind = Literal['studio_soft','studio_hard','natural_bright','natural_soft','flat_graphic']
+Crop = Literal['full_body','lower_edge_cut','knee_up','waist_up','garment_only','detail_closeup']
+PURPOSE_LABELS = {'product_showcase':'商品展示','model_display':'模特展示','selling_point':'卖点说明','detail':'细节说明',
+                  'spec_table':'参数/尺码表','color_variant':'配色展示','care':'洗护说明','brand_story':'品牌故事',
+                  'section_header':'章节页','promotion':'促销','other':'其他'}
+BACKGROUND_LABELS = {'pure_white':'纯白','light_solid':'浅色纯色','dark_solid':'深色纯色','gradient':'渐变',
+                     'outdoor_snow':'雪景户外','outdoor_other':'其他户外','indoor_scene':'室内场景','graphic':'平面设计底'}
+LIGHT_LABELS = {'studio_soft':'棚拍柔光','studio_hard':'棚拍硬光','natural_bright':'户外明亮自然光',
+                'natural_soft':'柔和自然光','flat_graphic':'平面图形'}
+CROP_LABELS = {'full_body':'全身','lower_edge_cut':'人物延伸至画面下缘，腿脚未完整入画','knee_up':'裁至膝上','waist_up':'裁至腰上','garment_only':'仅服装','detail_closeup':'局部特写'}
+
+SlotRole = Literal['hero','worn','flatlay','detail','information','care','navigation','brand_story','other']
+Interval = tuple[Annotated[float, Field(allow_inf_nan=False)], Annotated[float, Field(allow_inf_nan=False)]]
+
+
 class Rule(StrictModel):
     id: str
     layer: Literal["brand_visual", "category", "task_recipe"]
@@ -325,9 +349,25 @@ class Rule(StrictModel):
     type: Literal['visual_style','process_constraint'] | None = None
     scope: Literal['general','product_specific'] | None = None
 
+    topic: StyleTopic | None = None
+    slot_role: SlotRole | None = None
+    condition: str | None = Field(default=None, min_length=1, max_length=100)
+    conditions: dict[LightKind | BackgroundKind, Annotated[str, Field(min_length=1, pattern=r'\S')]] | None = None
+    params: dict[Annotated[str, Field(pattern=r'^[a-z][a-z0-9_]{0,63}$')], Interval] | None = None
+
+    @model_validator(mode='after')
+    def ordered_params(self):
+        if any(low > high for low, high in (self.params or {}).values()):
+            raise ValueError('Parameter interval must be ordered')
+        return self
+
     @model_serializer(mode='wrap')
     def preserve_legacy(self,handler):
-        return {k:v for k,v in handler(self).items() if k not in {'type','scope'} or v is not None}
+        data = handler(self)
+        if self.params is not None:
+            data['params'] = {name: list(bounds) for name, bounds in self.params.items()}
+        optional = {'type','scope','topic','slot_role','condition','conditions','params'}
+        return {k:v for k,v in data.items() if k not in optional or v is not None}
 
 
 class Style(StrictModel):
@@ -356,7 +396,7 @@ class RulePatch(StrictModel):
     op: Literal['modify','add','delete','reject']
     feedback_id: str = Field(min_length=1)
     rule_id: str | None = None
-    field: Literal['instruction','evidence','exceptions','dimension','layer','type','scope'] | None = None
+    field: Literal['instruction','evidence','exceptions','dimension','layer','type','scope','params','topic','condition','conditions','slot_role'] | None = None
     value: Any = None
     rule: Rule | None = None
     reason: str | None = None
@@ -682,20 +722,43 @@ class LayoutLabel(LabelLayout):
     text: None = None
 
 
-class Layout(StrictModel):
-    role: Literal['hero','worn','flatlay','detail','information','other']
-    purpose: Text
+class LayoutGeometry(StrictModel):
+    role: SlotRole
+    product_views: list[Literal['front','side','back']] = Field(default_factory=list, description="Clearly observed views of the garment, empty when indeterminate")
     subject: FrameBox
     whitespace: Text
-    crop: Text
     people: list[ModelPlacement]
-    background: Text
     background_color: Text
     light_direction: Text
-    light_quality: Text
     labels: list[LayoutLabel]
     observed: Text
     inferred: Text
+
+
+class LegacyLayout(LayoutGeometry):
+    purpose: Text
+    crop: Text
+    background: Text
+    light_quality: Text
+
+
+class Layout(LayoutGeometry):
+    purpose: Purpose
+    crop: Crop
+    background_kind: BackgroundKind
+    light_kind: LightKind
+    background_note: str = ''
+    light_note: str = ''
+
+
+class ObservedRule(Rule):
+    # The compiler assigns IDs after synthesizing the ordered rule list.
+    id: SkipJsonSchema[str] = Field(default='', exclude=True)
+
+
+class VisualStyleRules(StrictModel):
+    is_mock: bool
+    rules: list[ObservedRule] = Field(min_length=1)
 
 
 class MeasuredFrame(StrictModel):
@@ -729,25 +792,56 @@ class VisualRules(StrictModel):
     principles: list[Principle] = Field(min_length=3, max_length=10)
     heuristics: list[Text] = Field(min_length=5, max_length=10)
     categories: dict[str, CategoryAnchor]
-    inference_method: Text
     misreadings: list[Text] = Field(min_length=2)
     boundaries: list[Text] = Field(min_length=1)
+
+
+class CategoryInference(StrictModel):
+    applicable_rule_ids: list[Text]
+    adjustments: list[Text]
+    not_applicable: str
+    uncertain: list[Text]
+
+    @model_validator(mode='after')
+    def explain_empty(self):
+        if not self.applicable_rule_ids and not self.not_applicable.strip():
+            raise ValueError('not_applicable 需说明无适用规则的原因')
+        return self
+
+
+class VisualInference(StrictModel):
+    is_mock: bool
+    inferred: dict[str, CategoryInference]
+
+
+CardText = Annotated[str, Field(min_length=1, max_length=60, pattern=r'\S')]
 
 
 class CaseCard(StrictModel):
     reference: Text
     purpose: Text
+    crop: Crop
+    people_count: int = Field(ge=0)
+    subject: FrameBox
+    background_kind: BackgroundKind
+    light_kind: LightKind
+    overlay_types: list[str]
     arrangement: Text
-    intent: Text
-    transfer: Text
-    limits: Text
+    intent: CardText
+    transfer: CardText
+    limits: CardText
+
+
+class VisualCards(StrictModel):
+    is_mock: bool
+    cards: dict[str, dict[Literal['intent','transfer','limits'], str]]
 
 
 class VisualAuthor(StrictModel):
+    scene_adaptation: Any = Field(default=None, description="可选，各实测场景的 scene、suitable、unsuitable、replacement 行。")
     is_mock: bool
     sections: dict[str, Text]
     brand_style: Text
-    cards: list[CaseCard]
 
 
 class SlotIndex(StrictModel):
@@ -766,7 +860,16 @@ class LoadStep(SlotIndex):
 OverlayAction = Literal['use_target_copy','use_target_logo','omit_group','copy_reference','invent_content']
 
 
+class ProductSceneStep(StrictModel):
+    position: int
+    arrangement: Text
+    reference_scene: Text
+    scene: Text
+    reason: Text
+
+
 class LoadAnswer(StrictModel):
+    scene_plans: Any = Field(default=None, description="按测试商品名分组，每位给出 position、arrangement、reference_scene、scene、reason。")
     is_mock: bool
     slots: list[SlotIndex]
     selling_points_present: OverlayAction
@@ -805,7 +908,19 @@ class BlindGrade(StrictModel):
     reason: Text
 
 
-VISUAL_TASKS = {'visual_measure':VisualMeasure, 'visual_rules':VisualRules, 'visual_author':VisualAuthor,
+class ReviewPlanItem(StrictModel):
+    target: Text
+    instruction: Text
+    quote: str = Field(default="",description="逐字引用用户意见中的连续原文")
+
+
+class VisualReviewPlan(StrictModel):
+    is_mock: bool
+    items: list[ReviewPlanItem]
+    explanation: str | None = None
+
+
+VISUAL_TASKS = {'visual_review_plan':VisualReviewPlan, 'visual_measure':VisualMeasure, 'visual_rules':VisualRules, 'visual_inference':VisualInference, 'visual_style_rules':VisualStyleRules, 'visual_author':VisualAuthor,'visual_cards':VisualCards,
            'visual_load':LoadAnswer, 'visual_answer':BlindAnswer, 'visual_boundary':BoundaryAnswer,
            'visual_grade':BlindGrade}
 

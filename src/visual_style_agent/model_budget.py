@@ -6,6 +6,10 @@ from .domain import AgentConfig,AgentError, NeedsInput, CostLimits, TokenPrice
 from .storage import canonical, digest
 
 
+# Output bounds accepted by the project's relay adapter.
+RELAY_OUTPUT_LIMITS = {'qwen3.5-omni-plus':65536, 'glm-5.3':128000}
+
+
 def nano(value):
     result=int((Decimal(value)*1_000_000_000).to_integral_value(rounding=ROUND_CEILING))
     if not 0<=result<9_000_000_000_000_000_000:raise AgentError('Model monetary value exceeds ledger bounds')
@@ -108,7 +112,7 @@ class ModelLedger:
         row=self.db.execute('SELECT config FROM jobs WHERE id=?',(job,)).fetchone()
         if not row:row=self.db.execute('SELECT config FROM runs WHERE id=?',(job,)).fetchone()
         limit=json.loads(row['config']).get('total_token_limit') if row else None
-        if self.main_image_policy(job):limit=None
+        if self.main_image_policy(job) or self.store.get(job,'pilot_token_grant','current'):limit=None
         # Older jobs retain their frozen policy; never invent or reset historical usage.
         rows=self.db.execute("SELECT used,reserved FROM model_budget_accounts WHERE scope='run' AND id=? AND kind IN ('input_tokens','output_tokens')",(job,)).fetchall()
         used=sum(r['used'] for r in rows);reserved=sum(r['reserved'] for r in rows)
@@ -192,7 +196,7 @@ class ModelLedger:
         rendered=subprocess.run(['node','--input-type=module','-e',script],input=canonical({'schema':TASK_SCHEMAS['compare'].model_json_schema(),'payload':envelope['payload']}),capture_output=True,text=True,timeout=10)
         if rendered.returncode or messages[0].get('content')!=json.loads(rendered.stdout):raise AgentError('Reconstructed system instructions differ')
         if body.get('stream')!=profile['provider_options'].get('stream',False):raise AgentError('Reconstructed stream setting differs')
-        for key in ('reasoning_effort','thinking','response_format'):
+        for key in ('reasoning_effort','thinking','response_format','temperature'):
             if body.get(key)!=profile['provider_options'].get(key):raise AgentError('Reconstructed provider settings differ')
         raw=json.dumps(body,ensure_ascii=False,separators=(',',':')).encode()
         import hashlib
@@ -225,6 +229,7 @@ class ModelLedger:
         from . import model_audit
         model_audit.require_reconciled(self.store,job)
         main_only=self.main_image_policy(job)
+        pilot_grant=self.store.get(job,'pilot_token_grant','current')
         if image_amount is None and (type(input_estimate) is not int or input_estimate<0 or input_estimate>policy.per_request_input_tokens or type(output_cap) is not int or not 1<=output_cap<=128000):
             raise NeedsInput('model_budget_exceeded','Model request context/output exceeds its reservation bounds')
         if image_amount is None and model not in policy.prices:raise NeedsInput('model_budget_unknown','No explicit price for the selected model')
@@ -286,7 +291,7 @@ class ModelLedger:
                 for kind,value in amounts.items():
                     account=self.db.execute('SELECT * FROM model_budget_accounts WHERE scope=? AND id=? AND kind=?',(scope,ident,kind)).fetchone()
                     if account['currency']!=policy.currency:raise AgentError('Budget currency cannot change')
-                    if (not main_only or kind=='amount') and account['used']+account['reserved']+value>account['ceiling']:
+                    if (not (main_only or pilot_grant) or kind=='amount') and account['used']+account['reserved']+value>account['ceiling']:
                         raise NeedsInput('model_budget_exceeded',f'{scope} {kind} reservation exceeds remaining budget')
             category='model_requests' if image_amount is None else 'image_calls'
             self.round_count(job,category)
@@ -303,6 +308,7 @@ class ModelLedger:
         from . import model_audit
         model_audit.initialize(self.store,job)
         main_only=self.main_image_policy(job)
+        pilot_grant=self.store.get(job,'pilot_token_grant','current')
         from .relay import validated_usage
         try:receipt=validated_usage(receipt)
         except AgentError:
@@ -336,13 +342,13 @@ class ModelLedger:
                 problem='model_budget_unknown'
             else:
                 actual={'input_tokens':0 if image else receipt['prompt_tokens'],'output_tokens':0 if image else receipt['completion_tokens'],'amount':amount}
-                over=(image or not main_only) and any(actual[k]>held[k] for k in actual)
+                over=(image or not main_only) and any(actual[k]>held[k] for k in actual if not pilot_grant or k=='amount')
                 for scope,ident in self.scopes(job):
                     for kind,value in actual.items():
                         self.db.execute('UPDATE model_budget_accounts SET reserved=reserved-?,used=used+? WHERE scope=? AND id=? AND kind=?',(held[kind],value,scope,ident,kind))
                     over=over or bool(self.db.execute("""SELECT 1 FROM model_budget_accounts
                         WHERE scope=? AND id=? AND used+reserved>ceiling AND (kind='amount' OR ?=0)""",
-                        (scope,ident,main_only)).fetchone())
+                        (scope,ident,bool(main_only or pilot_grant))).fetchone())
                 over=over or self.total_tokens(job)['overrun']
                 status='overrun' if over else 'settled'
                 self.db.execute('UPDATE model_calls SET status=?,receipt=? WHERE job=? AND id=?',(status,canonical(receipt),job,call))

@@ -140,7 +140,9 @@ def test_w_p15_taobao_collection_to_mock_skill_acceptance(tmp_path,monkeypatch):
         assert [(r['stage_owner'],r['status']) for r in runs]==[(stage,'completed') for stage in ('collection','distill','acceptance')], runs
         published=store.get(runs[-1]['id'],KEY,'result')
         report=read_receipt(published['report'])
-        assert report['score_difference']>=2
+        assert published['state']=='awaiting_review' and 'package' not in published
+        assert '仅供参考' in report['sample_note'] and report['blind_sample']=='insufficient'
+        assert report['passed'] and report['scores']==[]
         handoff=json.loads(next(worker.root.rglob('collection-handoff.json')).read_bytes())
         assert handoff['platform_package_sha256']==adapter.package.sha256
     finally:worker.close()

@@ -63,38 +63,93 @@ def store_entry(fields,body):
     return ('---\n'+yaml.safe_dump(fields,sort_keys=False,allow_unicode=True)+'---\n'+body).encode()
 
 
-def write_store_package(directory,name,files):
-    validate_skill(files,name)
-    root=directory/name;target=directory/(name+'.skill')
+def write_store_package(store,job,review_id,files):
+    approval=store.get(job,'skill_reviews',review_id,{})
+    snapshot=approval.get('snapshot',{})
+    if (approval.get('status')!='decided' or (approval.get('decision') or {}).get('action')!='approve'
+            or 'approve' not in snapshot.get('actions',[]) or approval.get('hash')!=digest(snapshot)):
+        raise AgentError('发布缺少有效审核决定')
+    hashes={k:hashlib.sha256(v).hexdigest() for k,v in files.items()}
+    if hashes!=snapshot['files'] | {'FIDELITY.md':snapshot['fidelity_sha256']}:
+        raise AgentError('发布文件与审核快照不一致')
+    from .pipeline_collection import read_receipt
+    handoff=read_receipt(snapshot['distilled'])
+    public,held=public_members(files,handoff.get('holdout',[]))
+    from .visual_public import check_public_text
+    check_public_text(public)
+    return _write_archive(store.root/'jobs'/job/'pipeline'/'published',Path(snapshot['root']).name,public,held=held)
+
+
+def public_members(files, holdout=()):
+    held=set(holdout)
+    if 'references/research/holdout.json' in files:
+        held.update(r['sha256'] for r in json.loads(files['references/research/holdout.json']))
+    public={k:v for k,v in files.items() if not k.startswith('references/research/')}
+    verify_public_files(public,held)
+    return public,held
+
+
+def verify_public_files(files, held):
+    forbidden=[b'research/',*(sha.lower().encode() for sha in held)]
+    for path,blob in files.items():
+        content=(path.encode()+b'\n'+blob).lower().replace(b'\\',b'/')
+        if any(mark in content for mark in forbidden):
+            raise AgentError('发布包包含研究资料路径或封存图哈希 '+path)
+
+
+def _write_archive(directory,name,files,*,held=None):
+    fields,_ = validate_skill(files,name)
+    workbench_evals = fields.get('metadata',{}).get('renderer_version') in (2,3) and 'references/blueprint.json' in files
+    root=directory/name;target=directory/(name+'.zip')
     stream=io.BytesIO()
     with zipfile.ZipFile(stream,'w',zipfile.ZIP_DEFLATED) as archive:
-        for relative,data in packaged_files(files):
+        for relative,data in packaged_files(files,workbench_evals=workbench_evals):
             item=zipfile.ZipInfo(name+'/'+relative,(2026,1,1,0,0,0))
             item.compress_type=zipfile.ZIP_DEFLATED;item.external_attr=0o100644<<16
             archive.writestr(item,data)
+    if held is not None:
+        with zipfile.ZipFile(io.BytesIO(stream.getvalue())) as archive:
+            verify_public_files({n:archive.read(n) for n in archive.namelist()},held)
+        if root.exists() and any(p.relative_to(root).as_posix() not in files for p in root.rglob('*') if p.is_file()):
+            raise AgentError('已有发布目录含额外文件')
     for path,data in [(target,stream.getvalue())]+[(root/relative,data) for relative,data in files.items()]:
         if not path.resolve().is_relative_to(directory.resolve()):
             raise AgentError('Store Skill export escaped its directory')
         if path.exists() and path.read_bytes()!=data:
             raise AgentError('Store Skill package differs from its frozen revision')
         if not path.exists():atomic_write(path,data)
-    return {'archive':str(target),'entry':str(root/'SKILL.md'),'sha256':file_hash(target)}
+    return {'directory':str(root),'archive':str(target),'entry':str(root/'SKILL.md'),'sha256':file_hash(target)}
 
 
 def checked_store_export(result):
-    if file_hash(Path(result['archive']))!=result['sha256']:
-        raise AgentError('Store Skill package changed after export')
+    from .skill_directory import local_directory
+    local_directory(result)
     return result
 
 
-def export_store_skill(store,job,artifact):
+STORE_SKILL_RENDERER_VERSION = 2
+
+
+def store_export_key(sha, renderer_version):
+    return sha if renderer_version == 1 else f'{sha}/r{renderer_version}'
+
+
+def selected_export_key(store, job, sha):
+    version = store.job(job)['request'].get('store_skill_renderer_version', 1)
+    return store_export_key(sha, version)
+
+
+def export_store_skill(store,job,artifact,*,renderer_version=None):
+    version = renderer_version or store.job(job)['request'].get('store_skill_renderer_version', 1)
+    if version not in (1, STORE_SKILL_RENDERER_VERSION):
+        raise AgentError('Unsupported store Skill renderer')
     with single_task_lock(store.root/'store-skill-registry'):
-        prior=store.get(job,'store_skill_exports',artifact['sha256'])
+        prior=store.get(job,'store_skill_exports',store_export_key(artifact['sha256'],version))
         if prior:return checked_store_export(prior)
-        return create_store_skill(store,job,artifact)
+        return create_store_skill(store,job,artifact,renderer_version=version)
 
 
-def create_store_skill(store,job,artifact):
+def create_store_skill(store,job,artifact,*,renderer_version=STORE_SKILL_RENDERER_VERSION):
     loaded=load_skill(artifact)
     evidence=loaded['learning_evidence'];index={row['id']:row for row in loaded['reference_index']}
     order=[evidence['seed']['product_id']]+[row['product_id'] for row in evidence['rounds']]
@@ -127,15 +182,36 @@ def create_store_skill(store,job,artifact):
     display=capture.get('shop') or seed['brand']
     shop_key=digest(capture.get('shop_url') or [display,seed['brand']])
     name=store_skill_name(display,capture.get('shop_url'),options.get('store_skill_name'))
-    existing=[json.loads(row[0]) for row in store.db.execute("SELECT data FROM records WHERE kind='store_skill_exports' AND json_extract(data,'$.name')=?",(name,))]
+    key=store_export_key(artifact['sha256'],renderer_version)
+    reservation=store.get(job,'store_skill_versions',key)
+    existing=[json.loads(row[0]) for row in store.db.execute(
+        "SELECT data FROM records WHERE kind IN ('store_skill_exports','store_skill_versions') AND json_extract(data,'$.name')=?",(name,))]
     if any(row.get('shop_key',shop_key)!=shop_key for row in existing):
         raise AgentError('Store Skill name is already used by another shop; set store_skill_name explicitly')
-    version=max((int(row.get('version',1)) for row in existing),default=0)+1
+    version=reservation['version'] if reservation else max((int(row.get('version',1)) for row in existing),default=0)+1
     categories=sorted({row['category'] for row in index.values()})
     fields={'name':name,'description':'Apply a learned apparel store design style to a new product album, or plan image slots and naming from confirmed product facts.',
         'metadata':{'display_name':display+'美工skill','version':str(version),'source_shop':display,'categories':categories,
             'uncertain_dimensions':loaded['style']['missing_dimensions'],'accepted':False}}
-    body=f'''
+    feedback=[portable(row['feedback']) for row in evidence.get('revisions',[]) if row.get('feedback')]
+    extra = {}
+    if renderer_version == STORE_SKILL_RENDERER_VERSION:
+        from .store_skill_render import render_store_skill
+        from .store_skill_quality import evidence_sources, lint_store_skill, quality_gate
+        originals = {r['id']: r for r in loaded['style']['rules']}
+        for rule in rules:
+            original = originals[rule['id']]
+            rule.update({k:original[k] for k in ('topic','params','scope','condition','slot_role') if k in original})
+            if rule['layer']=='category' and len(rule['categories'])>1:
+                rule['layer']='shared'
+        files,sequence = render_store_skill(loaded,numbers,rules,recipes,excluded,naming,feedback,fields)
+        designs = {p['product_id']:p['design'] for p in (loaded.get('collections') or {}).get('products', [])}
+        content_sources = evidence_sources(index.values(),sources,evidence.get('visual_inputs',{}),designs)
+        issues = lint_store_skill(files,rules,content_sources)
+        extra = {'renderer_version':renderer_version,'lint':quality_gate(store,job,key,issues)}
+        store.put(job,'store_skill_versions',key,{'name':name,'shop_key':shop_key,'version':version})
+    else:
+        body=f'''
 
 # {display}美工skill
 
@@ -147,55 +223,74 @@ def create_store_skill(store,job,artifact):
 
 按 [命名边界](references/naming.md) 和 [命名样例](references/naming-examples.json) 提议命名。运行 `python3 scripts/name_outputs.py 图序 图位 确定程度 --reason 原因` 得到标注版和干净版文件名。先核对每张图的商品保真、版式、风格和图序，再提交人工验收。
 '''
-    files={
-        'references/rules.json':canonical({'rules':rules,'recipes':recipes,'single_product_rules_excluded':len(excluded),'is_mock':loaded['is_mock']}).encode(),
-        'scripts/name_outputs.py':Path(__file__).with_name('skill_output_names.py').read_bytes(),
-        'scripts/detect_angles.py':Path(__file__).with_name('skill_detect_angles.py').read_bytes(),
-        'scripts/check_missing_angles.py':Path(__file__).with_name('skill_check_missing_angles.py').read_bytes(),
-        'references/naming-examples.json':canonical({'examples':naming,'certainty':'不确定'}).encode(),
-        'references/naming.md':('''# SKU、SKC 与标题
+        files={
+            'references/rules.json':canonical({'rules':rules,'recipes':recipes,'single_product_rules_excluded':len(excluded),'is_mock':loaded['is_mock']}).encode(),
+            'scripts/name_outputs.py':Path(__file__).with_name('skill_output_names.py').read_bytes(),
+            'scripts/detect_angles.py':Path(__file__).with_name('skill_detect_angles.py').read_bytes(),
+            'scripts/check_missing_angles.py':Path(__file__).with_name('skill_check_missing_angles.py').read_bytes(),
+            'references/naming-examples.json':canonical({'examples':naming,'certainty':'不确定'}).encode(),
+            'references/naming.md':('''# SKU、SKC 与标题
 
 读取 [已观察的标题组件顺序与货号形态](naming-examples.json)。片段只代表样本，店铺标题公式、SKU/SKC 排列以及统一货号格式待确认。颜色和尺码采用用户提供的原始名称。货号只采用用户明确提供的数据，缺失时留空。展示图里可见的颜色不等于在售 SKC，尺码下拉选项也不证明各颜色与各尺码的组合都在售。
 ''').encode()}
-    def rule_text(selected):
-        return '\n'.join(f"- [{rule['dimension']}] {rule['instruction']}（{rule['certainty']}，商品 {rule['evidence']}）"
-            for rule in selected) or '暂无足够样本支持的规则。'
-    files['references/design-language.md']=('# 通用视觉语言\n\n'+rule_text(rule for rule in rules if rule['layer']=='general')).encode()
-    for number,category in enumerate(categories,1):
-        path=f'references/category-{number:02d}.md'
-        files[path]=(f'# {portable(category)}\n\n'+rule_text(rule for rule in rules if rule['layer']=='category' and category in rule['categories'])).encode()
-        body+=f'\n- 品类 {number}。见 [{portable(category)}]({path})。'
-    album_text='\n'.join(f"- 商品 {row['product']}："+' → '.join(row['roles']) for row in sequence)
-    files['references/image-sequence.md']=('# 图序\n\n'+(album_text or '暂无有据可查的图序。')+'\n\n按下列线框核对取景；未确认的视角须跳过。\n').encode()
-    frame_links=[]
-    for position,frame in enumerate((loaded.get('presentation') or {}).get('templates',[]),1):
-        path=f'assets/wireframes/{position:02d}.svg'
-        boxes=[(box,'商品') for box in frame['garments']]+[(row['box'],'人物') for row in frame['models']]+[(row['box'],'标签') for row in frame['labels']]
-        elements=''.join(f'<rect x="{box["x"]*100:.2f}" y="{box["y"]*100:.2f}" width="{box["width"]*100:.2f}" height="{box["height"]*100:.2f}" fill="none" stroke="#273d36"><title>{label}</title></rect>' for box,label in boxes)
-        files[path]=(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">{elements}</svg>').encode()
-        frame_links.append(f'- [线框 {position:02d}](../{path})')
-    files['references/image-sequence.md']+='\n'.join(frame_links).encode()
-    uncertainty={'missing_dimensions':loaded['style']['missing_dimensions'],'missing_layers':loaded['style']['missing_layers'],
-        'validation_status':loaded['style']['validation_status'],'single_product_rules_excluded':len(excluded)}
-    files['references/uncertainty.md']=('# 不确定项\n\n'+canonical(uncertainty)+'\n\n'+rule_text(rule for rule in rules if rule['certainty']=='不确定')).encode()
-    feedback=[portable(row['feedback']) for row in evidence.get('revisions',[]) if row.get('feedback')]
-    files['references/qa-feedback.md']=('# 人工质检反馈\n\n'+('\n\n'.join(feedback) if feedback else '暂无。')).encode()
-    files['evals/evals.json']=canonical({'evals':[{'id':1,'prompt':'仅提供正面图和品类、颜色、尺码，请规划套图。',
-        'expectations':['背面图位有跳过说明','给出标注及干净文件名','不输出无来源的尺码或 SKU']+[rule['instruction'] for rule in rules[:3]]}]}).encode()
-    files['SKILL.md']=store_entry(fields,body+'\n')
-    directory=store.root/'jobs'/job/'store-skills'/artifact['sha256']
-    result={'name':name,**write_store_package(directory,name,files),'version':version,'shop_key':shop_key,'accepted':False,
+        def rule_text(selected):
+            return '\n'.join(f"- [{rule['dimension']}] {rule['instruction']}（{rule['certainty']}，商品 {rule['evidence']}）"
+                for rule in selected) or '暂无足够样本支持的规则。'
+        files['references/design-language.md']=('# 通用视觉语言\n\n'+rule_text(rule for rule in rules if rule['layer']=='general')).encode()
+        for number,category in enumerate(categories,1):
+            path=f'references/category-{number:02d}.md'
+            files[path]=(f'# {portable(category)}\n\n'+rule_text(rule for rule in rules if rule['layer']=='category' and category in rule['categories'])).encode()
+            body+=f'\n- 品类 {number}。见 [{portable(category)}]({path})。'
+        album_text='\n'.join(f"- 商品 {row['product']}："+' → '.join(row['roles']) for row in sequence)
+        files['references/image-sequence.md']=('# 图序\n\n'+(album_text or '暂无有据可查的图序。')+'\n\n按下列线框核对取景；未确认的视角须跳过。\n').encode()
+        frame_links=[]
+        for position,frame in enumerate((loaded.get('presentation') or {}).get('templates',[]),1):
+            path=f'assets/wireframes/{position:02d}.svg'
+            boxes=[(box,'商品') for box in frame['garments']]+[(row['box'],'人物') for row in frame['models']]+[(row['box'],'标签') for row in frame['labels']]
+            elements=''.join(f'<rect x="{box["x"]*100:.2f}" y="{box["y"]*100:.2f}" width="{box["width"]*100:.2f}" height="{box["height"]*100:.2f}" fill="none" stroke="#273d36"><title>{label}</title></rect>' for box,label in boxes)
+            files[path]=(f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">{elements}</svg>').encode()
+            frame_links.append(f'- [线框 {position:02d}](../{path})')
+        files['references/image-sequence.md']+='\n'.join(frame_links).encode()
+        uncertainty={'missing_dimensions':loaded['style']['missing_dimensions'],'missing_layers':loaded['style']['missing_layers'],
+            'validation_status':loaded['style']['validation_status'],'single_product_rules_excluded':len(excluded)}
+        files['references/uncertainty.md']=('# 不确定项\n\n'+canonical(uncertainty)+'\n\n'+rule_text(rule for rule in rules if rule['certainty']=='不确定')).encode()
+        files['references/qa-feedback.md']=('# 人工质检反馈\n\n'+('\n\n'.join(feedback) if feedback else '暂无。')).encode()
+        files['evals/evals.json']=canonical({'evals':[{'id':1,'prompt':'仅提供正面图和品类、颜色、尺码，请规划套图。',
+            'expectations':['背面图位有跳过说明','给出标注及干净文件名','不输出无来源的尺码或 SKU']+[rule['instruction'] for rule in rules[:3]]}]}).encode()
+        files['SKILL.md']=store_entry(fields,body+'\n')
+    from .skill_release import assemble, check
+    from .store_skill_quality import quality_gate
+    from .visual_conditions import generation_receipts
+    files=assemble({'profile':'learning','files':files,'rule_generation':generation_receipts(rules,'learning_artifact/'+artifact['sha256'])})
+    quality_gate(store,job,key,check(files,{'name':name,'sources':sources},'learning'))
+    directory=store.root/'jobs'/job/'store-skills'/key
+    result={'name':name,**extra,**_write_archive(directory,name,files),'version':version,'shop_key':shop_key,'accepted':False,
         'source_artifact_sha256':artifact['sha256'],'runtime_revision':loaded['revision'],'is_mock':loaded['is_mock'],
         'summary':{'rules':rules,'albums':sequence,'naming':f'记录 {len(naming)} 个商品的命名观察。在售 SKU/SKC 组合与统一货号格式待确认。'}}
-    store.put(job,'store_skill_exports',artifact['sha256'],result)
+    store.put(job,'store_skill_exports',key,result)
     return result
 
 
-def accept_store_skill(store,job,candidate):
-    if 'version' not in candidate:return checked_store_export(candidate)
-    ident=candidate['source_artifact_sha256']
+def accept_store_skill(store,job,candidate,*,review_id):
+    approval=store.get(job,'skill_reviews',review_id,{})
+    if ((approval.get('decision') or {}).get('action')!='approve' or approval['snapshot'].get('candidate')!=candidate
+            or digest(approval['snapshot'])!=approval['hash']):
+        raise AgentError('发布缺少匹配的人工批准')
+    if 'version' not in candidate:
+        from .skill_directory import local_directory
+        from .visual_distill import package_files
+        root=Path(local_directory(candidate)['directory'])
+        files=package_files(root)
+        public,held=public_members(files)
+        if public==files:return candidate
+        return candidate | _write_archive(root.parent/'public',root.name,public,held=held)
+    ident=store_export_key(candidate['source_artifact_sha256'],candidate.get('renderer_version',1))
     prior=store.get(job,'accepted_store_skill_exports',ident)
-    if prior:return checked_store_export(prior)
+    if prior:
+        checked_store_export(prior)
+        from .visual_distill import package_files
+        verify_public_files(package_files(Path(prior['entry']).parent),())
+        return prior
     checked_store_export(candidate)
     name=candidate['name']
     with zipfile.ZipFile(candidate['archive']) as archive:
@@ -206,8 +301,10 @@ def accept_store_skill(store,job,candidate):
     directory=Path(candidate['archive']).parent/'accepted'
     draft_evals=Path(candidate['entry']).parent/'evals'/'evals.json'
     if draft_evals.is_file():files['evals/evals.json']=draft_evals.read_bytes()
-    result=candidate|write_store_package(directory,name,files)|{'accepted':True,'candidate_sha256':candidate['sha256']}
-    store.put(job,'accepted_store_skill_exports',ident,result)
+    public,held=public_members(files)
+    result=candidate|_write_archive(directory,name,public,held=held)|{'accepted':True,'candidate_sha256':candidate['sha256']}
+    from .pipeline_workers import set_record
+    set_record(store,job,'accepted_store_skill_exports',ident,result)
     return result
 
 
@@ -303,6 +400,12 @@ description: {description}
     files['SKILL.md']=entry.encode()
     files['scripts/select_template.py']=Path(__file__).with_name('skill_template_selector.py').read_bytes()
     files['agents/openai.yaml']=(f'interface:\n  display_name: "商品图片风格 · 自动蒸馏"\n  short_description: "依据真实参考图与自动蒸馏配方，复用构图、光影、人物站位、标签和排版关系"\n  default_prompt: "使用 ${name} 为我的商品选择参考和配方，保留其做图关系并替换为目标商品与批准文案。"\n').encode()
+    from .skill_release import assemble, check
+    from .domain import NeedsInput
+    files=assemble({'profile':'learning','files':files})
+    problems=check(files,{'name':name},'learning')
+    if any(p['level']=='error' for p in problems):
+        raise NeedsInput('store_skill_quality','；'.join(p['message'] for p in problems))
     root=Path(destination).resolve();directory=root/name
     for relative,data in files.items():
         target=directory/relative
@@ -316,7 +419,7 @@ description: {description}
     target=root/(name+'.zip')
     if target.exists() and target.read_bytes()!=buffer.getvalue():raise AgentError('Immutable Codex archive differs')
     atomic_write(target,buffer.getvalue())
-    return {'name':name,'entry':str(directory/'SKILL.md'),'archive':str(target),'sha256':file_hash(target),
+    return {'name':name,'directory':str(directory),'entry':str(directory/'SKILL.md'),'archive':str(target),'sha256':file_hash(target),
         'source_artifact_sha256':artifact['sha256'],'runtime_revision':loaded['revision'],'selected_sources':count,
         'independent_products':len(products),'rules':len(loaded['style']['rules']),'recipes':len(loaded['recipes']),
         'file_count':len(files),'runtime_refinement_complete':True,'effectiveness_validated':False}

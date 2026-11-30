@@ -27,8 +27,10 @@ def test_automatic_compilation_exports_a_portable_source_bound_skill_and_replays
         assert result['codex_skill_exports']==exports
         service=Service(a.root)
         try:
-            assert any(r['kind']=='codex_skill' and r['id']==exported['sha256'] for r in service.artifacts(j))
-            assert service.artifact(j,exported['sha256'])==Path(exported['archive']).resolve()
+            assert exported['sha256'] not in {r['id'] for r in service.artifacts(j)}
+            with pytest.raises(ServiceError) as missing:service.artifact(j,exported['sha256'])
+            assert missing.value.status==404
+            assert service.artifact(j,exported['sha256'],review_preview=True)==Path(exported['archive']).resolve()
         finally:service.close()
         assert exported['source_artifact_sha256']==source['sha256'] and file_hash(Path(exported['archive']))==exported['sha256']
         assert exported['selected_sources']==len(loaded['presentation']['templates']) and exported['recipes']==len(loaded['recipes'])
@@ -47,7 +49,7 @@ def test_automatic_compilation_exports_a_portable_source_bound_skill_and_replays
         Path(exported['archive']).write_bytes(b'changed archive')
         service=Service(a.root)
         try:
-            with pytest.raises(ServiceError,match='Artifact changed'):service.artifact(j,exported['sha256'])
+            with pytest.raises(ServiceError,match='Artifact changed'):service.artifact(j,exported['sha256'],review_preview=True)
         finally:service.close()
     finally:a.close()
 

@@ -47,7 +47,8 @@ def queued(store):
 
 def existing_item(store, url, pipeline=None):
     return store.db.execute(ROWS+''' AND json_extract(i.data,'$.value')=?
-        AND json_extract(b.request,'$.config.platform_options.visual_pipeline') IS ?
+        AND COALESCE(json_extract(b.request,'$.config.platform_options.visual_pipeline'),
+                     json_extract(b.request,'$.config.platform_options.deferred_visual_pipeline')) IS ?
         AND i.status IN ('validating','needs_identity','grouped')
         AND (r.status IS NULL OR r.status NOT IN ('failed','cancelled'))
         AND NOT EXISTS (SELECT 1 FROM records WHERE job=i.id AND kind='collection_control' AND key='stop')

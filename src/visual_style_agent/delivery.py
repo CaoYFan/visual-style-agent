@@ -100,15 +100,18 @@ def delivery_summary(store,job):
 
 
 def export_delivery(store,job):
+    from .skill_directory import local_directory, portable_files
     info=store.job(job)
     if info['config'].get('production_workflow_version')==2:
         if info['status']!='completed':raise AgentError('Finish human acceptance before delivering a v2 result')
         if info['config']['learning_only']:
             approved=store.records(job,'accepted_learning')
             latest=max(approved,key=lambda row:row['revision']) if approved else None
-            skill=(store.get(job,'accepted_store_skill_exports',latest['sha256']) or store.get(job,'store_skill_exports',latest['sha256'])) if latest else None
+            from .codex_skill import selected_export_key
+            key=selected_export_key(store,job,latest['sha256']) if latest else None
+            skill=store.get(job,'accepted_store_skill_exports',key) if key else None
             if not skill or file_hash(Path(skill['archive']))!=skill['sha256']:raise AgentError('Approved store Skill is absent or has changed')
-            return skill|{'flow_complete':True}
+            return skill | local_directory(skill) | {'flow_complete':True}
         from .image_sets import export_set
         result=export_set(store,job)
         if not result['human_accepted']:raise AgentError('Current image set has no valid acceptance')
@@ -122,10 +125,9 @@ def export_delivery(store,job):
             return data
         artifact=summary['learning']['artifact']
         if artifact:
-            files['visual-style.skill']=verified(artifact['archive'],artifact['sha256'])
-            with zipfile.ZipFile(BytesIO(files['visual-style.skill'])) as archive:
-                for name in archive.namelist():files['learning/'+name]=archive.read(name)
-            portable['learning']['artifact']=artifact | {'archive':'visual-style.skill'}
+            files.update(portable_files(artifact))
+            portable['learning']['artifact']={key:value for key,value in artifact.items() if key!='archive'}
+            portable['learning']['artifact'].update(directory='visual-style',entry='visual-style/SKILL.md')
         for generation in portable['generations']:
             for index,output in enumerate(generation['outputs'],1):
                 name=f"images/{generation['id']}-{index}.png";files[name]=verified(output['path'],output['sha256']);output['path']=name

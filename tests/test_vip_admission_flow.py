@@ -253,7 +253,17 @@ def test_vt13_14_frozen_skill_and_human_decision(package,tmp_path,monkeypatch,ap
     assert result['reason']=='learning_review',result.get('waiting')
     report=ui.snapshot(package,tmp_path,result['job'])
     assert len(report['items'])==1 and report['items'][0]['skill_sha256']
+    exported=ui.export(package,tmp_path,result['job'])
+    page=Path(exported['page']).read_text()
+    visible=json.loads(page.split('id="payload">',1)[1].split('</script>',1)[0])
+    item=visible['items'][0]
+    assert visible['hash']==digest(report) and item['decision'] is None
+    assert item['entry']==item['skill']+'SKILL.md' and item['references']==item['skill']+'references/'
     signed=decision(report,approve)
+    if approve:
+        with pytest.raises(AgentError,match='不允许'):ui.apply_decision(package,tmp_path,signed,PROJECT)
+        assert not evidence.records(evidence.directory(package),evidence.index(evidence.directory(package)),'acceptance')
+        return
     assert ui.apply_decision(package,tmp_path,signed,PROJECT)['passed'] is approve
     assert ui.apply_decision(package,tmp_path,signed,PROJECT)['passed'] is approve
     records=evidence.records(evidence.directory(package),evidence.index(evidence.directory(package)),'acceptance')

@@ -18,6 +18,10 @@ def category(task,key=''):
     if task=='generate':return 'render'
     if task=='refine_style' and key.startswith('round-') and '-revise-delta' in key:return 'distill'
     if key.startswith('skill-author-') and key.split('-')[2].isdigit() and int(key.split('-')[2])>1:return 'revise'
+    if task=='patch_style' and key.startswith('visual-standard-'):return 'distill'
+    if task=='patch_style' and key.startswith('store-'):
+        import re
+        if re.match(r'store-(?:consolidate|autofix-[12])-1-',key):return 'distill'
     if task in {'refine_style','patch_style'} or key.startswith(('learning-revise','learning-delta','learning-reobserve','learning-add-')):return 'revise'
     return 'distill'
 
@@ -25,13 +29,26 @@ def category(task,key=''):
 def settings(config,task):
     policy=config.learning_optimization
     if not policy:return None
+    if task in ('visual_review_plan','visual_inference','visual_cards') and task not in policy.stages:
+        for prior in ('visual_author','author','synthesize'):
+            if prior in policy.stages:return policy.stages[prior]
     if task not in policy.stages:raise AgentError('Missing production stage settings: '+task)
     return policy.stages[task]
 
 
-def response_schema(task):
+def response_schema(task, *, store_rules=False, optimized=True):
     schema=deepcopy(TASK_SCHEMAS[task].model_json_schema())
-    rule=schema.get('$defs',{}).get('Rule')
+    if not store_rules:
+        # Keep paid checkpoints and original wire contracts byte-compatible.
+        definition=schema.get('$defs',{}).get('Rule',{})
+        fields=('topic','slot_role','condition','conditions','params')
+        for field in fields:
+            definition.get('properties',{}).pop(field,None)
+        patch=schema.get('$defs',{}).get('RulePatch',{}).get('properties',{}).get('field',{})
+        for choice in patch.get('anyOf',[]):
+            if 'enum' in choice:choice['enum']=[v for v in choice['enum'] if v not in fields]
+    if not optimized:return schema
+    rule=schema.get('$defs',{}).get('Rule') or schema.get('$defs',{}).get('ObservedRule')
     if rule:
         for field,values in [('type',['visual_style','process_constraint']),('scope',['general','product_specific'])]:
             rule['properties'][field]={'type':'string','enum':values}
@@ -80,7 +97,7 @@ def call_stage(store,row,meta):
     return category(meta.get('task') or (stage['task'] if stage else ''),row['stage'])
 
 
-def check_stage_budget(store,job,config,task,key,input_tokens,output_tokens,*,attempt=1,model=None):
+def check_stage_budget(store,job,config,task,key,input_tokens,output_tokens,*,attempt=1,model=None,visual_retry_parent=None):
     from .model_budget import nano,price
     policy=config.learning_optimization
     if not policy:return
@@ -98,7 +115,7 @@ def check_stage_budget(store,job,config,task,key,input_tokens,output_tokens,*,at
         'basis':'bounded_request_context_plus_stage_max_tokens','policy_sha256':digest(policy.model_dump()),
         'limits':cap.model_dump()}
     store.put(job,'learning_stage_estimates',digest({'key':key,'attempt':attempt}),estimate)
-    if (not config.skill_main_only and usage['tokens']+input_tokens+output_tokens>cap.tokens
+    if (not config.skill_main_only and not store.get(job,'pilot_token_grant','current') and usage['tokens']+input_tokens+output_tokens>cap.tokens
             or usage['requests']+1>cap.requests or usage['amount']+amount>nano(cap.amount)):
         raise NeedsInput('stage_budget_exceeded',name+' estimate exceeds its independent budget; an explicit stage grant is required')
     review=store.get(job,'stage_retry_rate_reviews',name)
@@ -119,7 +136,32 @@ def check_stage_budget(store,job,config,task,key,input_tokens,output_tokens,*,at
         raise NeedsInput('stage_retry_rate',name+' retry rate exceeds 20%')
     stage_settings=settings(config,task)
     retries=[r for r in store.records(job,'model_call_details') if r.get('sub_stage')==key and r.get('attempt',1)>1]
-    if attempt>stage_settings.max_retries+1 or sum(r.get('cost',0) for r in retries)>=nano(stage_settings.max_retry_cost) and retries:
+    maximum=stage_settings.max_retries+1
+    if task=='visual_measure' and visual_retry_parent:
+        headroom=store.get(job,'visual_output_retry','current',{})
+        latest=store.db.execute('SELECT id,status FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(job,key)).fetchone()
+        lost=store.get(job,'visual_missing_response_retry',visual_retry_parent,{})
+        reconciled=(latest and latest['status']=='written_off' and lost.get('stage')==key and lost.get('attempt')==attempt
+                    and store.get(job,'model_manual_reconciliations',visual_retry_parent,{}).get('basis')=='reserved')
+        if (headroom.get('model')!=model or output_tokens!=headroom.get('output_tokens') or not latest
+                or latest['id']!=visual_retry_parent or (latest['status']!='settled' and not reconciled)):
+            raise AgentError('截断重试与已结算的原图调用不一致')
+        maximum=min(headroom['max_calls'],config.limits.stage_requests)
+    if task=='visual_measure' and not visual_retry_parent and attempt==maximum+1:
+        grant=store.get(job,'visual_measure_recovery','current',{})
+        feedback=store.get(job,'model_validation_feedback',key,{})
+        if grant.get('stage')==key and feedback.get('source_call')==grant['call_id'] and feedback['status']=='pending':
+            latest=store.db.execute('SELECT id,status FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(job,key)).fetchone()
+            if latest and latest['id']==grant['call_id'] and latest['status']=='settled' and feedback['input_hash']==grant['input_hash']:
+                maximum=attempt
+    if task=='refine_style' and attempt==maximum+1:
+        grant=store.get(job,'pilot_rule_evidence_retry','current')
+        if grant and grant['key']==key and grant['attempt']==attempt:
+            latest=store.db.execute('SELECT id,status FROM model_calls WHERE job=? AND stage=? ORDER BY rowid DESC LIMIT 1',(job,key)).fetchone()
+            frozen=store.db.execute('SELECT input_hash FROM stages WHERE job=? AND key=?',(job,key)).fetchone()
+            if latest and latest['id']==grant['parent_call_id'] and latest['status']=='settled' and frozen and frozen['input_hash']==grant['input_hash']:
+                maximum=attempt
+    if attempt>maximum or sum(r.get('cost',0) for r in retries)>=nano(stage_settings.max_retry_cost) and retries:
         raise NeedsInput('stage_retry_exhausted','Stage retry count or retry cost exhausted')
 
 
@@ -148,6 +190,8 @@ def run(runtime,key,task,payload):
         chunk['style']['rules']=[r for r in chunk['style']['rules'] if r['dimension']==dimension]
         chunk['compilation_contract']['instruction']+=' 本次仅生成'+dimension+'维度，视觉规则至少2条；配方仅2-3条。规则ID用'+dimension+'前缀防止跨块冲突，不输出其他维度。'
         chunk['compilation_contract']['dimension']=dimension
+        if task=='synthesize' and payload.get('store_rule_contract'):
+            chunk['compilation_contract']['instruction']+=' '+payload['store_rule_contract']['instruction']
         chunk_key=key+'-chunk-'+dimension
         try:piece=runtime.run(chunk_key,task,chunk)
         except NeedsInput as error:
@@ -166,7 +210,7 @@ def run(runtime,key,task,payload):
         for dimension,piece in zip(runtime.config.learning_optimization.dimensions,pieces):
             for rule in piece['rules']:
                 if rule['dimension']!=dimension:raise AgentError('Compiler chunk returned another dimension')
-                if rule['id'] in ids or rule['instruction'].strip() in instructions:raise AgentError('Compiler chunks contain duplicate rule IDs or instructions')
+                if rule['id'] in ids or (not payload.get('store_rule_contract') and rule['instruction'].strip() in instructions):raise AgentError('Compiler chunks contain duplicate rule IDs or instructions')
                 ids.add(rule['id']);instructions.add(rule['instruction'].strip());rules.append(rule)
         result=deepcopy(payload['style']);result['rules']=rules
         result['missing_dimensions']=sorted({'product','lighting','layout','detail','outfit'}-{r['dimension'] for r in rules})
@@ -203,6 +247,13 @@ def local_repair(task,result,payload):
             row['uncertain'].append('模型将画面判为非目标商品，该画面的配色不计入目标商品色卡。')
             row.update(colors=[],is_color_card=False,arrangement='',multiple_variants=None)
             repairs.append({'asset_id':ident,'action':'discard_non_target_color_claim'})
+        presentation=row.get('presentation')
+        if isinstance(presentation,dict) and isinstance(presentation.get('labels'),list):
+            for index,label in enumerate(presentation['labels']):
+                # These describe a frame or typographic hierarchy, never a label's function.
+                if isinstance(label,dict) and label.get('kind') in ('infographic','fine_print'):
+                    repairs.append({'asset_id':ident,'label':index,'action':'use_other_label_kind','original':label['kind']})
+                    label['kind']='other'
         if 'arrangement' not in row and len(row.get('colors',[]))<=1:row['arrangement']='';repairs.append({'asset_id':ident,'action':'default_arrangement'})
         if row.get('role') in {'closeup','close-up','close_up'}:row['role']='detail';repairs.append({'asset_id':ident,'action':'normalize_role'})
         try:frame_schema.model_validate(row)
@@ -216,10 +267,14 @@ def local_repair(task,result,payload):
 
 
 def narrow_payload(payload,failed):
+    if payload.get('repair_asset_ids'):
+        raise NeedsInput('model_output_invalid','局部修复仍未通过结构校验：'+', '.join(failed))
     value=deepcopy(payload);ids=set(failed)
     value['frames']=[f for f in value['frames'] if f['asset_id'] in ids]
     for field in ('source_previews','source_crops'):
         if field in value:value[field]=[f for f in value[field] if f['asset_id'] in ids]
+    if 'carousel_layout_assets' in value:
+        value['carousel_layout_assets']=[ident for ident in value['carousel_layout_assets'] if ident in ids]
     value['repair_asset_ids']=failed
     return value
 

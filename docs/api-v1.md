@@ -66,6 +66,8 @@ HTTP 200 仅证明基础可访问，不证明平台商品真实或身份正确�
 | GET /workbench/captures/{id}/{sha256} | 任务采集目录中的原有图片，绑定采集回执及文件哈希 |
 | GET /workbench/images | 真实生成效果图和采集原图的相册目录 |
 | POST /workbench/collections | 接收单个天猫商品详情页 `url`，沿用 `Idempotency-Key`。worker 按账号核验后留在原商品页采集，归档种子及同店同品牌参考的图片与 SKU/SKC 关联。传入 `pipeline_version: 4` 时，完整快照自动衔接蒸馏和验收 |
+| POST /workbench/items/{item}/start-distill | 工作台「开始蒸馏」，空请求体，使用服务端模型及预算配置校验并复用已冻结图册。支持早期无流水线标记的采集任务。Bearer 接口 `/items/{item}/distill`（同一 `/workbench` 前缀）可显式提供蒸馏配置 |
+| POST /workbench/items/{item}/redistill | 工作台「重新蒸馏」，空请求体。从失败、取消或验收退回后已结束的尝试重开，保留原记录。两个入口均进入共用蒸馏 Worker，由独立验收 Worker 对同一 Skill 执行四层检查 |
 | POST /workbench/items/{id}/verify、/retry | 天猫明确要求登录或验证码时可打开专用浏览器。账号访问受限时后台停止请求，获得本机恢复回执后续跑原任务 |
 
 节点 `kind` 为 graph/model/tool/check/compile，`status` 为 pending/running/retrying/succeeded/waiting_input/failed/skipped/cancelled。包含 node_key、parent、attempt、attempts、开始/结束/耗时、input_hash、outputs、reason/error、actions、metadata 和 version。Run 绑定 task_id；模型节点 metadata 包含 task/model_id，参考轮/商品信息在相应节点 metadata 中。每轮参考、每次返工和审核修订拥有独立 key。
@@ -164,7 +166,7 @@ image_budget 给每次图片操作配置 model_id 和 amount_per_operation，使
 
 ### 本地工作台、选图预览和 V3 提交恢复（2026-11-14）
 
-`./agent --data-dir DATA serve --with-worker --port 8765` 在原 API 同源提供工作台。`--with-worker` 可选，明确开启一个生产执行器；不传则仍由独立 worker 推进。只监听 127.0.0.1，真实采集通过 `VSA_TMALL_LIVE_ENABLED=1` 启用。Host、Origin 校验和 CSP 生效。业务首页会话仅授权工作台数据、素材和仅采集动作。操作工作台继续使用内存中的 Bearer，CLI 显示 token 文件位置。
+`./agent --data-dir DATA serve --with-worker --port 8765` 在原 API 同源提供工作台。`--with-worker` 可选，明确开启一个生产执行器；不传则仍由独立 worker 推进。只监听 127.0.0.1，真实采集通过 `VSA_TMALL_LIVE_ENABLED=1` 启用。Host、Origin 校验和 CSP 生效。业务首页会话可读取工作台数据和素材，并提交服务端允许的按钮操作。「开始蒸馏」和「重新蒸馏」沿用服务端模型及预算配置。操作工作台继续使用内存中的 Bearer，CLI 显示 token 文件位置。
 
 工作台支持批量链接提交、品牌/状态筛选、节点尝试、Token 额度、待处理事项、学习包审核、上传自己的商品图、独立图片审核/返修/拒绝、取消、原任务查询和明确的 V3 幂等恢复。POST /v1/productions 的 url 可为一个字符串或 1～100 个链接的数组，多链接仍同品牌同范围归组；多链接不能同时指定一个含糊的 target_asset，学习后逐 Run 补图。界面不会将真实链接作为 MOCK 素材运行。所有操作沿用版本/幂等/审核哈希，页面不自动提交接受决定。
 
@@ -212,7 +214,7 @@ CLI 对应 `input JOB --production selection.json`、`approve JOB --review REVIE
 
 新建`custom + learning_only + learning_images + 成对模型`任务会冻结`learning_compilation_version=1`；历史配置缺字段时不自动升级。综合与作者节点采用精简但保留全量事实/引用/图位的上下文，低思考流式请求，空正文/非法JSON或语义引用错误最多补正一次；每次调用独立授权与记账，未知用量先暂停。作者配方绑定真实模板与已知规则，成功后自动生成自包含Codex skill ZIP。
 
-Agent摘要及Run详情增加`codex_skill_exports`，每项含`name/entry/archive/sha256/source_artifact_sha256/runtime_revision/selected_sources/rules/recipes`等信息。`artifacts`增加`kind=codex_skill`，沿用`GET /v1/runs/{run_id}/artifacts/{sha256}`下载；归档须处于对应任务目录内并匹配登记哈希，变更后返回409。导出和学习审核接受分别记录；生成skill不会自动接受学习包或授权生图。
+Agent摘要及Run详情增加`codex_skill_exports`，每项含`name/directory/entry/archive/sha256/source_artifact_sha256/runtime_revision/selected_sources/rules/recipes`等信息。`artifacts`增加`kind=codex_skill`，沿用`GET /v1/runs/{run_id}/artifacts/{sha256}`下载；归档须处于对应任务目录内并匹配登记哈希，变更后返回409。导出和学习审核接受分别记录；生成skill不会自动接受学习包或授权生图。
 
 ## 标准 Skill 流水线
 
@@ -247,7 +249,36 @@ Agent摘要及Run详情增加`codex_skill_exports`，每项含`name/entry/archiv
 
 `./agent platform-admission-review --platform vip` 输出本地审核页。指定审核人 caoyifan 逐件核对主图顺序、类目和识别依据，可修改类目，填写姓名并导出决定。使用 `./agent platform-admission-review --platform vip --import decision.json` 导入。全部待定稿样本获准后，Agent 回放夹具并冻结包含这些夹具的新包。勘察与有效离线基线可追溯到旧包，采集与 Skill 验收重新按新包绑定。审核页采用本机文件及手工署名，身份凭据由本机操作者管理。
 
-用 `./agent platform-pilot --url 商品链接` 分别试采每个档期，再导出审核页核对每件商品。唯品会种子推荐不足时，可在同一条命令后重复使用 `--candidate-url 商品链接` 补充同档期参考商品。Agent 从断点继续，保留种子原始推荐，按实页核对品牌与档期后才计入。完整且顺序已审核的三个不同档期计入正式准入。用 `./agent platform-pilot-accept --manifest 清单路径 --config 生产配置` 启动冻结蒸馏。任务和模型账本保存在数据目录的 `platform-pilot-runs/任务ID`，使用现有学习审核。运行 `./agent platform-admission-review --platform vip --job 任务ID` 导出 Skill 审核页并按前述方式导入。拒绝原因及批准结果绑定 Skill 哈希和任务编号。正式开放另需天猫真实回归、真实 Skill 验收及用户决定的开关。
+用 `./agent platform-pilot --url 商品链接` 分别试采每个档期，再导出审核页核对每件商品。唯品会种子推荐不足时，可在同一条命令后重复使用 `--candidate-url 商品链接` 补充同档期参考商品。Agent 从断点继续，保留种子原始推荐，按实页核对品牌与档期后才计入。完整且顺序已审核的三个不同档期计入正式准入。用 `./agent platform-pilot-accept --manifest 清单路径 --config 生产配置` 启动冻结蒸馏。经授权的流程测试可加 `--provider-token-limits`，让这一套试采使用中转模型支持的输出上限，并暂停累计 token 限额。费用、调用次数和人工审核继续按原配置执行。原任务因输出截断暂停时，可用同一清单和该参数续跑。任务和模型账本保存在数据目录的 `platform-pilot-runs/任务ID`，使用现有学习审核。运行 `./agent platform-admission-review --platform vip --job 任务ID` 导出 Skill 审核页并按前述方式导入。拒绝原因及批准结果绑定 Skill 哈希和任务编号。正式开放另需天猫真实回归、真实 Skill 验收及用户决定的开关。
 
 
 在本地数据目录配置独立的 platform-repair.json 后，空闲 Worker 会从已有故障快照提出一次修复建议。修复模型需要单独授权的文本预算和零出图额度。回放失败会留下结果，回放通过的候选进入人工审核。
+
+
+### 蒸馏产物目录
+
+Python Agent 的新产物返回 `directory` 和 `entry`，分别指向本地 Skill 目录和其中的 `SKILL.md`。同级的 `references/` 保存规则与参考资料。套图或生产交付 ZIP 内直接包含该目录。
+
+工作台通过 `GET /v1/workbench/skills/{run_id}/{sha256}?file=SKILL.md` 获取文件清单与正文，也可以按清单读取 `references/` 中的单个文件。工作台的 ZIP 下载保留最外层 Skill 目录。原始归档 `archive` 与 `sha256` 用于校验、执行和复用，历史审核快照继续按原归档哈希核验。
+
+
+## 蒸馏候选审核
+
+工作台打开 `/skill-review?run=任务ID`。读取 `GET /v1/workbench/items/{run_id}/skill-review` 可得到冻结文件、审核哈希、四层验收结果和允许的动作。指定 `?review=审核ID` 可读取历史快照。未完成的层显示为未执行。
+
+视觉候选在工作台显示逐位出图单、参考图和场景适配表状态。每份出图单列出本位版式、参考图场景和替换场景。使用 Skill 时先取得逐位计划，回复“出”后按计划出图。缺少适配表或商品特征时，中性影棚和信息图保留本位场景，其他图位使用白底影棚。可填写意见并直接选择通过、二次蒸馏或重新蒸馏。重新蒸馏默认复用实测。遇到字段等待时，页面向 `POST /v1/workbench/items/{run_id}/skill-wait` 提交当前等待快照的 `hash` 和所选 `choice`，记录处理人和处理方式后重新入队。
+
+在页面提交决定使用 `POST /v1/workbench/items/{run_id}/skill-review`，使用同源浏览器会话，携带 `Idempotency-Key`，请求体包含当前 `review_id`、`hash` 和 `action`。离线导入需要审核人填写姓名及本人确认，并在交互终端核对导出内容后输入 `yes`。
+
+提交二次蒸馏时，任意非空意见都会进入模型规划。仅开启自查且没有可修改项时返回 400。模型无法将原话对应到候选内容时，视觉任务以 `plan_unresolved` 正常结束，学习任务回到原学习版本的审核节点。审核页显示原因并回填原话，可用新的审核哈希再次提交。提交前显示预计上限，计划冻结后按具体对象更新工作量。
+
+| action | 参数与结果 |
+| --- | --- |
+| `approve` | 发布当前视觉候选。格式、完整性和加载测试均须通过。盲评对照仅供参考。 |
+| `second` | 提供 `opinion` 或 `self_check: true`。意见和自查可合用。下一版显示冻结计划、来源与变更文件。 |
+| `redistill` | 必填布尔值 `reuse_measurements`，可选 `redistill_reason`。复用同一采集，待新版本批准后切换发布。 |
+| `discard` | 记录作废决定，保留审核历史。 |
+
+同一决定重复提交返回原结果，过期哈希返回 409。模拟候选只允许重新蒸馏或作废。唯品会准入通过本地审核页导出决定，由 caoyifan 审核。审核目录只读复查命令为 `./agent skill-recheck 目录`。
+
+若视觉蒸馏曾因已结算的自动修正补丁校验失败而终止，可执行 `./agent --data-dir 数据目录 queue-resume-autofix RUN`，再由 Worker 续跑。恢复入口核对原任务、供应商回执和成功阶段哈希。被拒补丁消耗原有修正轮次，剩余问题随候选交给自动验收。若已成功的写作回执仅因参考图短名而无法组装，可用同一命令绑定唯一匹配的图片路径，再从缓存组装。耗尽修正轮次时，候选中的来源卖点字段标记为“待补蒸馏”，原始回执保留，该问题继续阻止批准。

@@ -182,6 +182,30 @@ def test_render_six_sections_and_promotion():
     assert promotion({'layout':4,'lighting':4},{'layout':3,'lighting':4})['passed']
 
 
+def test_visual_retry_ceiling_binds_paid_parent_model_and_output(tmp_path):
+    cfg=config()
+    cfg.learning_optimization.stages['visual_measure']=cfg.learning_optimization.stages['observe_collection']
+    agent=Agent(tmp_path,PROJECT)
+    job=agent.create(cfg)
+    store=agent.store
+    model=cfg.model_id
+    try:
+        ledger=ModelLedger(store)
+        ledger.reserve(job,'paid','batch',model,1000,500,cfg.model_budget,cfg.limits)
+        ledger.settle(job,'paid',{'model':model,'prompt_tokens':1000,'completion_tokens':500})
+        store.put(job,'visual_output_retry','current',{'model':model,'output_tokens':4096,'max_calls':3})
+        def check(attempt,parent='paid',tokens=4096):
+            check_stage_budget(store,job,cfg,'visual_measure','batch',1000,tokens,attempt=attempt,model=model,
+                               visual_retry_parent=parent)
+        check(3)
+        with pytest.raises(NeedsInput,match='retry count'):check(4)
+        with pytest.raises(AgentError,match='已结算'):check(3,parent='another-call')
+        with pytest.raises(AgentError,match='已结算'):check(3,tokens=8192)
+        with pytest.raises(NeedsInput,match='retry count'):check(3,parent=None)
+    finally:
+        agent.close()
+
+
 def test_stage_budgets_grants_versions_and_holdout_isolation(tmp_path):
     a=Agent(tmp_path,PROJECT);c=config();j=a.create(c)
     try:
@@ -469,3 +493,56 @@ export function createStream(args){return relay(args,async(_url,options)=>{
         assert [e['type'] for e in agent.store.events(job)].count('model_validation_retry')==1
         assert not agent.store.records(job,'compiled_style_normalizations')
     finally:runtime.close();agent.close()
+
+
+def test_collection_repair_preserves_labels_and_narrows_layout_once():
+    from visual_style_agent.learning_optimization import narrow_payload
+    from test_presentation import frame
+    presentation=frame('a')
+    label=presentation['labels'][0]
+    label['kind']='infographic'
+    row={'asset_id':'a','role':'detail','scene':'studio','colors':[],'arrangement':'',
+         'detail_scope':'unknown','shared_colors':[],'evidence':'visible','uncertain':[],'presentation':presentation}
+    payload={'frames':[{'asset_id':'a'},{'asset_id':'b'}], 'carousel_layout_assets':['a','b'],
+             'source_previews':[{'asset_id':'a'},{'asset_id':'b'}]}
+    result,repairs,failed=local_repair('observe_collection',{'frames':[row]},payload)
+    assert result['frames'][0]['presentation']['labels']==[label|{'kind':'other'}]
+    assert label['kind']=='infographic' and repairs[0]['original']=='infographic' and failed==['b']
+    partial=narrow_payload(payload,failed)
+    assert partial['carousel_layout_assets']==['b'] and partial['source_previews']==partial['frames']==[{'asset_id':'b'}]
+    with pytest.raises(NeedsInput,match='局部修复'):
+        narrow_payload(partial,failed)
+
+
+def test_pilot_rule_retry_is_bound_to_one_settled_parent_and_stage(tmp_path):
+    from visual_style_agent.model_recovery import authorize_rule_evidence_retry
+    from test_v4_learning import usage
+    agent=Agent(tmp_path,PROJECT)
+    try:
+        stage='round-1-revise-delta'
+        settings=config(stages={'refine_style':{'max_retries':1}})
+        job=agent.create(settings,request_extra={'pilot_admission':{'platform':'vip','manifest_sha256':'fixture'}})
+        store=agent.store
+        ledger=ModelLedger(store)
+        store.stage_started(job,stage,'input','refine_style')
+        for call in ('first','second'):
+            ledger.reserve(job,call,stage,settings.model_id,10,100,settings.model_budget,settings.limits)
+            ledger.settle(job,call,usage())
+        note='One evidence-only retry'
+        error='Refinement cites unknown evidence'
+        store.status(job,'failed',error)
+        store.put(job,'model_validation_feedback',stage,{'status':'pending','input_hash':'input','feedback':{'error':error}})
+        store.put(job,'model_request_inputs','second',{'input_hash':'input','payload':{'compilation_contract':{'purpose':'round_style_delta'},
+                  'observations':[{'product_id':'seed'},{'product_id':'current'}]}})
+        grant=authorize_rule_evidence_retry(store,job,stage,note)
+        assert grant['product_ids']==['seed','current'] and grant['parent_call_id']=='second'
+        assert authorize_rule_evidence_retry(store,job,stage,note)==grant
+        check_stage_budget(store,job,settings,'refine_style',stage,10,100,attempt=3)
+        for key,attempt in ((stage,4),('round-2-revise-delta',3)):
+            with pytest.raises(NeedsInput,match='retry count'):
+                check_stage_budget(store,job,settings,'refine_style',key,10,100,attempt=attempt)
+        ledger.reserve(job,'third',stage,settings.model_id,10,100,settings.model_budget,settings.limits)
+        with pytest.raises(NeedsInput,match='retry count'):
+            check_stage_budget(store,job,settings,'refine_style',stage,10,100,attempt=3)
+    finally:
+        agent.close()

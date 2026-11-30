@@ -242,18 +242,21 @@ def package_skill(store: Store, job: str, style: dict, draft: dict, revision: in
             z.writestr(item,data)
     archive_hash=hashlib.sha256(archive.getvalue()).hexdigest()
     directory=store.root/"jobs"/job/"skills"/archive_hash
-    archive_path=directory/"visual-style.skill"
-    if not archive_path.exists():
-        for name,data in files.items():
-            atomic_write(directory/"unpacked"/name,data)
-        atomic_write(archive_path,archive.getvalue())
-    elif file_hash(archive_path)!=archive_hash:
+    prior=store.get(job,"skill_artifacts",archive_hash)
+    archive_path=Path(prior["archive"]) if prior else directory/"visual-style.zip"
+    if archive_path.exists() and file_hash(archive_path)!=archive_hash:
         raise AgentError("Immutable skill archive was modified")
-    result={"archive":str(archive_path),"sha256":archive_hash,"revision":revision,
-            "is_mock":style["is_mock"]}
-    store.put(job,"skill_artifacts",archive_hash,result)
+    if not archive_path.exists():
+        atomic_write(archive_path,archive.getvalue())
+    from .skill_directory import local_directory
+    result=prior or {"archive":str(archive_path),"sha256":archive_hash,"revision":revision,
+                     "is_mock":style["is_mock"]}
+    location=local_directory(result)
+    if not prior:
+        result.update(location)
+        store.put(job,"skill_artifacts",archive_hash,result)
     for row in overlay_index:
-        store.put(job,'presentation_previews',row['sha256'],row|{'path':str(directory/'unpacked'/row['resource'])})
+        store.put(job,'presentation_previews',row['sha256'],row|{'path':str(Path(location['directory'])/row['resource'])})
     return result
 
 

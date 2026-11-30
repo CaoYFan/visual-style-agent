@@ -43,6 +43,8 @@ def budget_version(store,job):
         "SELECT * FROM model_budget_accounts WHERE scope='run' AND id=? ORDER BY kind",(job,))]
     value={'total_token_limit':config.get('total_token_limit'),'requests':config.get('limits',{}).get('model_requests'),
         'accounts':accounts,'stages':config.get('learning_optimization',{}).get('budgets',{}) if config.get('learning_optimization') else {}}
+    grant=store.get(job,'pilot_token_grant','current')
+    if grant:value['pilot_token_grant']=grant
     ident=digest(value)
     if not store.get(job,'model_budget_versions',ident):record(store,job,'model_budget_versions',ident,value)
     return ident

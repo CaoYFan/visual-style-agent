@@ -11,6 +11,9 @@ __pycache__/
 .browser-profiles/
 **/platform-sessions/
 **/session-state.json
+/src/visual_style_agent/platforms/admissions/
+/src/visual_style_agent/platforms/releases/active.json
+/src/visual_style_agent/platforms/releases/agent.lock
 api-token
 *.pem
 *.key

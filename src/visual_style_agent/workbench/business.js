@@ -20,7 +20,7 @@ const reasons = {
   target_input:'等待补充目标商品图', target_selection:'等待选择目标商品图', production_selection:'等待选择制作模板',
   production_start:'预检通过，等待启动确认', design_brief:'等待补充制作要求', needs_revision:'等待返修说明',
   model_budget_unknown:'等待核对模型用量', budget_exceeded:'已达到本地预算上限', model_budget_exceeded:'已达到模型预算上限',
-  stage_retry_rate:'阶段重试率触发暂停', distill_pending:'采集已完成，等待授权开始蒸馏（不会自动产生费用）',
+  stage_retry_rate:'阶段重试率触发暂停', distill_pending:'采集已完成，图册可用于蒸馏',
   stage_cost_deviation:'实际用量超出冻结预测，已暂停',
   provider_disabled:'当前图片服务未启用', image_auth:'图片服务授权异常', image_failed:'图片服务返回失败',
   image_timeout:'等待核对超时的出图任务', uncertain_external:'外部结果待核对', page_not_found:'商品页未找到',
@@ -606,6 +606,7 @@ function skillPanel(detail, key, busy) {
       <div class="audit-identity"><span class="audit-chip ${approved ? 'positive' : ''}">${escape(skillDecisions[skill.review.status])}</span>
         <span>v${escape(skill.artifact.revision || detail.skill_review.revision || 1)}</span>
         <button type="button" data-action="audit-copy" data-key="${escape(sha)}" aria-label="${escape(sha.slice(0,12))} · 复制完整 Skill SHA-256"><code>${escape(sha.slice(0,12))}</code> · 复制</button></div></header>
+    ${skill.directory_url ? `<button type="button" data-action="review-directory" data-key="${escape(skill.directory_url)}">查看 Skill 目录</button>` : ''}
     <div class="audit-summary"><div class="audit-stat-grid">
       <div><span>规则</span><strong>${count(skill.rules.length)}</strong><small>通用 ${general} · 单品专用 ${skill.rules.length-general}</small></div>
       <div><span>配方</span><strong>${count(skill.recipes.length)}</strong></div>
@@ -630,17 +631,7 @@ function skillPanel(detail, key, busy) {
       <div class="audit-recipes">${skill.recipes.map(recipeCard).join('')}</div></details>
     <details id="skill-processing" class="audit-section"><summary>处理记录（${count(skill.processing_log.length)}）</summary>
       <ol class="audit-timeline">${skill.processing_log.map(processingEntry).join('')}</ol></details>
-    ${pending ? `<div class="audit-actions">
-      ${editing ? `<div class="audit-feedback"><label>返修意见<textarea id="chain-skill-feedback" maxlength="10000">${chainField('skill_feedback','')}</textarea></label>
-        <label class="audit-check"><input type="checkbox" id="chain-skill-refresh" ${chainDrafts.get('skill_refresh') ? 'checked' : ''}>重新观察已冻结的图片</label>
-        <small>返修使用本任务剩余 token 额度。重新观察会增加视觉调用，实际用量随图量变化。</small></div>` : ''}
-      <div class="capture-actions">
-        <button type="button" class="primary" data-action="chain-skill-review" data-review="approve" data-hash="${escape(skill.review.hash)}" data-key="${key}" ${busy}>通过</button>
-        ${editing ? `<button type="button" data-action="chain-skill-review" data-review="changes" data-hash="${escape(skill.review.hash)}"
-          data-key="${key}" ${busy || (!chainDrafts.get('skill_feedback')?.trim() ? 'disabled' : '')}>提交返修</button>`
-          : '<button type="button" data-action="audit-edit">返修</button>'}
-        <button type="button" class="danger" data-action="chain-skill-review" data-review="reject" data-hash="${escape(skill.review.hash)}" data-key="${key}" ${busy}>拒绝</button>
-      </div></div>` : ''}
+    ${pending ? `<a href="${escape(skill.review_url)}">打开 Skill 审核页</a>` : ''}
   </section>`;
 }
 
@@ -811,6 +802,10 @@ function chainPanels(detail) {
       ${detail.album_copy.points.map((point,index) => `<label>识别 ${index+1}<input name="point" maxlength="160" value="${escape(point.text)}"></label>`).join('')}
       <button type="submit" ${busy}>确认文案并生成</button></form>`);
   }
+  if (detail.can_start_distill) {
+    panels.push(`<button type="button" data-action="chain-start-distill" data-key="${key}" ${busy}>开始蒸馏</button>`);
+  }
+  if(detail.skill_review_url) panels.push(`<a href="${escape(detail.skill_review_url)}">打开 Skill 审核页</a>`);
   if (detail.can_redistill) {
     panels.push(`<section class="chain-panel" aria-label="重新蒸馏"><h3>蒸馏未完成</h3>
       <p class="flow-reason">沿用同一份已采集的商品集合重新蒸馏。</p>
@@ -915,6 +910,8 @@ async function chainAction(button, action, key) {
       body.refresh_observations = $('chain-skill-refresh').checked;
     }
     done = '已提交 Skill 审核决定。';
+  } else if (action === 'start-distill') {
+    path = action; body = {}; done = '已提交蒸馏。';
   } else if (action === 'redistill') {
     path = 'redistill'; body = {}; done = '已重新开始蒸馏。';
   } else if (action === 'effect-cancel') {
@@ -1190,7 +1187,6 @@ async function refresh(initial=false) {
   try {
     const overview = await data('/v1/workbench?view=collection',session);
     if (version !== ui.version) return;
-    ui.pipelineConfigured = overview.pipeline_configured;
     ui.pipeline = overview.pipeline || [];
     if (currentTab()!=='skills') renderPipeline(ui.pipeline);
     ui.jobs = overview.jobs.sort((a,b) => taskSort(a) - taskSort(b));
@@ -1318,21 +1314,17 @@ function skillMarkdown(markdown) {
     return `<p>${clean(line)}</p>`;
   }).join('');
 }
-async function openSkill(key) {
+function openSkillDirectory(title, endpoint, downloadPath, filename) {
+  ++dialogVersion;
+  openDetail(title);
+  replace($('detail-content'), '<div class="dialog-actions">' + downloadButton(downloadPath,filename) + '</div><div data-directory></div>');
+  mountSkillDirectory($('detail-content').querySelector('[data-directory]'),
+    file => data(endpoint + '?file=' + encodeURIComponent(file)), skillMarkdown);
+}
+function openSkill(key) {
   const skill = [...(ui.skills ?? []),...(ui.detail?.skills ?? [])].find(item => skillKey(item) === key);
-  if (!skill) return;
-  const version = ++dialogVersion;
-  openDetail(skillTitle(skill));
-  const action = `<div class="dialog-actions">${downloadButton(skill.download,skill.filename)}</div>`;
-  try {
-    const result = await data('/v1/workbench/skills/' + encodeURIComponent(skill.source_id) + '/' + encodeURIComponent(skill.id));
-    if (version !== dialogVersion) return;
-    replace($('detail-content'), action + `<div class="skill-text">${skillMarkdown(result.markdown)}</div>`);
-  } catch (error) {
-    if (version !== dialogVersion) return;
-    if (error.status === 401) return disconnect(error.message);
-    replace($('detail-content'), '<p>Skill 正文暂不可预览。可以尝试下载归档包。</p>' + action);
-  }
+  if (skill) openSkillDirectory(skillTitle(skill), '/v1/workbench/skills/' + encodeURIComponent(skill.source_id)
+    + '/' + encodeURIComponent(skill.id), skill.download, skill.filename);
 }
 async function openSkillGeneration(key) {
   const skill = ui.skills?.find(card => skillKey(card) === key);
@@ -1601,7 +1593,7 @@ $('collection-form').addEventListener('submit', async event => {
   const supplements = $('supplement-links').value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
   const profile = $('collection-profile');
   if (!$('collection-profile-field').hidden && !profile.value) { collectionFeedback('请选择采集账号。'); return; }
-  const body = JSON.stringify({url:input.value.trim(),...(profile.value ? {profile_id:profile.value} : {}),...(supplements.length ? {supplements} : {}),...(ui.pipelineConfigured ? {pipeline_version:4} : {})});
+  const body = JSON.stringify({url:input.value.trim(),...(profile.value ? {profile_id:profile.value} : {}),...(supplements.length ? {supplements} : {}),pipeline_version:4});
   if (collectionSubmission?.body !== body) collectionSubmission = {body, key:crypto.randomUUID()};
   fields.disabled = true;
   collectionFeedbackItem = null;
@@ -1682,6 +1674,11 @@ document.addEventListener('click',event => {
   const {action,key,caption} = button.dataset;
   if (action === 'download') download(button);
   else if (action === 'skill') openSkill(key);
+  else if (action === 'review-directory') openSkillDirectory('Skill 目录',key,key+'?layout=directory','skill.zip');
+  else if (action === 'pipeline-skill') {
+    const endpoint = '/v1/workbench/pipeline/' + encodeURIComponent(key) + '/download';
+    openSkillDirectory(caption + ' Skill',endpoint,endpoint,caption + '.zip');
+  }
   else if (action === 'skill-generate') openSkillGeneration(key);
   else if (action === 'task-skills') showTaskSkills();
   else if (action === 'gallery') openGallery(key);
@@ -1709,7 +1706,7 @@ document.addEventListener('click',event => {
   }
   else if (action === 'album') openAlbum(key);
   else if (['collection-verify','collection-retry','collection-recheck','collection-delete'].includes(action)) collectionAction(button,action.slice(11),key);
-  else if (['chain-tokens','chain-effect-cancel','chain-review','chain-redistill','chain-skill-review','chain-model-switch'].includes(action)) chainAction(button,action.slice(6),key);
+  else if (['chain-tokens','chain-effect-cancel','chain-review','chain-start-distill','chain-redistill','chain-skill-review','chain-model-switch'].includes(action)) chainAction(button,action.slice(6),key);
 });
 window.addEventListener('popstate', () => {
   if (ui.session) {
@@ -1723,10 +1720,10 @@ connect();
 function renderPipeline(rows,visible=rows) {
   const owners = {collection:'采集',distill:'蒸馏',acceptance:'验收',generation:'出图'};
   const states = {queued:'已排队',running:'执行中',collected:'采集完整',distilled:'已蒸馏',collection_incomplete:'采集不完整',distill_failed:'蒸馏失败',
-    skill_accepted:'Skill 可用',skill_rejected:'已退回蒸馏',skill_blocked:'验收未通过',batch_ready:'本批已就绪',waiting_input:'待处理'};
+    plan_unresolved:'请补充蒸馏意见',awaiting_review:'等待人工审核',discarded:'已作废',skill_accepted:'Skill 可用',skill_rejected:'已退回蒸馏',skill_blocked:'验收未通过',batch_ready:'本批已就绪',waiting_input:'待处理'};
   replace($('pipeline-stages'),rows.length ? '<section class="section"><h2>流水线进度</h2><ul>'+rows.map(row=>
     '<li>'+escape(row.brand)+' · '+owners[row.stage_owner]+' · '+escape(states[row.state]||row.state)+' · '+count(row.tokens)+' tokens '+
-    escape((row.failed_checks||[]).map(check=>check.name+' · '+check.reason).join('，')||row.reason||'')+'</li>').join('')+'</ul></section>' : '');
+    escape((row.failed_checks||[]).map(check=>check.name+' · '+check.reason).join('，')||row.reason||'')+(row.review_url?' · <a href="'+escape(row.review_url)+'">打开审核页</a>':'')+'</li>').join('')+'</ul></section>' : '');
   const html = visible.map(row=>{
     const id=escape(row.id);
     if(row.fidelity) {
@@ -1734,11 +1731,13 @@ function renderPipeline(rows,visible=rows) {
         (row.offline?' disabled':'')+'>第 '+(i+1)+' 位纯规则</label>').join(' ');
       return '<section class="section" data-pipeline="'+id+'" data-version="'+escape(row.version)+'"><h2>'+escape(row.brand)+' · '+(row.offline?'已下线':'标准 Skill')+'</h2>'+
         '<details><summary>FIDELITY.md 验收报告</summary><pre class="pipeline-report">'+escape(row.fidelity)+'</pre></details>'+
-        downloadButton('/v1/workbench/pipeline/'+id+'/download',row.brand+'.skill')+(!row.offline?'<details><summary>生成主图</summary><form class="pipeline-generate">'+
+        '<button type="button" data-action="pipeline-skill" data-key="'+id+'" data-caption="'+escape(row.brand)+'">查看 Skill 目录</button>'+
+        downloadButton('/v1/workbench/pipeline/'+id+'/download',row.brand+'.zip')+(!row.offline?'<details><summary>生成主图</summary><form class="pipeline-generate">'+
         options+'<p><label>目标商品原图 <input name="target" type="file" required accept="image/*"></label> <label>品类 <input name="category" required></label></p>'+
         '<label>卖点（每行一条）<textarea name="points"></textarea></label><label>商品 Logo <input type="file" name="logo" accept="image/*"></label>'+
         '<button class="primary">生成主图</button></form></details><button data-pipeline-action="offline">下线版本</button>':'')+'</section>';
     }
+    if(row.review_url)return '<section class="section"><h2>'+escape(row.brand)+' · '+escape(states[row.state]||row.state)+'</h2><a href="'+escape(row.review_url)+'">打开 Skill 审核页</a></section>';
     if(row.batch) return '<section class="section" data-pipeline="'+id+'" data-hash="'+escape(row.batch.hash)+'"><h2>'+escape(row.brand)+' · 已处理 '+row.batch.end+'/'+row.batch.total+' 位</h2><ol>'+
       row.batch.slots.map(slot=>'<li>第 '+slot.position+' 位 '+(slot.image?'<button data-action="image" data-key="'+escape(slot.image)+'" data-caption="第 '+slot.position+' 位">查看生成图</button>':escape(slot.state==='pending_distill'?'待补蒸馏':'生成失败')+' '+escape(slot.reason||''))+'</li>').join('')+'</ol>'+
       (row.batch.end<row.batch.total?'<button data-pipeline-action="continue">继续</button>':'')+

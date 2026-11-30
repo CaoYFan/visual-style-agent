@@ -32,7 +32,7 @@ def learned(tmp_path,monkeypatch):
         return result
     monkeypatch.setattr(PiRuntime,'run',model)
     a=Agent(tmp_path/'data')
-    j=a.create(AgentConfig(learning_only=True,learning_images=True,learning_compilation_version=1,reference_count=1,
+    j=a.create(AgentConfig(learning_only=True,learning_images=True,reference_count=1,
         max_learning_products=5,limits={'image_calls':0}))
     r=a.run(j);assert r['reason']=='learning_review'
     yield a,j,r,captured,refreshes
@@ -53,7 +53,20 @@ def test_three_versions_keep_latest_observations_unchanged_rules_and_blueprint_r
     assert len(latest['learning_evidence']['revisions'])==2
     assert latest['learning_evidence']['revisions'][-1]['lineage']['parent_artifact_sha256']==second['sha256']
     assert load_skill(first)['style']==base['style'] and load_skill(second)['style']==middle['style']
-    exports=a.store.records(j,'codex_skill_exports');export=next(e for e in exports if e['source_artifact_sha256']==third['sha256'])
+    count=a.store.counters(j);a.run(j);assert a.store.counters(j)==count
+
+
+def test_exported_blueprint_resources_are_portable(learned,tmp_path):
+    a,_,_,_,_=learned
+    # A compiled learning task binds authored recipes to measured scene templates.
+    portable_agent=Agent(tmp_path/'compiled')
+    try:
+        job=portable_agent.create(AgentConfig(learning_only=True,learning_images=True,learning_compilation_version=1,
+            reference_count=1,max_learning_products=5,limits={'image_calls':0}))
+        result=portable_agent.run(job)
+        assert result['reason']=='learning_review'
+        export=portable_agent.store.records(job,'codex_skill_exports')[0]
+    finally:portable_agent.close()
     portable=tmp_path/'portable'
     with zipfile.ZipFile(export['archive']) as z:z.extractall(portable)
     root=portable/'visual-style';contract=json.loads((root/'references/task-contract.json').read_text())
@@ -64,7 +77,6 @@ def test_three_versions_keep_latest_observations_unchanged_rules_and_blueprint_r
     assert str(a.root) not in (root/'references/collections.json').read_text()
     image=root/row['assets'][0]['resource'];image.write_bytes(b'changed')
     assert subprocess.run(['python3',str(script),'--id','seed'],cwd=tmp_path,capture_output=True).returncode!=0
-    count=a.store.counters(j);a.run(j);assert a.store.counters(j)==count
 
 
 def test_accepted_version_can_be_refined_without_reaccepting_or_resetting_budget(learned):

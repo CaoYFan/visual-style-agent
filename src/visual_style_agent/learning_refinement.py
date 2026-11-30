@@ -109,6 +109,10 @@ def validate_lineage(row,products,rounds,seed_id):
         from .learning_quality import apply_patch
         patched,receipt=apply_patch(parent,lineage['patch'],selected,lineage['feedback_items'])
         if patched!=result or receipt!=lineage['patch_receipt']:raise AgentError('Feedback patch or field diff changed')
+    for step in lineage.get('auto_revisions', []):
+        from .learning_quality import apply_patch
+        result, receipt=apply_patch(result,step['patch'],selected,step['feedback_items'])
+        if receipt!=step['receipt']:raise AgentError('Automatic revision differs from its receipt')
     if result!=lineage['output_style'] or changes!=lineage['changes'] or digest(row['observations'])!=lineage['observations_sha256']:
         raise AgentError('Refinement output, differences or observation evidence changed')
     return set(scope)
@@ -120,9 +124,12 @@ def validate_start(store,job,base_hash,feedback,refresh_observations=False,new_r
     if not info['config'].get('learning_only'):raise AgentError('Start refinement in a learning-only job; existing production keeps its fixed skill')
     reviews=store.records(job,'learning_reviews')
     row=max(reviews,key=lambda r:r['snapshot']['artifact']['revision']) if reviews else None
+    if row and store.get(job,'skill_reviews',job+'-'+row['id']):
+        expected={'base_hash':base_hash,'feedback':feedback,'refresh_observations':refresh_observations,'new_references':new_references or []}
+        if store.get(job,'learning_release_refinements',row['id'])!=expected:raise AgentError('请在 Skill 审核页提交决定')
     if not row or row['snapshot']['artifact']['sha256']!=base_hash:raise AgentError('Refinement base is stale or is not the latest learning package')
     if not ((row['status']=='pending' and info['status']=='waiting_input' and info['reason']=='learning_review')
-        or (row['status']=='approved' and info['status']=='completed' and store.get(job,'accepted_learning',base_hash))):
+        or (row['status']=='approved' and (info['status']=='completed' or (info['reason']=='learning_review' and store.get(job,'learning_release_refinements',row['id']))) and store.get(job,'accepted_learning',base_hash))):
         raise AgentError('Refinement requires the current pending or accepted learning version')
     decision={'action':'changes','hash':row['hash'],'feedback':feedback,'refresh_observations':refresh_observations,
         'new_references':new_references or []}

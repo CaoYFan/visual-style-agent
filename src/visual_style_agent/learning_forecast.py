@@ -22,10 +22,19 @@ def profile(config,task):
 def workload(store,job,config):
     from .frozen_platform import uses_frozen_handoff
     policy=config.learning_optimization;settings=policy.forecast
-    if settings.workload:return settings.workload
+    frozen_request = store.db.execute("SELECT request FROM jobs WHERE id=?",(job,)).fetchone() if job else None
+    store_rules=config.production_workflow_version==2 and (
+        not frozen_request or json.loads(frozen_request[0]).get('store_skill_renderer_version')==2)
+    if settings.workload:
+        if not store_rules:return settings.workload
+        distill=dict(settings.workload.get('distill',{}))
+        distill['patch_style']=max(distill.get('patch_style',0),1+config.store_skill_autofix_rounds)
+        return settings.workload | {'distill':distill}
     n=config.reference_count+1;dims=len(policy.dimensions)
     result={s:{} for s in STAGES}
     result['distill']={'observe':n,'initialize':1,'choose':n-1,'compare':n-1,'revise':n-1,'synthesize':dims,'author':dims}
+    if store_rules:
+        result['distill']['patch_style']=1+config.store_skill_autofix_rounds
     if uses_frozen_handoff(config):del result['distill']['choose']
     if config.platform_options.get('reference_rule_delta')==1:
         result['distill']['refine_style']=result['distill'].pop('revise')
@@ -120,10 +129,18 @@ def calibrated_unit(store,config,task):
         return {'input_tokens':ti*count,'output_tokens':to*count,'amount':amount*count,'calls_per_unit':count,'basis':'paid_history_mean','samples':len(rows),
             'sample_sha256':digest([{'job':r['job'],'call':r['id'],'receipt':receipt} for r,receipt in rows]),'model':selected.model_id,'price_version':digest(rates.model_dump())}
     configured=settings.unit_estimates.get(task)
+    if not configured and task in ('visual_review_plan','visual_inference','visual_cards'):
+        configured=settings.unit_estimates.get('visual_author') or settings.unit_estimates.get('author')
     if not configured and task=='refine_style' and config.platform_options.get('reference_rule_delta')==1:
         configured=settings.unit_estimates.get('revise')
     if configured:
         ti=configured.input_tokens;to=configured.output_tokens;basis='configured_unit_estimate'
+    elif task=='patch_style' and config.production_workflow_version==2 and settings.unit_estimates.get('synthesize'):
+        # The store patch reads the compiled style without the source observations.
+        # Use the configured compiler input estimate until enough paid patch calls exist.
+        ti=settings.unit_estimates['synthesize'].input_tokens
+        to=config.learning_optimization.stages['patch_style'].max_tokens
+        basis='configured_synthesis_input_and_patch_output_cap'
     else:
         ti=config.model_budget.per_request_input_tokens
         to=config.learning_optimization.stages[task].max_tokens if task in config.learning_optimization.stages else 6144
@@ -173,13 +190,14 @@ def ensure_forecast(store,job,config,*,work=None):
     from .model_audit import require_reconciled
     require_reconciled(store,job)
     saved_work=store.get(job,'learning_forecast_work','current')
-    work=work if work is not None else saved_work['workload'] if saved_work else workload(store,job,config)
+    work=work if work is not None else saved_work.get('planning_workload',saved_work['workload']) if saved_work else workload(store,job,config)
     ident=digest({'forecast_version':2,'budget_version_id':budget_version(store,job),'workload':work,'policy':policy.forecast.model_dump()})
     prior=store.get(job,'learning_forecasts',ident)
     if prior:
         if not prior['approved_to_start']:raise NeedsInput('stage_forecast_exceeded','Whole-stage forecast exceeds its frozen budget; inspect learning_forecasts')
         return prior
     stages={};violations=[]
+    token_grant=store.get(job,'pilot_token_grant','current')
     for name in STAGES:
         usage=actual_usage(store,job,name);items=[];totals={'tokens':usage['tokens'],'requests':usage['requests'],'amount':usage['amount']}
         ti=usage['input_tokens'];to=usage['output_tokens']
@@ -191,18 +209,18 @@ def ensure_forecast(store,job,config,*,work=None):
             items.append({'task':task,'planned_units':units,'remaining_units':remaining,'requests_with_retries':requests,'unit':unit})
             totals['tokens']+=calls*(unit['input_tokens']+unit['output_tokens']);totals['requests']+=requests;totals['amount']+=calls*unit['amount']
             ti+=calls*unit['input_tokens'];to+=calls*unit['output_tokens']
-        cap=policy.budgets[name];exceeded=[k for k,limit in [('tokens',cap.tokens),('requests',cap.requests),('amount',nano(cap.amount))] if totals[k]>limit]
+        cap=policy.budgets[name];exceeded=[k for k,limit in [('tokens',cap.tokens),('requests',cap.requests),('amount',nano(cap.amount))] if totals[k]>limit and (k!='tokens' or not token_grant)]
         if exceeded:violations.append({'stage':name,'exceeded':exceeded})
         stages[name]={'estimate':totals,'estimated_input_tokens':ti,'estimated_output_tokens':to,'used_at_forecast':usage,'items':items,'limits':cap.model_dump()}
     combined={k:sum(stages[s]['estimate'][k] for s in STAGES) for k in ('tokens','requests','amount')}
     amount_account=store.db.execute("SELECT ceiling FROM model_budget_accounts WHERE scope='run' AND id=? AND kind='amount'",(job,)).fetchone()
     run_limits={'tokens':config.total_token_limit,'requests':config.limits.model_requests,
         'amount':amount_account['ceiling'] if amount_account else nano(config.model_budget.run.amount)}
-    exceeded=[k for k in combined if combined[k]>run_limits[k]]
+    exceeded=[k for k in combined if combined[k]>run_limits[k] and (k!='tokens' or not token_grant)]
     for kind in ('input_tokens','output_tokens'):
         account=store.db.execute("SELECT ceiling FROM model_budget_accounts WHERE scope='run' AND id=? AND kind=?",(job,kind)).fetchone()
         ceiling=account['ceiling'] if account else getattr(config.model_budget.run,kind)
-        if sum(stages[s]['estimated_'+kind] for s in STAGES)>ceiling:exceeded.append(kind)
+        if not token_grant and sum(stages[s]['estimated_'+kind] for s in STAGES)>ceiling:exceeded.append(kind)
     if exceeded:violations.append({'stage':'run','exceeded':exceeded})
     value={'id':ident,'forecast_version':2,'budget_version_id':budget_version(store,job),'workload':work,'stages':stages,
         'approved_to_start':not violations,'violations':violations,'retry_factor':policy.forecast.retry_factor,
@@ -270,6 +288,8 @@ def extend_revision_work(store,job,config,revision,*,refresh_count=0,added_produ
     tasks=work.setdefault('revise',{})
     for task,count in [('patch_style',1),('author',len(policy.dimensions)),('observe',refresh_count+len(added_products)),('compare',len(added_products)),('revise',len(added_products))]:
         if count:tasks[task]=tasks.get(task,0)+count
+    if config.production_workflow_version==2 and store.job(job)['request'].get('store_skill_renderer_version')==2:
+        tasks['patch_style']+=1+config.store_skill_autofix_rounds
     if added_products and config.collection_design_version:
         manifest=config.platform_options.get('reference_manifest')
         if not manifest:raise NeedsInput('learning_forecast_input','Freeze added reference albums before predicting revision cost')

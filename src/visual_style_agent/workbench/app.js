@@ -26,7 +26,8 @@ function actionButton(type,label,extra=''){return `<button data-action="${type}"
 const collectionActions={retry_collection:['retry','授权优先续采'],restart_collection:['restart','授权从头采集'],skip_collection:['skip','跳过并继续队列']};
 async function selectRun(id,updateList=true){const row=entries().find(r=>r.id===id);if(!row)return;selected=id;const version=++detailVersion;const detail=await api(row.readonly?'/v1/standalone/'+encodeURIComponent(id):'/v1/runs/'+encodeURIComponent(id));if(version!==detailVersion)return;current=detail;current.readonly=row.readonly;current.title=row.title;if(updateList)renderList();for(const url of blobs)URL.revokeObjectURL(url);blobs=[];const budget=current.model_budget?.total_tokens,review=current.reviews?.find(r=>r.status==='pending'),learning=current.learning_reviews?.find(r=>r.status==='pending');const rootNodes=(current.nodes||[]).filter(n=>!n.parent);const images=(current.artifacts||[]).filter(a=>['target','image'].includes(a.kind)).sort((a,b)=>(a.kind==='target'?0:1)-(b.kind==='target'?0:1));let controls='';
 if(!row.readonly&&!current.command_pending){if(current.status==='waiting_confirmation'&&review)controls+=actionButton('approve','接受这张图片')+actionButton('changes','要求修改')+actionButton('reject','拒绝结果');
-if(current.reason==='learning_review'&&learning)controls+=actionButton('approve-learning','接受学习包')+actionButton('changes-learning','返修学习包')+actionButton('reject-learning','拒绝学习包');
+if(current.reason==='learning_review'&&current.skill_review_url)controls+='<a href="'+escape(current.skill_review_url)+'">打开 Skill 审核页</a>';
+else if(current.reason==='learning_review'&&learning)controls+=actionButton('approve-learning','接受学习包')+actionButton('changes-learning','返修学习包')+actionButton('reject-learning','拒绝学习包');
 if(['production_selection','target_mask','clean_background','provider_capability','label_overflow','label_design','label_font'].includes(current.reason))controls+=actionButton('production','选择模板与制作方式');
 if(['target_input','target_selection'].includes(current.reason))controls+=actionButton('target','补充我的商品图');if(current.reason==='needs_revision')controls+=actionButton('feedback','提交修改要求');if(current.reason==='quality_evidence')controls+=actionButton('resume','重新核验同一张图');
 for(const op of current.external_operations||[]){if(op.status==='running'&&op.external_id)controls+=actionButton('query','查询原图片任务',`data-stage="${escape(op.stage)}"`);else if(op.status==='running'&&op.can_recover_submission)controls+=actionButton('recover','恢复原提交',`data-stage="${escape(op.stage)}" data-operation="${escape(op.operation_id)}"`);}
@@ -78,8 +79,21 @@ function renderV2Review(learning){
   }else if(delivery||skill){
     section.innerHTML=`<h3>已验收</h3><button type="button" data-download>下载${delivery?'套图与 Skill':' Skill'}</button>`;
   }else if(learning){
-    section.innerHTML=`<h3>Skill 质检摘要</h3>${summary(learning.snapshot.store_skill?.summary)}`;
+    const lint=learning.snapshot.store_skill_lint;
+    const issues=lint?.issues||[];
+    const groups=(learning.snapshot.consolidation_receipt||[]).flatMap(r=>r.groups||[]);
+    const merged=groups.length?`<details><summary>合并记录（${number(groups.length)} 组）</summary><ul>${groups.map(group=>`<li>${group.rule_ids.map(escape).join('、')} · ${escape(Object.entries(group.params).map(([k,v])=>k+' '+v.join('–')).join('，')||'未涉及数值参数')}</li>`).join('')}</ul></details>`:'';
+    section.innerHTML=`<h3>Skill 质检摘要</h3>${lint?`<p>内容检查 · ${number(lint.errors)} 项错误 · ${number(issues.filter(i=>i.level==='warning').length)} 项提醒 · 自动修复 ${number(learning.snapshot.auto_revisions?.length||0)} 轮</p><ul>${issues.map(i=>`<li>${escape(i.message)}</li>`).join('')}</ul>`:''}${merged}${summary(learning.snapshot.store_skill?.summary)}`;
   }else return;
+  const readable=skill || learning?.snapshot?.store_skill || learning?.snapshot?.artifact;
+  if(readable){
+    const details=document.createElement('details'),heading=document.createElement('summary'),host=document.createElement('div');
+    heading.textContent='查看 Skill 目录';
+    details.append(heading,host);section.append(details);
+    details.addEventListener('toggle',()=>{if(details.open && !host.childElementCount){
+      mountSkillDirectory(host,file=>api(artifact(readable.sha256)+'?file='+encodeURIComponent(file)));
+    }});
+  }
   $('detail').querySelector('.detail-head').after(section);
   async function submit(path,payload){
     if(run.command_pending)return;
@@ -108,7 +122,7 @@ function renderV2Review(learning){
       const asset=delivery||skill,response=await fetch(artifact(asset.sha256),{headers:{Authorization:'Bearer '+token}});
       if(!response.ok)throw Error('下载文件不可用');
       const download=document.createElement('a');download.href=URL.createObjectURL(await response.blob());blobs.push(download.href);
-      download.download=delivery?'image-set.zip':skill.name+'.skill';download.click();
+      download.download=delivery?'image-set.zip':skill.name+'.zip';download.click();
     }catch(error){notice(error.message);}
   });
 }

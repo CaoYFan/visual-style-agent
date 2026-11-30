@@ -14,7 +14,7 @@ from .admission_records import directory, index, records, save
 REVIEWER = 'caoyifan'
 
 
-def snapshot(package, data, job=None):
+def snapshot(package, data, job=None, *, presentation=None):
     root = directory(package)
     review = index(root)
     items = []
@@ -30,8 +30,19 @@ def snapshot(package, data, job=None):
                     artifact = row['snapshot']['artifact']
                     if file_hash(Path(artifact['archive']))!=artifact['sha256']:
                         raise AgentError('Skill 文件已变化')
-                    items.append({'id':row['id'],'section':'skill','sha256':row['hash'],'products':[],
-                                  'skill':Path(artifact['archive']).resolve().as_uri(),'skill_sha256':artifact['sha256']})
+                    item={'id':row['id'],'section':'skill','sha256':row['hash'],'products':[],
+                          'skill':Path(artifact['archive']).resolve().as_uri(),'skill_sha256':artifact['sha256']}
+                    if digest(row['snapshot'])!=row['hash']:
+                        raise AgentError('Skill 审核快照已变化')
+                    from ..skill_directory import local_directory
+                    candidate=row['snapshot'].get('store_skill') or artifact
+                    location=local_directory(candidate)
+                    if presentation is not None:
+                        folder=Path(location['directory']).resolve()
+                        presentation[row['id']]=dict(skill=folder.as_uri()+'/', entry=(folder/'SKILL.md').as_uri(),
+                                    references=(folder/'references').as_uri()+'/', skill_sha256=candidate['sha256'],
+                                    decision=store.get(job,'learning_decisions',row['id']))
+                    items.append(item)
         finally:
             store.close()
     else:
@@ -61,10 +72,12 @@ def snapshot(package, data, job=None):
 
 
 def export(package,data,job=None):
-    report = snapshot(package,data,job)
+    presentation = {}
+    report = snapshot(package,data,job,presentation=presentation)
     template = Path(__file__).resolve().parents[1]/'workbench'
     css = (template/'reference-review.html').read_text().split('<style>',1)[1].split('</style>',1)[0]
-    encoded = json.dumps(report | {'hash':digest(report)},ensure_ascii=False).replace('<',r'\u003c')
+    visible = report | {'items':[item | presentation.get(item['id'],{}) for item in report['items']]}
+    encoded = json.dumps(visible | {'hash':digest(report)},ensure_ascii=False).replace('<',r'\u003c')
     page = (template/'admission-review.html').read_text().replace('__REVIEW_STYLE__',css).replace('__DATA__',encoded)
     path = Path(data)/'admission-reviews'/package.config.id/digest(report)/'index.html'
     atomic_write(path,page.encode())
@@ -107,10 +120,14 @@ def apply_skill(data,project,job,choice,reviewer):
     from .pilot_acceptance import record_skill
     agent = Agent(Path(data)/'platform-pilot-runs'/job,project)
     try:
-        action = {'action':'approve' if choice['approved'] else 'reject','hash':choice['sha256'],'feedback':choice['reason']}
-        prior=agent.store.get(job,'learning_decisions',choice['id'])
-        if prior and prior!=action:
-            raise AgentError('此 Skill 已提交其他决定')
+        from ..learning_review import release_candidate
+        from ..skill_release import decide
+        old=agent.store.get(job,'learning_reviews',choice['id'])
+        if not old or choice['sha256']!=old['hash']:raise AgentError('审核快照已变化')
+        row=release_candidate(agent.store,job,old,adopt=True)
+        decide(agent.store,job,{'review_id':row['id'],'hash':row['hash'],'action':'approve' if choice['approved'] else 'discard',
+                               'reviewer':reviewer})
+        action=agent.store.get(job,'learning_release_commands',old['id'])
         agent.store.put(job,'pilot_review',choice['id'],{'reviewer':reviewer,'decision':action})
         result = agent.decide_learning(job,choice['id'],action)
         row = agent.store.get(job,'learning_reviews',choice['id'])
