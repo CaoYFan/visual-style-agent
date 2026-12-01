@@ -379,6 +379,9 @@ class Service:
     def delete_workbench_item(self, path, body):
         from .workbench_collection import remove, row_for
         parts=path.strip('/').split('/')
+        if len(parts)==6 and parts[:3]==['v1','workbench','items'] and parts[4]=='page-imports' and not body:
+            from .page_imports import remove as remove_product
+            with self.store.transaction():return remove_product(self.store,parts[3],parts[5])
         if len(parts)!=4 or parts[:3]!=['v1','workbench','items']:
             raise ServiceError(404,'Unknown endpoint')
         if body!={}:raise ServiceError(400,'Unknown request fields')
@@ -389,6 +392,9 @@ class Service:
 
     def _dispatch(self, path: str, body: dict, key: str):
         parts=path.strip("/").split("/")
+        if parts[:3]==['v1','workbench','items'] and parts[4:5]==['page-imports']:
+            from .page_imports import upload
+            return upload(self,parts[3],parts[5:],body)
         if len(parts)==5 and parts[:3]==['v1','workbench','pipeline']:
             from .pipeline_workbench import action
             return action(self,parts[3],parts[4],body)
@@ -426,14 +432,13 @@ class Service:
             from .workbench_collection import existing_item, queue_position, options_for as options_for_existing
             url = body.get('url')
             try:
-                link = registry.resolve(url.strip()) if isinstance(url, str) and len(url) <= 8192 else None
+                link = registry.resolve(url.strip()) if not body.get('manual') and isinstance(url, str) and len(url) <= 8192 else None
             except (AgentError, ValueError):
                 link = None
-            if not link:
-                from .platforms.admission import missing_evidence
-                others=any(p.config.id!=registry.LEGACY and os.environ.get(p.config.live_env)=='1'
-                           and not missing_evidence(p) for p in registry.installed().values())
-                raise ServiceError(400,'请输入受支持平台的商品详情页链接。' if others else '请输入带有效商品 ID 的天猫商品详情页链接。')
+            if body.get('manual') or not link:
+                from .page_imports import create_manual
+                if url is not None and (not isinstance(url,str) or len(url)>8192):raise ServiceError(400,'网址无效')
+                return create_manual(self,key,body.get('shop_name'),url if not body.get('manual') else None)
             package=registry.installed()[link['platform']]
             if package.config.id!=registry.LEGACY:
                 from .platforms.admission import missing_evidence
@@ -476,6 +481,8 @@ class Service:
                 'reference_count':REFERENCE_COUNT, 'platform_options':options, 'limits':{'image_calls':0}}
             ident = self.ingress.submit({'items':[link['canonical_url']], 'config':config}, 'collection-'+digest(key)[:24])
             payload=self.batch(ident)
+            from .workbench_collection import operation
+            operation(self.store,payload['items'][0]['id'],'user','enqueue')
             return 202,payload | {'platform':package.config.id,'queue_position':queue_position(self.store,payload['items'][0]['id'])}
         if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4]=='distill':
             # Bearer-only (see api._auth): creating a paid run is never a workbench-cookie action.
@@ -609,20 +616,23 @@ class Service:
                 return 202,handoff.final_review(self.store,self.scheduler,row,body.get('action'),reason=body.get('reason'),
                                                 feedback=body.get('feedback',''),review_hash=body.get('review_hash'),slots=body.get('slots'))
             except AgentError as error:raise ServiceError(409,str(error)) from None
-        if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4] in {'verify','recheck','retry'}:
+        if len(parts)==5 and parts[:3]==['v1','workbench','items'] and parts[4] in {'verify','recheck','retry','probe'}:
             from .workbench_collection import CONTROL, item_state, reset_check, row_for
             row=row_for(self.store,parts[3])
             if row and row['status']=='removed':raise ServiceError(404,'找不到该采集任务。')
-            if row and parts[4] in {'verify','recheck'}:
+            if row and item_state(self.store,row)['stage'] in {'queued','checking','awaiting_login','rechecking','collecting'}:
+                return 202,item_state(self.store,row)
+            if row and parts[4] in {'verify','recheck','probe'}:
                 mode=parts[4]
                 cooldown=self.store.get(row['id'],CONTROL,'last_recheck',{})
                 current=item_state(self.store,row)
-                if mode=='recheck' and time.time()-cooldown.get('requested_at',-60)<60:
-                    return 202,current
+                from .page_imports import busy
+                if busy(self.store,row['id']):raise ServiceError(409,'请等待网页上传和解析完成')
+                if mode=='probe' and time.time()<current.get('probe_after',0):raise ServiceError(409,'尚未到专用浏览器复查时间')
                 if current['stage'] in {'checking','awaiting_login','rechecking'}:return 202,current
-                allowed=current['can_recheck'] if mode=='recheck' else current['can_login']
+                allowed=current['can_recheck'] if mode in {'recheck','probe'} else current['can_login']
                 if not allowed:raise ServiceError(409,'该采集任务当前无需检测。')
-                if mode=='recheck':
+                if mode=='probe':
                     from .workbench_collection import record
                     record(self.store,row['id'],CONTROL,'last_recheck',{'requested_at':time.time()})
                 reset_check(self.store,row,mode)
@@ -772,7 +782,7 @@ class Service:
         if not isinstance(body,dict):raise ServiceError(400,"Expected a JSON object")
         allowed=None
         if path=="/v1/assets":allowed={"data"}
-        elif path=='/v1/workbench/collections':allowed={'url','pipeline_version','profile_id','supplements'}
+        elif path=='/v1/workbench/collections':allowed={'url','pipeline_version','profile_id','supplements','manual','shop_name'}
         elif path.startswith('/v1/workbench/platform-repairs/'):allowed={'sha256'}
         elif path=='/v1/workbench/platform-accounts/add':allowed={'platform','label'}
         elif path in {'/v1/workbench/platform-accounts/login','/v1/workbench/platform-accounts/confirm'}:allowed={'platform','profile_id'}
@@ -780,6 +790,9 @@ class Service:
         elif path.startswith('/v1/workbench/runs/'):
             allowed={'tokens':{'add_tokens'},'effect-cancel':{'run_id','run_version'},'album-copy':{'hash','points'},
                      'final-review':{'action','reason','feedback','review_hash','slots','partial'}}.get(path.rsplit('/',1)[-1],set())
+        elif path.startswith('/v1/workbench/items/') and '/page-imports' in path:
+            allowed={'page-imports':{'filename','relative_path','size','sha256'},'chunks':{'index','data'},
+                'shop':{'shop_name'},'seed':{'product_id'},'review':{'product_id','list_hash','choices','brand'},'finish':{'list_hash'},'confirm':{'product_id'}}.get(path.rsplit('/',1)[-1],set())
         elif path.startswith('/v1/workbench/items/') and path.endswith('/distill'):allowed={'config','brief','target_asset','product_info'}
         elif path.startswith('/v1/workbench/items/') and path.endswith('/tokens'):allowed={'add_tokens'}
         elif path.startswith('/v1/workbench/items/') and path.endswith('/effects'):allowed={'history_image','target_asset','product_info','skill_sha256'}
@@ -808,7 +821,7 @@ class Service:
                     "replace-link":{"value","brand","category","product_id","series","substyle"}}.get(pieces[3])
             elif pieces[1]=="tasks":allowed={"alias","namespace"}
             elif pieces[1]=="budgets":allowed={"limits"}
-        if path.startswith('/v1/workbench/items/') and not path.endswith(('/distill','/tokens','/effects','/final-review','/skill-review','/skill-wait','/model-switch','/effect-assets','/effect-cancel')) and body:raise ServiceError(400,"Unknown request fields")
+        if path.startswith('/v1/workbench/items/') and '/page-imports' not in path and not path.endswith(('/distill','/tokens','/effects','/final-review','/skill-review','/skill-wait','/model-switch','/effect-assets','/effect-cancel')) and body:raise ServiceError(400,"Unknown request fields")
         if allowed is not None and set(body)-allowed-{"expected_version"}:raise ServiceError(400,"Unknown request fields")
         fingerprint=digest({"path":path,"body":body})
         parts=path.strip("/").split("/")

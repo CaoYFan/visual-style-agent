@@ -630,6 +630,8 @@ class WorkbenchView:
             rows.append({"id":public_id,"title":receipt.get("title") if bound else None,"category":product["category"],
                          "source_url":source_url if re.match(r"https?://", source_url) else None,
                          "image_count":len(gallery) if bound else coverage, "cover":cover,
+                         "order_basis":receipt.get("order_basis") if bound else None,
+                         "source_kind":receipt.get("source_kind","automatic") if bound else None,
                          "gallery_kind":gallery_kind} | ({"images":images} if include_images else {}))
 
         current = None
@@ -690,6 +692,8 @@ class WorkbenchView:
             public['can_start_distill'] = bool(job['status']=='completed' and not public.get('distill')
                 and not (job['config'].get('platform_options') or {}).get('visual_pipeline')
                 and self.store.get(ident,'reference_sets','complete'))
+            from .workbench_collection import row_for,operation_history
+            public['operations']=operation_history(self.store,row_for(self.store,item))
             public['attempts']=self.attempts(item)
             if not collection_focus:
                 public['effect_history']=[view for effect in self.store.get(item,CONTROL,'effect_history',[])

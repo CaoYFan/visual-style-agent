@@ -7,7 +7,7 @@
   <meta name="theme-color" content="#edf2f0">
   <title>视觉风格工作台</title>
   <link rel="stylesheet" href="/ui/business.css">
-  <script src="/ui/skill-directory.js" defer></script><script src="/ui/business.js" defer></script>
+  <script src="/ui/skill-directory.js" defer></script><script src="/ui/page-imports.js" defer></script><script src="/ui/business.js" defer></script>
 </head>
 <body>
 <header class="app-header">
@@ -32,9 +32,9 @@
         <fieldset id="collection-fields" aria-label="采集任务输入">
           <label for="collection-link">商品链接</label>
           <div class="collection-input-row">
-            <input id="collection-link" type="url" required autocomplete="off" spellcheck="false"
+            <input id="collection-link" type="text" autocomplete="off" spellcheck="false"
               placeholder="粘贴商品详情页链接">
-            <button class="primary" type="submit">加入采集队列</button>
+            <button class="primary" type="submit">加入采集队列</button><button id="upload-pages-new" type="submit">上传商品页</button>
           </div>
           <label id="collection-profile-field" hidden>采集账号
             <select id="collection-profile"></select>
@@ -52,7 +52,7 @@
     <div id="workflow"></div>
     <section class="section" aria-labelledby="queue-title" id="queue-section">
       <div class="section-head">
-        <div class="section-title"><h2 id="queue-title">任务队列</h2><p id="queue-count"></p></div>
+        <div class="section-title"><h2 id="queue-title">任务队列</h2><p id="queue-count"></p><label class="queue-filter"><input id="queue-waiting-only" type="checkbox">仅看待处理</label></div>
         <div class="queue-summary" id="queue-summary" aria-label="队列状态统计"></div>
       </div>
       <div id="queue"></div>

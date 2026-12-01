@@ -1,0 +1,46 @@
+{
+  "id": "manual-page",
+  "display_name": "手动保存网页",
+  "version": "1.0.0",
+  "live_env": "VSA_MANUAL_PAGE_LIVE_ENABLED",
+  "adapter": null,
+  "match": [],
+  "short_links": [],
+  "canonical_url": "{product_id}",
+  "regions": {
+    "main": "主图轮播及缩略图顺序",
+    "detail": "商品图文详情",
+    "sku": "颜色和规格关联图",
+    "notice": "平台固定说明图"
+  },
+  "media": {},
+  "capabilities": {
+    "session": "offline",
+    "account_hold": false,
+    "store_discovery": false,
+    "variants": false
+  },
+  "limits": {
+    "max_images": 120,
+    "reference_count": 4
+  },
+  "repair_suite": [
+    "test_manual_pages_v7.py"
+  ],
+  "detail_anchor": "#detail",
+  "category_terms": [
+    "羊毛衫",
+    "针织衫",
+    "毛衫",
+    "毛衣",
+    "背心",
+    "吊带",
+    "套头衫",
+    "大衣",
+    "棉服",
+    "衬裙",
+    "裙子",
+    "上衣",
+    "连体衣"
+  ]
+}

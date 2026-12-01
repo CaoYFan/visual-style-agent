@@ -1,0 +1,86 @@
+{
+  "id": "tmall",
+  "display_name": "天猫",
+  "version": "1.1.0",
+  "live_env": "VSA_TMALL_LIVE_ENABLED",
+  "adapter": "TmallPlatform",
+  "match": [
+    {
+      "host": "detail.tmall.com",
+      "path": "/item\\.htm",
+      "query": "id"
+    },
+    {
+      "host": "detail.m.tmall.com",
+      "path": "/item\\.htm",
+      "query": "id"
+    }
+  ],
+  "short_links": [],
+  "canonical_url": "https://detail.tmall.com/item.htm?id={product_id}",
+  "regions": {
+    "main": "主图轮播及缩略图顺序",
+    "detail": "商品图文详情",
+    "sku": "颜色和规格关联图",
+    "notice": "平台固定说明图"
+  },
+  "media": {
+    "hosts": [
+      "alicdn.com"
+    ],
+    "notice": "O1CN01XU1Y2d1Sk7fIMOkeU_!!6000000002284-2-tps-1125-1446",
+    "placeholder": "O1CN01xN0lYV1QN6FJYemEM_!!6000000001963-2-tps-790-300",
+    "original_pattern": "(\\.(?:jpe?g|png|webp))(?:(?:_q\\d+|_\\d+x\\d+)\\.jpg(?:_\\.webp)?|_\\.webp)$"
+  },
+  "capabilities": {
+    "session": "browser_profile",
+    "account_hold": true,
+    "store_discovery": true,
+    "variants": true
+  },
+  "limits": {
+    "max_images": 120,
+    "reference_count": 5
+  },
+  "legacy_adapter": "visual_style_agent.tmall:TmallPlatform",
+  "risk": {
+    "auth_urls": [
+      "https://detail.tmall.com",
+      "https://www.tmall.com",
+      "https://www.taobao.com",
+      "https://login.taobao.com",
+      "https://login.tmall.com",
+      "https://passport.taobao.com",
+      "https://h5api.m.taobao.com"
+    ],
+    "domains": [
+      "taobao.com",
+      "tmall.com"
+    ],
+    "login_codes": [
+      "SESSION_EXPIRED",
+      "NEED_LOGIN"
+    ],
+    "captcha_codes": [
+      "USER_VALIDATE",
+      "RGV587"
+    ],
+    "logged_in_probe": [
+      "tracknick",
+      "_nk_"
+    ]
+  },
+  "detail_response_names": [
+    "mtop.taobao.pcdetail.data.get",
+    "mtop.taobao.detail.getdetail"
+  ],
+  "lazy_load": {
+    "scroll_to_text": "图文详情",
+    "timeout_s": 12
+  },
+  "repair_suite": [
+    "test_platform_baseline.py",
+    "test_tmall_discovery.py",
+    "test_playwright_collection.py"
+  ]
+}

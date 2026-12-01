@@ -1,7 +1,7 @@
 {
   "id": "jd",
   "display_name": "京东",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "live_env": "VSA_JD_LIVE_ENABLED",
   "adapter": "visual_style_agent.platforms.jd.adapter:JDPlatform",
   "match": [

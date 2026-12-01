@@ -6,6 +6,7 @@ from playwright.sync_api import expect, sync_playwright
 
 from visual_style_agent.api import APIServer
 from visual_style_agent.links import probe_url
+from visual_style_agent.platforms import registry
 from visual_style_agent.service import Service
 
 
@@ -32,7 +33,7 @@ def test_w_p14_platform_accounts_chrome(tmp_path,monkeypatch):
             page.on('pageerror',lambda exc:errors.append(str(exc)))
             page.route('**/*',lambda route:route.continue_() if route.request.url.startswith(origin) else route.abort())
             page.goto(origin)
-            expect(page.locator('#collection-pending')).to_contain_text('平台包 v1.0.1')
+            expect(page.locator('#collection-pending')).to_contain_text('平台包 v'+registry.installed()[registry.LEGACY].config.version)
             expect(page.locator('#collection-pending')).to_contain_text('主图区为空')
             page.get_by_role('link',name='平台账号').click()
             expect(page.get_by_role('heading',name='平台账号')).to_be_visible()

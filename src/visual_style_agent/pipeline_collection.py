@@ -141,7 +141,7 @@ def _collect_handoff(receipt, directory, require_complete):
         if category=='unclassified':
             category = apparel_family(raw.get('title','')) or category
             if category!='unclassified':category_basis='inferred_from_product_title'
-        products.append(snapshot['product'] | stamp | {'seed':index == 0,'category':category,'category_basis':category_basis, 'snapshot_sha256':snapshot['sha256']})
+        products.append(snapshot['product'] | stamp | ({'source_kind':raw['source_kind']} if raw.get('source_kind') else {}) | {'seed':index == 0,'category':category,'category_basis':category_basis, 'snapshot_sha256':snapshot['sha256']})
         images = {a['asset_id']:a for a in snapshot['assets']}
         assets.update({a['sha256']:{k:a[k] for k in ('path','size','sha256')} for a in images.values()})
         counts[category] += len(images)
@@ -160,7 +160,7 @@ def _collect_handoff(receipt, directory, require_complete):
                 main_count=sum(r['region']=='main' for r in rows)
             if not main_count or any(r['region']=='main' for r in split.get('detail', [])):
                 reasons.append('种子商品主图区顺序不完整')
-            if snapshot['order_basis'] not in {'recorded_occurrences','replayed_dom'} or any(
+            if snapshot['order_basis'] not in {'recorded_occurrences','replayed_dom','saved_dom','saved_dom_generic'} or any(
                     o['order_evidence']=='network_fallback' for o in rows if o['region']=='main'):
                 reasons.append('主图顺序依据不足')
     if require_complete and reasons:raise AgentError('；'.join(reasons))

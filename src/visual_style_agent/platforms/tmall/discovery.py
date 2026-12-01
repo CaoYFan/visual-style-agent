@@ -302,7 +302,8 @@ class TmallDiscovery:
         if file_hash(capture)!=receipt.get("page_sha256") or file_hash(asset)!=product["sha256"]:
             raise NeedsInput("needs_evidence","Frozen seed capture or asset hash changed")
         evidence=json.loads(capture.read_text());info=evidence.get("product")
-        if not isinstance(info,dict) or evidence.get("authenticated") is not True:return None
+        saved=receipt.get('source_kind')==evidence.get('source_kind')=='manual_saved_page'
+        if not isinstance(info,dict) or not (saved or evidence.get('authenticated') is True):return None
         if receipt.get("source")!="browser" or not info.get("shop") or not info.get("shop_url"):return None
         link=candidate_link(info.get("source_url",""))
         if not link or link["canonical_url"]!=product["source_url"] or info.get("id")!=link["product_id"] or receipt.get("asset_sha256")!=product["sha256"]:
@@ -400,8 +401,13 @@ class TmallDiscovery:
         verified={r["id"]:r for r in state["verified"]};rejected={r["id"] for r in state["rejected"]}
         try:
             candidates=catalog['candidates']
+            if saved:=getattr(self,'saved_products',{}):
+                # The user already supplied these same-store pages. Prefer their verified local archives.
+                candidates=[{'id':key,'source_url':p['source_url']} for key,p in saved.items() if p['id']!='seed']+[
+                    p for p in candidates if p['id'] not in saved]
             if self.sales_rank=='verified_sales' and catalog['candidate_order']!=TIERED_ORDER:
                 raise NeedsInput('needs_evidence','Store catalog was frozen under an older ordering rule; use a new output/run')
+            read_product=getattr(self,'read_product',None) or TmallBrowser(self.options).read
             for candidate in candidates[:self.limit]:
                 ident=candidate["id"]
                 if ident in rejected:continue
@@ -419,7 +425,13 @@ class TmallDiscovery:
                         return self.check_scope(info,seed,catalog,articles,same_category=self.same_category,
                             seed_category_id=seed_category_id)
                     def inspect(info,evidence,download=None,*,product=None):
-                        key=screen(info)
+                        if product is not None and ident in getattr(self,'saved_products',{}):
+                            # Inventory verified the shop/seller ID or a user confirmed this exact archive.
+                            # A locally saved page may have no shop anchor to compare against catalog aliases.
+                            key=self.identity_key(info,catalog)
+                            if self.same_category and normalized(info['category'])!=normalized(seed['category']):
+                                raise ProductUnavailable('Candidate category differs from seed')
+                        else:key=screen(info)
                         article=normalized(info.get("properties",{}).get("货号") or "")
                         if self.rank_sales and not self.dataset and re.search(r'鞋|帽类|斜挎包|背包|箱包|被子|四季被|床品|枕|家纺',info['category']):
                             raise ProductUnavailable('Category is outside the apparel sample')
@@ -436,17 +448,27 @@ class TmallDiscovery:
                             item["product"]=product
                         return item
                     try:
-                        archived=self.archived_candidate(candidate,seed) if self.dataset and consume else None
+                        saved_product=getattr(self,'saved_products',{}).get(ident)
+                        if saved_product:
+                            if not self.valid_cached_product(saved_product):
+                                raise NeedsInput('collection_checkpoint','保存的商品凭据已变化')
+                            asset=Path(saved_product['asset'])
+                            proof=json.loads(asset.with_suffix('.source.json').read_bytes())
+                            capture=asset.with_suffix('.capture.json')
+                            if file_hash(capture)!=proof['page_sha256']:
+                                raise NeedsInput('collection_checkpoint','保存的商品网页凭据已变化')
+                            archived=(json.loads(capture.read_bytes())['product'],saved_product)
+                        else:archived=self.archived_candidate(candidate,seed) if self.dataset and consume else None
                         if archived:
                             info,product=archived
                             item=inspect(info,None,product=product)
                         elif consume:
                             if callable(session):session_arg['session']=session()
                             screening={'screen':screen} if self.dataset else {}
-                            item=TmallBrowser(self.options).read(candidate["source_url"],inspect,**session_arg,**screening)
+                            item=read_product(candidate["source_url"],inspect,**session_arg,**screening)
                         else:
                             if callable(session):session_arg['session']=session()
-                            info,evidence=TmallBrowser(self.options).read(candidate["source_url"],**session_arg);item=inspect(info,evidence)
+                            info,evidence=read_product(candidate["source_url"],**session_arg);item=inspect(info,evidence)
                     except ProductUnavailable as error:
                         state["rejected"].append({"id":ident,"reason":str(error)});write_json(self.path,state);continue
                     except NeedsInput as error:
@@ -487,12 +509,12 @@ class TmallDiscovery:
             or proof.get('source_url')!=product['source_url'] or proof.get('asset_sha256')!=product['sha256']):return False
         if self.options.get('media_limit_policy')=='verified_cap':
             limit=self.options.get('max_images',20)
-            if proof.get('image_cap')!=limit or not 1<=len(proof.get('gallery',[]))<=limit:return False
+            if proof.get('source_kind')!='manual_saved_page' and (proof.get('image_cap')!=limit or not 1<=len(proof.get('gallery',[]))<=limit):return False
         if self.options.get("media_scope","full")=="full":
             from .browser import has_archived_detail, product_detail
             gallery=proof.get('gallery',[])
             has_detail=has_archived_detail(gallery,proof.get('media_occurrences',[]),proof.get('duplicate_sources',[])) if self.dataset else any(product_detail(row) for row in gallery)
-            if not has_detail:return False
+            if not has_detail and proof.get('source_kind')!='manual_saved_page':return False
         for row in proof.get("gallery",[]):
             for key,sha in (("path","sha256"),("original_path","original_sha256")):
                 asset=Path(row[key])

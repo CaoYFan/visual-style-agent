@@ -29,7 +29,7 @@ const reasons = {
 };
 const verificationMessages = {
   platform_verification_evidence:'商品页证据不足。请确认商品详情、参数和图片可见后再试。',
-  platform_restricted:'天猫暂时限制了商品访问，采集已暂停。',
+  platform_restricted:'天猫限制了专用浏览器的访问，可以手动保存商品页补齐。',
   platform_detail_missing:'商品详情暂时不可见，采集已暂停。',
   login:'登录未在时限内完成，可重新打开专用浏览器。',
   verification_timeout:'验证超时，可重新打开专用浏览器。',
@@ -210,6 +210,7 @@ const chainStates = {
 const chainPending = new Set(['skill_review','distill_paused','effect_review','effect_batch_review','distill_ended','collect_failed','effect_paused','effect_failed']);
 
 function queueState(job) {
+  if (job.manual_import) return ['review','待补齐商品（还差 '+job.manual_import.missing+' 个）'];
   if (job.skill_run && job.status === 'queued') return ['queued','排队出图'];
   if (job.chain_state) {
     if (job.main_only && job.chain_state === 'effect_review') return ['review','主图待审核'];
@@ -243,13 +244,16 @@ function collectionStage(item) {
   const platform = item.platform_label || '天猫';
   const seconds = Math.max(0, Math.ceil((item.deadline || 0) - Date.now()/1000));
   const clock = [Math.floor(seconds/60),seconds%60].map(value => String(value).padStart(2,'0')).join(':');
+  if (item.pause_reason==='page_obstructed')return '页面被弹窗遮挡，请在专用浏览器里关闭弹窗后点【继续】';
+  if (item.pause_reason==='page_abnormal')return '页面显示异常，请查看截图后继续或取消任务';
+  if (item.stage==='needs_login' && item.pause_reason==='captcha')return '天猫弹出验证，请在专用浏览器里完成后点【继续】';
   return {
     queued:item.queue_position ? `排队中（第 ${item.queue_position} 位）` : '等待检测',
     checking:'正在检测登录状态和访问权限',
     awaiting_login:`请在弹出的${platform}窗口中${item.challenge ? '完成验证' : '登录'}（剩余 ${clock}）`,
     rechecking:'检测到风控，正在复查',
     collecting:'正在采集',
-    restricted:'该采集任务已被风控',
+    restricted:item.manual_import ? '待补齐商品（还差 '+item.manual_import.missing+' 个）' : '平台访问受限',
     needs_platform_update:'页面结构已变化，等待更新平台包',
     needs_login:`请打开专用窗口完成${platform}登录或验证`,
     stopping:item.stop_timeout ? '停止超时，请稍后重试' : '正在停止…',
@@ -276,7 +280,7 @@ function collectionControls(item) {
   const controls = [];
   if (item.can_login) controls.push(['verify',`打开${platform}登录`]);
   if (item.kind==='item' && item.stage==='failed' && item.can_delete) controls.push(['retry','重新检测']);
-  if (item.can_recheck) controls.push(['recheck','重新检测']);
+  if (item.can_recheck && !item.manual_import) controls.push(['recheck','重新检测']);
   if (item.can_delete || item.stop_timeout) controls.push(['delete',item.stop_timeout ? '重试停止' : '删除']);
   if (!controls.length) return '';
   const disabled = collectionActions.has(item.item_id) ? 'disabled' : '';
@@ -287,12 +291,45 @@ function collectionControls(item) {
 
 function collectionNote(item) {
   return [item.platform_issue, item.platform_package_version && `${item.platform_label} · 平台包 v${item.platform_package_version}`, item.stage==='restricted' && item.account_display ? '账号 '+item.account_display : '',
-    restrictionMessage(item.restricted_until), shortfallReason(item.shortfall),
+    item.manual_import ? '' : restrictionMessage(item.restricted_until), shortfallReason(item.shortfall),
     ...(item.supplements || []).map(r => `补充商品 ${r.position} · ${r.reason || '已加入'}`)].filter(Boolean).join('，');
 }
 
+document.addEventListener('change', event => {
+  if (event.target.id==='queue-waiting-only') renderQueue();
+});
+
+function pendingContent(item) {
+  if (item.stage) {
+    const title = collectionStage(item) ?? reasons[item.reason] ?? '采集失败';
+    const summary = [item.platform_label, item.product_id, item.platform_package_version && `平台包 v${item.platform_package_version}`].filter(Boolean).join(' · ');
+    const note = collectionNote(item);
+    return `<div><strong class="${item.stage==='restricted' ? 'collection-restricted' : ''}">${escape(title)}</strong>
+      <span>${escape(summary)}</span>${note ? `<p class="verification-note">${escape(note)}</p>` : ''}</div>
+      ${collectionControls(item)}${manualPanel(item)}`;
+  }
+  const verifying = item.verification?.status === 'running';
+  const verify = item.manual_verification && !verifying;
+  const key = escape(item.item_id);
+  const label = item.kind === 'notification' ? '通知待处理' : labels[item.status] ?? '待处理';
+  const status = verifying ? '人工验证进行中' : item.checking ? '正在检查登录态和访问权限' :
+    item.collection_only && ['login','captcha'].includes(item.reason) && !verify ? '等待同账号恢复' :
+    reasons[item.reason] ?? (item.collection_only && item.status==='validating' ? '等待后台检查' : label);
+  const summary = item.product_id ? (item.platform_label || '天猫') + '商品 ' + item.product_id : item.item_id ?? item.run_id ?? '';
+  const explanation = verifying ? '请在专用浏览器完成本次操作，原任务会自动继续。' : verify ?
+    verificationMessage(item.verification) || '请在专用浏览器完成一次操作，恢复后原任务会自动继续。' :
+    restrictionMessage(item.restricted_until);
+  return `<div><strong>${escape(status)}</strong><span>${escape(summary)}</span>
+    ${explanation ? `<p class="verification-note">${escape(explanation)}</p>` : ''}</div>
+    ${verify ? `<button type="button" data-action="collection-verify" data-key="${key}" ${collectionActions.has(item.item_id) ? 'disabled' : ''}>打开天猫验证</button>` : ''}`;
+}
+
 function renderQueue() {
-  const submissions = ui.pending.filter(item => item.collection_only);
+  const waitingOnly=$('queue-waiting-only').checked;
+  const allSubmissions=ui.pending.filter(item => item.collection_only);
+  const needsAction=item=>Boolean(item.manual_import) || chainPending.has(item.chain_state);
+  const submissions=waitingOnly ? allSubmissions.filter(needsAction) : allSubmissions;
+  const visibleJobs=waitingOnly ? ui.jobs.filter(needsAction) : ui.jobs;
   const otherPending = ui.pending.filter(item => !item.collection_only);
   const submitted = collectionFeedbackItem && [...submissions,...ui.jobs].find(item => item.item_id===collectionFeedbackItem);
   if (submitted && !['queued','checking'].includes(submitted.stage)) {
@@ -300,18 +337,18 @@ function renderQueue() {
     collectionFeedback();
   }
   const queueJobs = ui.jobs.filter(job => job.collection_only);
-  $('queue-count').textContent = count(queueJobs.length + submissions.length) + ' 条';
+  $('queue-count').textContent = count(visibleJobs.filter(job=>job.collection_only).length + submissions.length) + ' 条';
   const groups = [
     ['执行中', job => queueState(job)[0] === 'running'],
     ['排队中', job => queueState(job)[0] === 'queued' && ['queued','completed'].includes(job.status)],
-    ['待处理', job => chainPending.has(job.chain_state)],
+    ['待处理',needsAction],
     ['已完成', job => queueState(job)[0] === 'done'],
   ];
-  replace($('queue-summary'), groups.map(([label,test]) => `<span>${label}<b>${count(queueJobs.filter(test).length + (label === '待处理' ? submissions.filter(item => chainPending.has(item.chain_state)).length : 0))}</b></span>`).join(''));
-  if (!ui.jobs.length) {
-    replace($('queue'), submissions.length ? '' : '<p class="empty">当前还没有采集任务。</p>');
+  replace($('queue-summary'), groups.map(([label,test]) => `<span>${label}<b>${count(queueJobs.filter(test).length + (label === '待处理' ? allSubmissions.filter(needsAction).length : 0))}</b></span>`).join(''));
+  if (!visibleJobs.length) {
+    replace($('queue'), submissions.length ? '' : (waitingOnly ? '<p class="empty">当前没有待处理的采集任务。</p>' : '<p class="empty">当前还没有采集任务。</p>'));
   } else {
-    const rows = ui.jobs.map(job => {
+    const rows = visibleJobs.map(job => {
       const [state, label] = queueState(job);
       const selected = job.id === ui.chosen;
       const status = (job.collection_only && job.status === 'completed' && !job.shortfall ? linkedBrief(job) : collectionStage(job))
@@ -326,34 +363,20 @@ function renderQueue() {
       <thead><tr><th scope="col">任务</th><th scope="col">运行状态</th><th scope="col">当前进展</th><th scope="col">更新</th></tr></thead>
       <tbody>${rows.join('')}</tbody></table>`);
   }
-  const pendingRow = item => {
-    if (item.stage) {
-      const title = collectionStage(item) ?? reasons[item.reason] ?? '采集失败';
-      const summary = [item.platform_label, item.product_id, item.platform_package_version && `平台包 v${item.platform_package_version}`].filter(Boolean).join(' · ');
-      const note = collectionNote(item);
-      return `<li><div><strong class="${item.stage==='restricted' ? 'collection-restricted' : ''}">${escape(title)}</strong>
-        <span>${escape(summary)}</span>${note ? `<p class="verification-note">${escape(note)}</p>` : ''}</div>
-        ${collectionControls(item)}</li>`;
-    }
-    const verifying = item.verification?.status === 'running';
-    const verify = item.manual_verification && !verifying;
-    const key = escape(item.item_id);
-    const label = item.kind === 'notification' ? '通知待处理' : labels[item.status] ?? '待处理';
-    const status = verifying ? '人工验证进行中' : item.checking ? '正在检查登录态和访问权限' :
-      item.collection_only && ['login','captcha'].includes(item.reason) && !verify ? '等待同账号恢复' :
-      reasons[item.reason] ?? (item.collection_only && item.status==='validating' ? '等待后台检查' : label);
-    const summary = item.product_id ? (item.platform_label || '天猫') + '商品 ' + item.product_id : item.item_id ?? item.run_id ?? '';
-    const explanation = verifying ? '请在专用浏览器完成本次操作，原任务会自动继续。' : verify ?
-      verificationMessage(item.verification) || '请在专用浏览器完成一次操作，恢复后原任务会自动继续。' :
-      restrictionMessage(item.restricted_until);
-    return `<li><div><strong>${escape(status)}</strong><span>${escape(summary)}</span>
-      ${explanation ? `<p class="verification-note">${escape(explanation)}</p>` : ''}</div>
-      ${verify ? `<button type="button" data-action="collection-verify" data-key="${key}" ${collectionActions.has(item.item_id) ? 'disabled' : ''}>打开天猫验证</button>` : ''}</li>`;
-  };
   $('pending-section').hidden = !otherPending.length;
   $('collection-pending').hidden = !submissions.length;
-  replace($('collection-pending'), submissions.map(pendingRow).join(''));
-  replace($('pending'), otherPending.map(pendingRow).join(''));
+  const list=$('collection-pending');
+  const rows=new Map([...list.children].map(node=>[node.dataset.item,node]));
+  for (const [index,item] of submissions.entries()) {
+    const id=item.item_id || item.run_id;
+    const node=rows.get(id) || document.createElement('li');
+    rows.delete(id);
+    node.dataset.item=id;
+    if (list.children[index]!==node) list.insertBefore(node,list.children[index] || null);
+    replace(node,pendingContent(item));
+  }
+  for (const node of rows.values()) {replace(node,'');node.remove();}
+  replace($('pending'), otherPending.map(item=>'<li>'+pendingContent(item)+'</li>').join(''));
 }
 
 function linkedBrief(job) {
@@ -399,7 +422,7 @@ function capturePanel(detail) {
     const visual=product.cover ? `<img data-image="${escape(product.cover)}" alt="">`
       : '<span class="product-blank">暂无主图</span>';
     const figure=`<figure>${visual}<figcaption><strong title="${escape(title)}">${escape(title)}</strong>
-      <span>${imageCount}</span></figcaption></figure>`;
+      <span>${imageCount}${product.source_kind ? ' · '+(product.source_kind==='manual_saved_page'?(product.order_basis==='saved_dom_generic'?'手动保存 · 由页面结构推断':'手动保存'):'自动采集') : ''}</span></figcaption></figure>`;
     const name=[!product.cover ? '暂无主图' : '',title,imageCount,'采集图'].filter(Boolean).join(' ');
     return `<li class="product-cell"><button type="button" data-action="gallery" data-key="${escape(product.id)}" aria-label="${escape(name)}">${figure}</button>${sourceLink(product.source_url)}</li>`;
   });
@@ -986,6 +1009,7 @@ function renderWorkflow() {
       <ol class="route route-five" aria-label="执行阶段">${taskRoute(detail,currentPhase)}</ol>
     ${explanation ? `<p class="flow-reason">${escape(collectionStage(detail) || explanation)}</p>` : ''}
     ${detail.stage && detail.stage!=='failed' ? collectionControls(detail) : ''}${recoveryButton}
+    ${manualPanel(detail)}${!detail.manual_import && detail.screenshot_url ? pauseEvidence(detail) : ''}${operationPanel(detail.operations)}
     ${chainPanels(detail)}
     ${capturePanel(detail)}</div>
     <div class="task-outputs" aria-label="当前任务产物"><h3>任务产物</h3>
@@ -996,6 +1020,7 @@ function renderWorkflow() {
     </div></section>`;
   const before = view.rendered;
   replace(view,flow);
+  drawTransfers();
   if (before !== flow && currentPhase && ui.phase !== detail.id + currentPhase) {
     view.querySelector('[aria-current=step]')?.classList.add('new-phase');
   }
@@ -1592,8 +1617,9 @@ $('collection-form').addEventListener('submit', async event => {
   const input = $('collection-link');
   const supplements = $('supplement-links').value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
   const profile = $('collection-profile');
-  if (!$('collection-profile-field').hidden && !profile.value) { collectionFeedback('请选择采集账号。'); return; }
-  const body = JSON.stringify({url:input.value.trim(),...(profile.value ? {profile_id:profile.value} : {}),...(supplements.length ? {supplements} : {}),pipeline_version:4});
+  const manual=event.submitter?.id==='upload-pages-new' || !input.value.trim();
+  if (!manual && !$('collection-profile-field').hidden && !profile.value) { collectionFeedback('请选择采集账号。'); return; }
+  const body = JSON.stringify({url:input.value.trim(),...(manual?{manual:true}:{}),...(profile.value ? {profile_id:profile.value} : {}),...(supplements.length ? {supplements} : {}),pipeline_version:4});
   if (collectionSubmission?.body !== body) collectionSubmission = {body, key:crypto.randomUUID()};
   fields.disabled = true;
   collectionFeedbackItem = null;
@@ -1606,7 +1632,7 @@ $('collection-form').addEventListener('submit', async event => {
     renderCollectionProfiles();
     $('supplement-links').value='';
     collectionFeedbackItem = result.duplicate ? null : result.items[0].id;
-    collectionFeedback(result.duplicate ? '该商品已有采集任务。' : result.queue_position ? `已加入队列，前面还有 ${result.queue_position} 个任务。` : '正在打开商品页面检测登录状态…');
+    collectionFeedback(result.platform==='manual-page' ? '上传 5 个同店商品页即可继续。' : result.duplicate ? '该商品已有采集任务。' : result.queue_position ? `已加入队列，前面还有 ${result.queue_position} 个任务。` : '正在打开商品页面检测登录状态…');
     refresh();
   } catch (error) {
     if (session !== ui.session) return;

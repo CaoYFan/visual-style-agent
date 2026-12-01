@@ -1,7 +1,7 @@
 {
   "id": "tmall",
   "display_name": "天猫",
-  "version": "1.0.1",
+  "version": "1.1.1",
   "live_env": "VSA_TMALL_LIVE_ENABLED",
   "adapter": "TmallPlatform",
   "match": [

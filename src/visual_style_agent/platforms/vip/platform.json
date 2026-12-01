@@ -1,7 +1,7 @@
 {
   "id": "vip",
   "display_name": "唯品会",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "live_env": "VSA_VIP_LIVE_ENABLED",
   "adapter": "ProductCollector",
   "match": [

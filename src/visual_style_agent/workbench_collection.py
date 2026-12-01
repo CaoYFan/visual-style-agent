@@ -2,6 +2,8 @@
 from .platforms import registry
 import json
 import time
+import uuid
+from pathlib import Path
 
 from .browser_session import ChromiumSession, account_store, detect_identity, profile_key
 from .domain import AgentError, BatchItem, Cancelled, LeaseLost, LinkVerdict, NeedsInput, PLATFORM_ACCESS_PAUSES, ProductUnavailable
@@ -9,8 +11,8 @@ from .storage import canonical, write_json
 from .platforms.registry import identify as product_link
 from .workbench_verification import KIND, WINDOW_TIMEOUT, active, continue_queued_collection, reserve, verification_key
 
-ROWS = """SELECT i.*, b.request, c.status AS check_status, c.lease_until,
-    c.token, c.result, r.status AS run_status, r.reason AS run_reason, r.next_run_at, r.config AS run_config
+ROWS = """SELECT i.*, b.request, b.created_at AS submitted_at, c.status AS check_status, c.lease_until,
+    c.token, c.result, c.finished_at AS checked_at, r.status AS run_status, r.reason AS run_reason, r.next_run_at, r.config AS run_config
     FROM batch_items i JOIN batches b ON b.id=i.batch_id LEFT JOIN link_checks c ON c.item_id=i.id
     LEFT JOIN runs r ON r.id=i.run_id WHERE i.batch_id GLOB 'collection-*'
     AND json_extract(b.request,'$.config.collection_only')=1"""
@@ -59,8 +61,43 @@ def queue_position(store, ident):
     return next((index for index,row in enumerate(queued(store)) if row['id']==ident),0)
 
 
+def operation(store,item,group,kind,**fields):
+    with store.transaction():record(store,item,'collection_operations',uuid.uuid4().hex,{'at':time.time(),'group':group,'kind':kind,**fields})
+
+
+def operation_history(store,row):
+    events=store.records(row['id'],'collection_operations')
+    if not any(e['kind']=='enqueue' for e in events):
+        events.append({'at':row['submitted_at'],'kind':'enqueue','group':'user'})
+    if row['run_id']:
+        from .collection_recovery import attempt_options
+        run=row['run_id']
+        assets=Path(attempt_options(store,run,store.root/'jobs'/run/'assets')['asset_directory'])
+        metrics=assets/'collection-metrics.json'
+        if metrics.is_file():
+            data=json.loads(metrics.read_bytes())
+            known={e['at'] for e in events if e['group']=='navigation' or e['kind']=='not_dispatched'}
+            # Older metrics charged a click before its hit test. Only the click receipt establishes dispatch.
+            first_new=min(known,default=float('inf'))
+            clicks={r.get('navigation_index'):r for r in data.get('clicks',[])}
+            previous=None
+            for i,nav in enumerate(data.get('navigations',[]),1):
+                at=nav['at']
+                if at>=first_new:break
+                if nav.get('kind')=='click' and clicks.get(i,{}).get('dispatched') is False:
+                    events.append({'at':at,'group':'internal','kind':'not_dispatched','dispatched':False,'url':nav.get('url')})
+                    continue
+                events.append({'at':at,'group':'navigation','kind':nav['kind'],'url':nav.get('url'),'dispatched':True,
+                    'gap_seconds':round(at-previous,3) if previous is not None else None})
+                previous=at
+            for r in data.get('stage_history',[]):
+                if r['at']<first_new:events.append({'at':r['at'],'group':'internal','kind':r['stage']})
+    return sorted(events,key=lambda e:e['at'])
+
+
 def reset_check(store, row, mode):
     now=time.time()
+    operation(store,row['id'],'user',mode)
     record(store,row['id'],CONTROL,'check',{'mode':mode,'requested_at':now})
     store.db.execute("""UPDATE link_checks SET status='pending',owner=NULL,lease_until=NULL,result=NULL,
         finished_at=NULL,created_at=? WHERE item_id=?""",(now,row['id']))
@@ -80,6 +117,12 @@ def item_state(store, row, positions=None):
     if identity.get('account_id') and reason in PLATFORM_ACCESS_PAUSES:
         path=account_store(options_for(row) | {'account_id':identity['account_id']})/'risk.json'
         if path.is_file():risk=json.loads(path.read_bytes())
+    diagnostics=store.root/'intake'/'platform-diagnostics'/item
+    if reason in PLATFORM_ACCESS_PAUSES | {'login','captcha'} and (diagnostics/'risk.json').is_file():
+        risk=json.loads((diagnostics/'risk.json').read_bytes())
+    obstruction={}
+    if reason in {'page_obstructed','page_abnormal','login','captcha'} and (diagnostics/'obstruction.json').is_file():
+        obstruction=json.loads((diagnostics/'obstruction.json').read_bytes())
     stage='failed'
     if row['status']=='removed':stage='removed'
     elif stop:stage='stopping'
@@ -93,8 +136,17 @@ def item_state(store, row, positions=None):
     elif reason in {'login','captcha'} or verdict_reason in {'login','captcha'}:stage='needs_login'
     elif reason=='needs_platform_update' or verdict_reason=='needs_platform_update':stage='needs_platform_update'
     options=options_for(row)
-    package=registry.installed()[options.get('platform',registry.LEGACY)]
-    return {'stage':stage,'platform':package.config.id,'platform_label':package.config.display_name,'item_id':item,
+    package=registry.manual_package() if options.get('platform')=='manual-page' else registry.installed()[options.get('platform',registry.LEGACY)]
+    from .page_imports import eligible,state
+    if reason=='manual_pages':stage='restricted'
+    panel=state(store,row) if stage in {'restricted','needs_login','failed'} and eligible(store,row) else None
+    shot=obstruction.get('screenshot') or risk.get('screenshot')
+    recovery_time=max(risk.get('restricted_until') or (risk.get('detected_at') or row['checked_at'] or row['submitted_at'])+7200,
+        store.get(item,CONTROL,'last_recheck',{}).get('requested_at',0)+7200)
+    return {'manual_import':panel,'risk_evidence':{k:v for k,v in risk.items() if k not in {'screenshot','verification_url'}},
+        'obstruction':obstruction.get('element'),'pause_reason':reason,
+        'screenshot_url':f"/v1/workbench/items/{item}/pause-image" if shot else None,'probe_after':recovery_time,
+        'stage':stage,'platform':package.config.id,'platform_label':package.config.display_name,'item_id':item,
         'platform_issue':(json.loads(row['result'] or '{}').get('reason_detail') or
                           store.get(row['run_id'],'waiting','current',{}).get('message') if stage=='needs_platform_update' else None),
         'platform_package_version':options.get('platform_package_version'),
@@ -103,7 +155,7 @@ def item_state(store, row, positions=None):
         'deadline':progress.get('deadline') if stage=='awaiting_login' else None,
         'challenge':stage=='awaiting_login' and progress.get('reason')=='captcha',
         'queue_position':(positions[item] if positions is not None and item in positions else queue_position(store,item)) if stage=='queued' else None,
-        'can_delete':stage not in {'stopping','removed'},'can_recheck':stage=='restricted',
+        'can_delete':stage not in {'stopping','removed'},'can_recheck':stage=='restricted' and reason!='manual_pages',
         'can_login':stage=='needs_login','stop_timeout':bool(stop and time.time()-stop['requested_at']>=60)}
 
 
@@ -124,9 +176,10 @@ def remove(service, row):
 def complete_stop(store, row):
     # A running browser check retains its reservation through browser teardown.
     options=live_options(row)
-    for key in {verification_key(options),verification_key(options_for(row))}:
-        current=store.get(key,KIND,'current',{})
-        if current.get('item')==row['id'] and active(current):return False
+    if options.get('platform')!='manual-page':
+        for key in {verification_key(options),verification_key(options_for(row))}:
+            current=store.get(key,KIND,'current',{})
+            if current.get('item')==row['id'] and active(current):return False
     if row['run_status'] in {'running','cancelling'}:return False
     if row['check_status']=='running' and (row['lease_until'] or 0)>time.time():return False
     if row['run_id']:
@@ -181,13 +234,16 @@ def check_one(worker, collection_worker):
                     (now+LEASE_SECONDS,item,worker.owner,token))
 
     request=store.get(item,CONTROL,'check',{})
+    options['inspect_open_tab']=bool(request)
+    options['collection_event']=lambda group,kind,**fields:operation(store,item,group,kind,**fields)
     options['collection_guard']=guard
     options['asset_directory']=str(store.root/'intake'/'platform-diagnostics'/item)
+    options['diagnostic_directory']=options['asset_directory']
     try:
         try:
             package=registry.pinned(options)
             if package.config.id==registry.LEGACY:
-                session_type=ChromiumSession if package.path.parent==registry.ROOT else package.module('session').ChromiumSession
+                session_type=ChromiumSession  # Operational pacing and access holds also apply to pinned extraction rules.
             else:
                 from .platforms.dom_session import ProductSession
                 options['manual_product_recheck']=request.get('mode') in {'verify','recheck'}
@@ -196,28 +252,7 @@ def check_one(worker, collection_worker):
                 def progress(value, **metadata):
                     with store.transaction():stage(store,item,value,**metadata)
 
-                def review(_signal):
-                    if session.access_review_used or not session.identity or not session.expected_url:return None
-                    session.access_review_used=True
-                    progress('rechecking')
-                    session.wait_until(time.time()+60)
-                    try:
-                        session.navigate_for_access(session.expected_url,reload=True)
-                        observed=session.risk_signal()
-                        checked=session.enforce_access(observed)
-                        if session.has_challenge(observed) or session.response_risk or not session.manual_access_confirmed():
-                            return None
-                    except (AgentError, OSError, BrowserError) as error:
-                        if isinstance(error,(LeaseLost,Cancelled)):raise
-                        if isinstance(error,NeedsInput) and error.reason=='platform_restricted':raise
-                        return None
-                    session.verification_recoveries+=1
-                    progress('collecting' if session.metrics else 'checking')
-                    return checked or observed
-
                 from playwright.sync_api import Error as BrowserError
-                session.access_review_used=request.get('mode')=='recheck'
-                session.review_access=review
                 session.workbench_progress=progress
                 try:
                     result=inspect(store,row,session,request,progress)
@@ -271,6 +306,7 @@ def migrate_unchecked(store):
 
 
 def stage(store,item,value,**metadata):
+    operation(store,item,'internal',value)
     record(store,item,CONTROL,'stage',{'stage':value,**metadata})
 
 
@@ -304,28 +340,47 @@ def inspect(store,row,session,request,progress):
         return result
     mode=request.get('mode')
     preopened=False
-    if mode=='recheck':progress('rechecking')
+    opened_for_identity=False
+    if mode in {'recheck','probe'}:progress('rechecking')
+    if mode and getattr(session,'borrowed_page',None) is not None:
+        session.expected_url=url
+        if mode!='probe':session.check_risk()
+        observed=detect_identity(session.context,session.page)
+        if observed:session.bind_identity(observed)
+        preopened=bool(observed and product_link(session.page.url)==product_link(url))
+        session.deadline=time.monotonic()+session.timeout
     if not session.identity:
+        risk_file=session.account_directory/'risk.json'
+        if risk_file.is_file():
+            unresolved=json.loads(risk_file.read_bytes())
+            if unresolved.get('reason')=='platform_restricted' and unresolved.get('status')=='paused' and mode not in {'recheck','probe'}:
+                raise NeedsInput('platform_restricted','请先手动核对专用浏览器')
         session.navigate_for_access(url)
+        opened_for_identity=True
         preopened=True
         observed=detect_identity(session.context,session.page)
         if observed:session.bind_identity(observed)
         else:wait_for_login(store,session,url,progress)
     with store.transaction():record(store,row['id'],IDENTITY,'current',session.identity | {'resolved_at':time.time()})
     account,risk_path,risk,reason=account_pause(store,session)
-    if row['run_status']=='queued' and frozen_account(row)!=session.identity['account_id']:
-        raise NeedsInput('login','The live account differs from the frozen collection account')
-    if (reason in PLATFORM_ACCESS_PAUSES and mode!='recheck') or (reason=='captcha' and mode!='verify'):
+    switched=bool(row['run_id'] and frozen_account(row)!=session.identity['account_id'])
+    if switched:preopened=False
+    if (reason in PLATFORM_ACCESS_PAUSES and mode not in {'recheck','probe'}) or (reason=='captcha' and mode!='verify'):
         return {'status':'needs_input','reason':reason,'identity':{}}
     if not reason and row['run_reason'] in {'login','captcha'}:reason=row['run_reason']
     platform=registry.collector(session.options)
     access_check=reason in PLATFORM_ACCESS_PAUSES | {'captcha'}
     target=(risk.get('verification_url') or url) if access_check else url
+    if mode=='probe' and not access_check and not opened_for_identity:
+        session.navigate_for_access(target)
+        preopened=True
     if access_check:
-        if not preopened or target!=url:session.navigate_for_access(target)
+        reuse=bool(session.identity and not switched and mode and product_link(target)==product_link(session.page.url))
+        if (mode=='probe' and not opened_for_identity) or not (reuse or preopened and target==url):session.navigate_for_access(target)
+        session.expected_url=target
         preopened=True
     result=platform.validate_url(target,session=session,preopened=preopened)
-    if result['reason'] in {'login','captcha'}:
+    if result['reason'] in {'login','captcha'} and not mode and not getattr(session,'preserve_tab',False):
         wait_for_login(store,session,target,progress,captcha=result['reason']=='captcha')
         if account!='account:'+session.identity['account_id']:
             account,risk_path,risk,reason=account_pause(store,session)
@@ -352,8 +407,7 @@ def inspect(store,row,session,request,progress):
         with store.transaction():store.db.execute("DELETE FROM resource_pauses WHERE resource=?",(account,))
     if target!=url and (not row['run_id'] or session.identity['account_id']!=frozen_account(row)):
         result=platform.validate_url(url,session=session)
-    if result['status']=='valid' and row['run_status']=='queued' and frozen_account(row)!=session.identity['account_id']:
-        raise NeedsInput('login','The visible account changed while product access was being checked')
+
     return result
 
 
@@ -392,6 +446,7 @@ def wait_for_login(store,session,url,progress,*,captcha=False):
                 old=session.page
                 session.page=page
                 signal=session.risk_signal()
+                session.enforce_access(signal,awaiting_login=True)
                 if signal.get('login') or session.has_challenge(signal) or signal.get('verification_url_signal'):
                     session.page=old
                     continue
@@ -414,7 +469,7 @@ def wait_for_login(store,session,url,progress,*,captcha=False):
             session.navigate_for_access(url)
             return
         session.wait_until(min(time.time()+1,deadline))
-    raise NeedsInput('captcha' if captcha else 'login','The manual verification window expired')
+    session.pause_account('captcha' if captcha else 'login','The manual verification window expired')
 
 
 def save_result(store,row,result,session,scheduler):
@@ -440,6 +495,7 @@ def save_result(store,row,result,session,scheduler):
     if deferred:return None
     store.db.execute("DELETE FROM records WHERE job=? AND kind=? AND key='check'",(item,CONTROL))
     if result['status']!='valid':
+        operation(store,item,'internal','paused',reason=result['reason'])
         if not row['run_id']:
             store.db.execute("UPDATE batch_items SET status=?,reason=? WHERE id=?",
                 ('needs_identity' if result['status']=='needs_input' else 'invalid',result['reason'],item))

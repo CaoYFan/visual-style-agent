@@ -46,7 +46,7 @@ class Manifest(BaseModel):
     live_env: str = Field(pattern=r'^VSA_[A-Z0-9_]+_LIVE_ENABLED$')
     adapter: str | None
     legacy_adapter: str | None = None
-    match: list[Route] = Field(min_length=1)
+    match: list[Route]
     short_links: list[str]
     canonical_url: str
     regions: dict[str,str]
@@ -58,6 +58,7 @@ class Manifest(BaseModel):
 
     @model_validator(mode='after')
     def consistent(self):
+        if not self.match and self.id!='manual-page':raise ValueError('Missing product route')
         if set(self.regions)!=REGIONS or '{product_id}' not in self.canonical_url:
             raise ValueError('Invalid canonical URL or collection regions')
         if any(not re.fullmatch(r'test_[a-z0-9_]+[.]py(?:::test_[a-z0-9_]+)?', name) for name in self.repair_suite):
@@ -217,7 +218,13 @@ def resolve(value, *, fetch=request):
     raise AgentError('unsupported_platform: 未识别到商品详情页')
 
 
+@lru_cache
+def manual_package():
+    return read_package(ROOT/'offline'/'manual-page')
+
+
 def recorded_package(platform, sha=None):
+    if platform=='manual-page' and (sha is None or sha==manual_package().sha256):return manual_package()
     current = installed().get(platform)
     if current is None:
         raise NeedsInput('platform_package_unavailable','未知的采集平台')

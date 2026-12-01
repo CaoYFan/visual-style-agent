@@ -1,0 +1,1 @@
+"""JD product collection package."""

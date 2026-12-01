@@ -493,6 +493,7 @@ class TmallBrowser:
                             redirects+=1
                             continue
                         if reason:=HTTP_ACCESS_REASONS.get(response.status):
+                            session.http_status=response.status
                             session.pause_account(reason,'Image CDN restricted collection; automatic access stopped')
                         if response.status in {404,410}:raise ProductUnavailable("CDN image URL is unavailable")
                         if response.status!=200:raise AgentError("CDN image download failed")

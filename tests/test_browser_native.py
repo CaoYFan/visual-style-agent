@@ -81,7 +81,7 @@ def test_m2_native_link_hit_test_records_verified_click_or_blocks_overlay(tmp_pa
             with CollectionMetrics(tmp_path/'assets').attempt() as metrics:
                 session.metrics=metrics
                 if covered:
-                    with pytest.raises(NeedsInput,match='blocked'):session.follow_link(page.locator('a'),destination)
+                    with pytest.raises(NeedsInput,match='关闭弹窗'):session.follow_link(page.locator('a'),destination)
                 else:session.follow_link(page.locator('a'),destination)
                 assert page.evaluate('window.activations')==(0 if covered else 1)
                 row=metrics.data['clicks'][0]

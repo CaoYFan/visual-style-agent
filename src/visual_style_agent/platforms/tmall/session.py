@@ -6,11 +6,11 @@ import os
 import random
 import re
 import time
+import uuid
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
-from zoneinfo import ZoneInfo
 
 from .settings import CONFIG
 from ..alibaba_identity import account_identity
@@ -116,7 +116,8 @@ def navigation_batch_root():
 
 def navigation_batch_directory(options):
     key=profile_key(options).replace(":", "-") if options.get("workbench_live") else account_store(options).name
-    return navigation_batch_root()/key
+    root=Path(options.get("session_directory",session_directory(options).parent))
+    return root/"navigation-batches"/key
 
 
 class ChromiumSession(AccountPacing):
@@ -126,7 +127,10 @@ class ChromiumSession(AccountPacing):
         self.directory=session_directory(options)
         self.identity=None
         self.account_lock=ExitStack()
-        self.review_access=None
+        self.http_status=None
+        self.last_signal={}
+        self.navigation_url=None
+        self.preserve_tab=False
         self.allow_login=allow_login
         self.random=random.SystemRandom()
         self.account_directory=account_store(options)
@@ -146,6 +150,8 @@ class ChromiumSession(AccountPacing):
         self.metrics=None
         self.slow_navigation_count=0
         self.pacing=BrowserPacing.model_validate(options.get('pacing',{}))
+        self.pacing=self.pacing.model_copy(update={'navigation_min_seconds':max(60,self.pacing.navigation_min_seconds),
+            'navigation_seconds':max(60,self.pacing.navigation_seconds)})
         self.expected_url=None
         self.verification_recoveries=0
         self.recovery_response_page=None
@@ -155,10 +161,40 @@ class ChromiumSession(AccountPacing):
     def bind_identity(self, identity):
         account=identity["account_id"]
         if self.identity and self.identity["account_id"]==account:return
+        previous=self.navigation_activity()
+        marker=self.directory/'profile-identity.json'
+        if not self.identity and marker.is_file():
+            last=json.loads(marker.read_bytes()).get('last_account_id')
+            if last and last!=account:
+                prior=account_store(self.options | {'account_id':last})/'activity.json'
+                if prior.is_file():previous=json.loads(prior.read_bytes())
+        deadline=previous.get('next_navigation_at',0)
         self.account_lock.close()
         options=self.options | {"account_id":account}
         directory=account_store(options)
         self.account_lock.enter_context(single_task_lock(directory,reentrant=False))
+        unresolved=self.directory/'unresolved'/'activity.json'
+        if unresolved.is_file():
+            previous=json.loads(unresolved.read_bytes())
+            path=directory/'activity.json'
+            state=json.loads(path.read_bytes()) if path.is_file() else {}
+            for key in ('navigation_times','other_operation_times'):
+                state[key]=sorted(set(state.get(key,[])) | set(previous.get(key,[])))
+            for key in ('next_navigation_at','last_navigation','verification_cooldown_until','slow_until'):
+                state[key]=max(state.get(key,0),previous.get(key,0))
+            events={row['at']:row for r in (state,previous) for row in r.get('recent_navigations',[])}
+            state['recent_navigations']=[events[k] for k in sorted(events)[-10:]]
+            transfer=hashlib.sha256(unresolved.read_bytes()).hexdigest()
+            if state.get('unresolved_transfer')!=transfer:
+                state['navigation_count']=state.get('navigation_count',0)+previous.get('navigation_count',0)
+                state['unresolved_transfer']=transfer
+            write_json(path,state)
+            unresolved.unlink()
+        if deadline:
+            path=directory/'activity.json'
+            state=json.loads(path.read_bytes()) if path.is_file() else {}
+            state['next_navigation_at']=max(state.get('next_navigation_at',0),deadline)
+            write_json(path,state)
         self.options["account_id"]=account
         self.account_directory=directory
         self.identity=identity
@@ -169,6 +205,24 @@ class ChromiumSession(AccountPacing):
         self.directory.mkdir(parents=True,exist_ok=True,mode=0o700);os.chmod(self.directory,0o700)
         try:
             self.stack.enter_context(single_task_lock(self.batch_directory,reentrant=False))
+            legacy=navigation_batch_root()/self.batch_directory.name/'batch.json'
+            if legacy.is_file():
+                with single_task_lock(legacy.parent):
+                    if legacy.is_file():
+                        target=self.batch_directory/'batch.json'
+                        data=legacy.read_bytes()
+                        old=json.loads(data)
+                        if not target.exists():
+                            from ...storage import atomic_write
+                            atomic_write(target,data)
+                        elif (state:=read_navigation_batch(self.batch_directory))!=old and state.get('imported_legacy')!=hashlib.sha256(data).hexdigest():
+                            count=state.get('count',0)+old.get('count',0)
+                            due=max(state.get('rest_until',0),old.get('rest_until',0))
+                            if count>=3:due=max(due,time.time()+self.pacing.batch_rest_seconds)
+                            state.update(count=count%3,rest_until=due,pending=bool(state.get('pending') or old.get('pending')),
+                                imported_legacy=hashlib.sha256(data).hexdigest())
+                            write_json(target,state)
+                        legacy.rename(legacy.with_suffix('.json.migrated'))
             if self.options.get("workbench_live"):
                 self.stack.enter_context(single_task_lock(self.directory,reentrant=False))
                 self.stack.enter_context(self.account_lock)
@@ -210,14 +264,14 @@ class ChromiumSession(AccountPacing):
                     if cookies:self.context.add_cookies(cookies)
                     origins=[o for o in state.get("origins",[]) if platform_origin(o.get("origin",""))]
                     if origins:self.context.add_init_script("for (const o of "+json.dumps(origins)+") { if (location.origin === o.origin) for (const e of o.localStorage || []) if (localStorage.getItem(e.name) === null) localStorage.setItem(e.name,e.value); }")
-            self.page=self.context.new_page();self.page.set_default_timeout(self.timeout*1000)
+            existing=next((p for p in reversed(self.context.pages) if platform_origin(p.url)),None) if self.options.get('inspect_open_tab') else None
+            self.page=existing or self.context.new_page()
+            self.borrowed_page=existing
+            self.page.set_default_timeout(self.timeout*1000)
             self.owned_pages.append(self.page)
             self.context.on("response",self.observe_response)
             if self.options.get("workbench_live"):
-                expected=self.options.get("account_id")
-                identity=detect_identity(self.context)
-                if expected and (not identity or identity["account_id"]!=expected):
-                    raise NeedsInput("login","The live account differs from the frozen collection account")
+                identity=detect_identity(self.context,existing)
                 if identity:self.bind_identity(identity)
             return self
         except BaseException as error:
@@ -236,23 +290,45 @@ class ChromiumSession(AccountPacing):
         if status.get('status') in PAUSED_STATUSES.values():
             raise NeedsInput(status['reason'],'Platform access is paused; manual access verification is required')
 
+    def log_operation(self,group,kind,**fields):
+        callback=self.options.get('collection_event')
+        if callback:callback(group,kind,**fields)
+
+    def note_navigation(self,state,kind,now):
+        previous=state.get('last_navigation')
+        row={'at':now,'kind':kind,'url':self.navigation_url or self.expected_url,'dispatched':True,
+            'gap_seconds':round(now-previous,3) if previous is not None else None}
+        state['recent_navigations']=(state.get('recent_navigations',[])+[row])[-10:]
+        self.log_operation('navigation',**row)
+
     def before_navigation(self, kind='navigate', *, access_check=False):
+        self.wait_navigation(access_check=access_check)
+        self.commit_navigation(kind)
+
+    def wait_navigation(self, *, access_check=False):
         self.check_owner()
         if self.metrics:
-            return self.before_collection_navigation(kind,access_check=access_check)
+            return self.wait_collection_navigation(access_check=access_check)
         status=session_status(self.options)
         if not access_check and status.get("status") in PAUSED_STATUSES.values() and not (self.options.get("workbench_live") and status.get("reason") in {"login","captcha"}):raise NeedsInput(status["reason"],"Platform access is paused; manual access verification is required")
-        activity=self.account_directory/"activity.json"
         state=self.navigation_activity()
-        previous=state.get("last_navigation",0)
+        previous=state.get('last_navigation')
         batch_due=self.batch_rest_due()
-        due=max(state.get("next_navigation_at",previous+30),batch_due)
+        due=max(state.get("next_navigation_at",0),previous+60 if previous is not None else 0,batch_due)
         now=time.time();delay=max(0,due-now)
-        if delay>30 and not self.options.get('workbench_live'):raise NeedsInput("platform_budget","Account quiet period is active; resume after next_navigation_at",retry_at=due)
-        if batch_due>now or self.options.get('workbench_live'):self.wait_until(due)
+        if delay>30 and not self.options.get('workbench_live') and not self.allow_login:raise NeedsInput("platform_budget","Account quiet period is active; resume after next_navigation_at",retry_at=due)
+        if batch_due>now or self.options.get('workbench_live'):
+            self.wait_until(due)
+            if batch_due>now:self.log_operation('internal','batch_rest_end',at=time.time())
         elif delay:time.sleep(delay)
+        self.charge('navigate',commit=False)
+
+    def commit_navigation(self, kind):
+        if self.metrics:return self.commit_collection_navigation(kind)
+        activity=self.account_directory/"activity.json"
         self.charge("navigate")
-        state=json.loads(activity.read_text());now=time.time()
+        state=json.loads(activity.read_text());now=state['navigation_times'][-1]
+        self.note_navigation(state,kind,now)
         self.reserve_navigation_batch(now)
         interval=max(LEGACY_PAGE_INTERVAL,self.pacing.slow_navigation_seconds) if state.get('slow_until',0)>now else LEGACY_PAGE_INTERVAL
         state.update(last_navigation=now,next_navigation_at=now+interval,navigation_count=state.get('navigation_count',0)+1)
@@ -262,6 +338,7 @@ class ChromiumSession(AccountPacing):
     def navigate_for_access(self, url, *, reload=False):
         if not platform_origin(url) or (reload and not platform_origin(self.page.url)):
             raise NeedsInput("platform_restricted","The affected page is outside the permitted platform")
+        self.navigation_url=url
         self.before_navigation("reload" if reload else "navigate",access_check=True)
         self.expected_url=url
         self.response_risk=False
@@ -273,13 +350,16 @@ class ChromiumSession(AccountPacing):
         self.record_navigation_duration(time.monotonic()-started)
         if not platform_origin(self.page.url):
             raise NeedsInput('platform_restricted','Access check left the permitted platform')
+        if response and self.response_risk!='platform_restricted':self.http_status=response.status
         reason=HTTP_ACCESS_REASONS.get(response.status) if response else None
         if response and response.status in {404,410}:raise ProductUnavailable('Tmall product is unavailable')
         if reason and self.response_risk!="platform_restricted":self.response_risk=reason
+        if self.response_risk=='platform_restricted':self.checked_risk_signal()
 
     def navigate(self,url):
         if not platform_origin(url):raise AgentError("Only Taobao/Tmall pages are allowed in this collector")
         from playwright.sync_api import TimeoutError
+        self.navigation_url=url
         self.before_navigation()
         self.verified_collection_page=None
         self.expected_url=url
@@ -293,6 +373,7 @@ class ChromiumSession(AccountPacing):
                 return
         finally:self.finish_navigation_batch()
         self.record_navigation_duration(time.monotonic()-started)
+        if response and self.response_risk!='platform_restricted':self.http_status=response.status
         reason=HTTP_ACCESS_REASONS.get(response.status) if response else None
         if reason and self.response_risk!='platform_restricted':
             self.response_risk=reason
@@ -305,6 +386,7 @@ class ChromiumSession(AccountPacing):
         self.check_owner()
         signal=self.checked_risk_signal()
         if self.response_risk=='captcha' or signal.get('verification_url_signal') or self.has_challenge(signal):
+            if self.options.get('workbench_live') and self.has_challenge(signal):self.pause_account('captcha','天猫弹出验证，请在专用浏览器里完成后点【继续】')
             if self.options.get('collection_auth_check') and self.has_challenge(signal) and not (self.options.get('workbench_live') and self.metrics):
                 self.pause_account('captcha','Platform displays a verification challenge requiring user action')
             if (not self.has_challenge(signal) or not self.metrics or not self.expected_url or self.options.get('headless')
@@ -341,6 +423,7 @@ class ChromiumSession(AccountPacing):
                     url.searchParams.get('action')==='captchaclick';
             });
             return {title:document.title,url:location.href,login:/^login\.(taobao|tmall)\.com$/.test(location.hostname),
+                pcIdentityRisk:sameItem?res.feature?.pcIdentityRisk:null,pcResistDetail:sameItem?res.feature?.pcResistDetail:null,
                 detail_restricted:sameItem&&(enabled(res.feature?.pcIdentityRisk)||enabled(res.feature?.pcResistDetail)),
                 blocked:!!restriction,restriction_excerpt:restriction,restriction_time:until,
                 challenge:visibleChallenge||detailChallenge||/滑动验证|请向右滑动|行为验证|请完成下方验证/.test(body)};
@@ -354,6 +437,7 @@ class ChromiumSession(AccountPacing):
             signal['blocked']=bool(signal.get('blocked') or 'punish' in path_signals)
             signal['verification_url_signal']=bool(path_signals & {'captcha','verify'} or
                 any(key.casefold() in {'_____tmd_____','x5sec'} for key,_ in parse_qsl(parts.query,keep_blank_values=True)))
+        self.last_signal=signal
         return signal
 
     def enforce_access(self,signal,*,awaiting_login=False):
@@ -364,13 +448,12 @@ class ChromiumSession(AccountPacing):
                 evidence['restriction_excerpt']=excerpt
                 if match:=RESTRICTION_TIME.fullmatch(signal.get('restriction_time') or ''):
                     try:
-                        due=datetime(*map(int,match.groups()),tzinfo=ZoneInfo('Asia/Shanghai'))
+                        due=datetime(*map(int,match.groups()),tzinfo=timezone(timedelta(hours=8)))
                         evidence['restricted_until']=due.timestamp()
                         evidence['restriction_excerpt']=f"{excerpt} {match[0]}"
                     except ValueError:pass
-            if self.review_access:
-                reviewed=self.review_access(signal)
-                if reviewed is not None:return reviewed
+            evidence['trigger']='identity_risk' if signal.get('detail_restricted') else 'restriction_text' if (excerpt or signal.get('blocked') or self.response_risk!='platform_restricted') else 'http_status'
+            self.last_signal=signal
             self.pause_account('platform_restricted','Platform reports an access restriction; automatic access stopped',**evidence)
         if not awaiting_login and (self.response_risk=='login' or signal.get('login')):
             self.require_login('Platform login requires user action; automatic access stopped')
@@ -497,6 +580,7 @@ class ChromiumSession(AccountPacing):
                 reason=HTTP_ACCESS_REASONS.get(response.status)
                 if reason and self.response_risk!='platform_restricted':
                     self.response_risk=reason
+                    self.http_status=response.status
             if business and response.status==200:
                 body=response.body()
                 if len(body)<=4_000_000:
@@ -523,30 +607,64 @@ class ChromiumSession(AccountPacing):
 
     def follow_link(self,locator,url):
         if not platform_origin(url):raise AgentError("Only an observed platform link may be followed")
-        if urljoin(self.page.url,locator.get_attribute("href") or "")!=url:raise AgentError("Observed link changed before navigation")
-        self.before_navigation('click')
+        self.check_account_pause()
+        from playwright.sync_api import Error
+        self.navigation_url=url
+        self.wait_navigation(access_check=True)
         started=time.monotonic()
         point=None;outcome='interrupted';activated=False
         def record_activation():
             nonlocal activated
             activated=True
+            self.commit_navigation('click')
             if self.metrics:self.metrics.click(started,'clicked',point,dispatched=True)
         try:
             locator.scroll_into_view_if_needed(timeout=5000)
-            self.check_risk()
             if urljoin(self.page.url,locator.get_attribute('href') or '')!=url:
                 outcome='target_changed'
-                raise AgentError('Observed link changed before navigation')
+                self.diagnose_block(locator)
             point=locator.evaluate(LINK_HIT_TEST,url,timeout=5000)
             if point is None:
                 outcome='blocked'
-                raise NeedsInput('needs_evidence','Link activation was blocked by the viewport or another element')
+                self.diagnose_block(locator)
+            self.check_risk()
             self.expected_url=url
-            self.click_link(locator,record_activation,position={'x':point['x'],'y':point['y']})
+            self.click_link(locator,record_activation,no_wait_after=True,position={'x':point['x'],'y':point['y']})
+        except Error:
+            if activated:raise
+            outcome='blocked'
+            self.diagnose_block(locator)
         finally:
-            self.finish_navigation_batch()
-            if self.metrics and not activated:self.metrics.click(started,outcome,point)
+            if activated:self.finish_navigation_batch()
+            else:
+                self.log_operation('internal','not_dispatched',at=time.time(),url=url,dispatched=False)
+                if self.metrics:self.metrics.click(started,outcome)
         self.record_navigation_duration(time.monotonic()-started)
+
+    def diagnose_block(self,locator):
+        from playwright.sync_api import Error
+        self.blocked_screenshot=self.screenshot()
+        signal=self.risk_signal()
+        try:
+            box=locator.bounding_box(timeout=500)
+        except Error:box=None
+        obstacle=self.page.evaluate("""box=>{
+            const hit=box && document.elementFromPoint(box.x+box.width/2,box.y+box.height/2);
+            const el=hit?.closest('[role=dialog],dialog,[aria-modal=true],[id^=baxia-dialog],iframe') || hit ||
+                document.querySelector('[role=dialog],dialog[open],[aria-modal=true]');
+            if (!el || el===document.body || el===document.documentElement) return null;
+            return {id:el.id,class:String(el.className),text:(el.innerText||'').slice(0,200),login:
+                /login[.](taobao|tmall)[.]com/.test(el.src||'') || /登录/.test((el.innerText||'').slice(0,200))};
+        }""",box)
+        write_json(self.diagnostic_directory()/'obstruction.json',{'screenshot':self.blocked_screenshot,
+            'risk_signal':signal,'element':obstacle,'url':self.page.url})
+        self.enforce_access(signal)
+        if self.has_challenge(signal) or (obstacle or {}).get('id','').startswith('baxia-dialog'):
+            self.pause_account('captcha','天猫弹出验证，请在专用浏览器里完成后点【继续】')
+        if (obstacle or {}).get('login'):self.require_login('请在专用浏览器里登录后点【继续】')
+        self.preserve_tab=True
+        raise NeedsInput('page_obstructed' if obstacle else 'page_abnormal',
+            '请在专用浏览器里关闭弹窗后点【继续】' if obstacle else '页面显示异常，请查看截图后点【继续】或【取消任务】')
 
     def activate_control(self, locator, *, action='click', hold_ms=0, ready=None, **settings):
         self.check_owner()
@@ -572,7 +690,7 @@ class ChromiumSession(AccountPacing):
                 record_activation()
             previous=self.page;self.page=popup.value
             if self.page not in self.owned_pages:self.owned_pages.append(self.page)
-            previous.close()
+            if previous is not getattr(self,'borrowed_page',None):previous.close()
         else:
             self.activate_control(locator,**settings)
             record_activation()
@@ -587,9 +705,20 @@ class ChromiumSession(AccountPacing):
     def require_login(self,message):
         self.pause_account("login",message)
 
-    def pause_account(self,reason,message,*,restriction_excerpt=None,restricted_until=None):
-        if self.options.get("workbench_live") and (not self.identity or reason in {"login","captcha"}):
-            raise NeedsInput(reason,message)
+    def diagnostic_directory(self):
+        return Path(self.options.get('diagnostic_directory') or self.options.get('asset_directory') or self.account_directory)
+
+    def screenshot(self):
+        from playwright.sync_api import Error
+        path=self.diagnostic_directory()/('pause-'+uuid.uuid4().hex+'.png')
+        try:
+            path.parent.mkdir(parents=True,exist_ok=True)
+            self.page.screenshot(path=str(path),timeout=3000)
+        except (Error,OSError,AttributeError):return None
+        return str(path)
+
+    def pause_account(self,reason,message,*,restriction_excerpt=None,restricted_until=None,trigger=None):
+        self.preserve_tab=True
         prior=session_status(self.options)
         # A subsequent login error must not downgrade an unresolved detail restriction.
         if reason=='login':
@@ -603,10 +732,20 @@ class ChromiumSession(AccountPacing):
             try:link=product_link(self.expected_url or self.page.url)
             except (AgentError,ValueError):link=None
             if link and (risk.get("status")!="paused" or not risk.get("verification_url")):risk["verification_url"]=link["canonical_url"]
-        if restriction_excerpt:risk['restriction_excerpt']=restriction_excerpt
+        signal=self.last_signal
+        risk.update(trigger=trigger or {'login':'login','captcha':'challenge'}.get(reason) or
+                    ('http_status' if self.http_status in HTTP_ACCESS_REASONS else 'challenge' if self.response_risk=='captcha' else None),
+            url=signal.get('url') or getattr(self.page,'url',None),title=signal.get('title'),http_status=self.http_status,
+            pcIdentityRisk=signal.get('pcIdentityRisk'),pcResistDetail=signal.get('pcResistDetail'),
+            screenshot=getattr(self,'blocked_screenshot',None) or self.screenshot(),
+            recent_navigations=self.navigation_activity().get('recent_navigations',[]))
+        if risk.get('status')!='paused':risk.pop('restricted_until',None)
+        risk['restriction_excerpt']=restriction_excerpt
         if restricted_until is not None:
             risk['restricted_until']=max(risk.get('restricted_until') or 0,restricted_until)
-        write_json(risk_path,risk | {"status":"paused","reason":reason,"detected_at":time.time()})
+        risk.update(status='paused',reason=reason,detected_at=time.time())
+        write_json(risk_path,risk)
+        write_json(self.diagnostic_directory()/'risk.json',risk)
         if self.metrics:
             events=self.metrics.data.get('verifications',[])
             if events and events[-1]['status'] in {'waiting','cooldown'}:
@@ -691,7 +830,7 @@ class ChromiumSession(AccountPacing):
     def close(self):
         try:
             for page in self.owned_pages:
-                if not page.is_closed():page.close()
+                if page is not getattr(self,'borrowed_page',None) and not (self.endpoint and self.preserve_tab) and not page.is_closed():page.close()
         finally:
             try:
                 if self.context and not self.endpoint:self.context.close()
@@ -713,23 +852,13 @@ def login(options,url,timeout=300,*,on_verified=None):
         reason='platform_detail_missing' if prior['reason']=='platform_detail_missing' else 'platform_restricted'
         raise NeedsInput(reason,"Recovery must verify the original affected product URL")
     with ChromiumSession(options | {"headless":False,'reuse_verified_collection_page':on_verified is not None},allow_login=True) as session:
-        due=session.batch_rest_due()
-        if on_verified:due=max(due,session.navigation_activity().get('next_navigation_at',0))
-        session.wait_until(due)
-        session.charge("manual_login")
         session.recovery_target=target
         session.recovery_response_page=session.page
-        if on_verified:
-            session.expected_url=url
-            now=time.time()
-            activity=session.navigation_activity()
-            interval=max(LEGACY_PAGE_INTERVAL,session.pacing.slow_navigation_seconds) if activity.get('slow_until',0)>now else LEGACY_PAGE_INTERVAL
-            activity.update(last_navigation=now,next_navigation_at=now+interval,navigation_count=activity.get('navigation_count',0)+1)
-            write_json(session.account_directory/'activity.json',activity)
-            session.reserve_navigation_batch(now)
+        session.navigation_url=session.expected_url=url
+        session.before_navigation(access_check=True)
         try:response=session.page.goto(url,wait_until="domcontentloaded",timeout=30000)
-        finally:
-            if on_verified:session.finish_navigation_batch()
+        finally:session.finish_navigation_batch()
+        if response:session.http_status=response.status
         if response and HTTP_ACCESS_REASONS.get(response.status)=='platform_restricted':
             session.response_risk='platform_restricted'
             session.checked_risk_signal()

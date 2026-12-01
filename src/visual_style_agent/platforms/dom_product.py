@@ -239,7 +239,7 @@ class DOMProductCollector:
         result=self.collect_reference_set()
         return [p for p in result['products'] if p['id']!='seed']
 
-    def collect_reference_set(self, *, session=None, pilot_candidates=()):
+    def collect_reference_set(self, *, session=None, pilot_candidates=(), saved_products=None):
         seed_link = identify(self.options['seed_url'])
         extra = []
         for url in pilot_candidates:
@@ -276,6 +276,11 @@ class DOMProductCollector:
                 remember(self.collect_info(seed,'seed',browser))
             seed=progress['seed']
             known={r['product']['source_url'] for r in progress['products']}
+            for ident,product in (saved_products or {}).items():
+                if product['source_url'] not in known and product['id']!='seed':
+                    freeze_collection(product)
+                    remember(product|{'id':self.package.config.id+':'+ident})
+                    known.add(product['source_url'])
             candidates = seed['candidates'][:20]
             if progress.get('pilot_candidates'):
                 campaign_id = seed_link['product_id'].partition('-')[0]

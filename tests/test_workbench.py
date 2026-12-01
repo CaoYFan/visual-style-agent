@@ -153,9 +153,12 @@ def test_business_overview_submits_collection_without_models(tmp_path, monkeypat
             assert call(server,'POST','/v1/workbench/session',auth=False,headers={'Origin':'https://outside.invalid'})[0]==403
 
             link.fill('mock://catalog/QueueTest/footwear/seed')
-            submit_button.click()
-            expect(page.locator('#collection-error')).to_contain_text('天猫商品详情页链接')
-            assert call(server,'GET','/v1/batches')[1]['batches']==[]
+            with page.expect_response(lambda r:r.url==origin+'/v1/workbench/collections') as manual:
+                submit_button.click()
+            assert manual.value.status==202
+            expect(page.locator('#collection-pending')).to_contain_text('该平台暂未接入自动采集')
+            manual_item=manual.value.json()['items'][0]['id']
+            assert call(server,'DELETE',f'/v1/workbench/items/{manual_item}',{})[0]==200
             link.fill(seed+'&ali_refid=fixture')
             with page.expect_response(lambda response:response.url==origin+'/v1/workbench/collections') as accepted:
                 submit_button.click()

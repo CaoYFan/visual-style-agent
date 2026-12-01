@@ -91,6 +91,21 @@ MAX_IMAGES=120
 from ..media_archive import cached_original, checkpoint_original, normalize_product_image
 
 
+def collect_with_saved(adapter,session,products):
+    # Use today's queue/merge policy with the task's pinned catalog, product reader and writer.
+    from .discovery import TmallDiscovery
+    from ..registry import pinned
+    package=pinned(adapter.options)
+    checker=TmallDiscovery(adapter.options)
+    reader=package.module('discovery').TmallDiscovery(adapter.options)
+    reader.archived_store_evidence=checker.archived_store_evidence
+    checker.catalog=reader.catalog
+    checker.read_product=package.module('browser').TmallBrowser(adapter.options).read
+    checker.saved_products=products
+    with single_task_lock(adapter.directory/'.reference-set-lock',reentrant=False), adapter.measured_session(session) as active:
+        return TmallPlatform._collect_reference_set(adapter,session=active,checker=checker)
+
+
 class TmallPlatform:
     """Structured public pages or explicit local captures; credentials stay outside options."""
     def __init__(self,options,client=None):
@@ -391,19 +406,19 @@ class TmallPlatform:
             if "Another task is running" in str(error):raise NeedsInput("resource_busy","This reference collection dataset is already running") from error
             raise
 
-    def _collect_reference_set(self,*,session=None):
+    def _collect_reference_set(self,*,session=None,checker=None):
         from .discovery import TmallDiscovery,discovery_path
         session_arg={'session':session} if session is not None else {}
         if self.options.get('require_resume_checkpoint'):self.validate_reference_resume()
         if self.options.get("reference_manifest"):return self._collect_frozen_reference_set(**session_arg)
-        checker=TmallDiscovery(self.options)
+        checker=checker or TmallDiscovery(self.options)
         binding={k:self.options.get(k) for k in ('seed_url','account_id','media_scope','max_images','discovery_scope')}
         if self.options.get('media_limit_policy'):binding['media_limit_policy']=self.options['media_limit_policy']
         if checker.dataset:binding['collection_dataset_version']=1
         checkpoint=self.directory/'.reference-set-seed.json'
         state=json.loads(checkpoint.read_text()) if checkpoint.exists() else None
         if state and state['binding']!=binding:raise NeedsInput('needs_evidence','Frozen seed collection scope changed')
-        seed=state['product'] if state else None
+        seed=state['product'] if state else next((p for p in getattr(checker,'saved_products',{}).values() if p['id']=='seed'),None)
         if not seed:
             # Adopt a complete, authenticated capture left by the earlier entry
             # path. This verifies the original receipt rather than revisiting it.
@@ -419,7 +434,7 @@ class TmallPlatform:
         def consume(ident,info,evidence,download):return self._save_product(ident,info,evidence,download)
         references=checker.find(seed,consume,**session_arg)
         products=[seed]+[row["product"] for row in references]
-        if not all(TmallDiscovery(self.options).valid_cached_product(product) for product in products):
+        if not all(checker.valid_cached_product(product) for product in products):
             raise NeedsInput("needs_evidence","Reference collection is partial; inspect the product source manifests")
         result=self.stamp | {"status":"collected","media_scope":self.options.get("media_scope","full"),"products":products,
             "canonical_ids":[product_link(p["source_url"])["product_id"] for p in products],"distinct_primary_hashes":len({p["sha256"] for p in products}),

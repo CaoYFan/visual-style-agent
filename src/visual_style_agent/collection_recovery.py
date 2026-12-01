@@ -10,7 +10,7 @@ from .storage import canonical, digest, file_hash, run_lock
 
 
 TMALL_ADAPTER=registry.installed()[registry.LEGACY].spec
-COLLECTION_FAILURES={'needs_evidence','platform_timeout','platform_connection','product_unavailable','collection_checkpoint'}
+COLLECTION_FAILURES={'needs_evidence','platform_timeout','platform_connection','product_unavailable','collection_checkpoint','page_obstructed','page_abnormal'}
 
 
 def account_resource(run):
@@ -99,8 +99,16 @@ def collect_only(store, run, *, session=None):
             with store.node(ident, 'collect_set', 'graph', {'seed':store.job(ident)['request']['seed']}):
                 tools = Tools(store, ident, config)
                 if session is not None:
+                    from .page_imports import PRODUCT,copy_product,inventory
+                    from .workbench_collection import row_for
+                    item=run['snapshot']['items'][0].get('item_id')
+                    saved={}
+                    if item and store.records(item,PRODUCT):
+                        rows,_=inventory(store,row_for(store,item))
+                        saved={r['id']:copy_product(r['product'],tools.collection_directory/'manual')
+                            for r in rows if r.get('source')=='手动保存' and r['status'] in {'有效','缺详情图'}}
                     session.options.update(collection_job=ident,collection_notice_store=store)
-                    result=tools.platform.collect_reference_set(session=session)
+                    result=tools.platform.collect_reference_set(session=session,**({'saved_products':saved} if saved else {}))
                 else:
                     result=tools.platform.collect_reference_set()
                 products = [Product.model_validate(product).model_dump() for product in result['products']]
@@ -128,13 +136,17 @@ def collect_only(store, run, *, session=None):
                     raise AgentError('Collected set differs from its frozen evidence')
                 store.check_cancel(ident)
                 with store.transaction():
-                    records = [('products', p['id'], p) for p in products] + [('reference_sets','complete', {
-                        'manifest':str(manifest), 'sha256':file_hash(manifest), 'product_ids':[p['id'] for p in products],
-                    })]
-                    store.db.executemany('INSERT INTO records VALUES(?,?,?,?) ON CONFLICT(job,kind,key) DO UPDATE SET data=excluded.data',
-                        [(ident, kind, key, canonical(value)) for kind,key,value in records])
+                    store_reference_set(store,ident,products,manifest)
         store.status(ident, 'completed')
     return {'status':'completed'}
+
+
+def store_reference_set(store,ident,products,manifest):
+    receipt={'manifest':str(manifest),'sha256':file_hash(manifest),'product_ids':[p['id'] for p in products]}
+    records=[('products',p['id'],p) for p in products]+[('reference_sets','complete',receipt)]
+    store.db.executemany('INSERT INTO records VALUES(?,?,?,?) ON CONFLICT(job,kind,key) DO UPDATE SET data=excluded.data',
+        [(ident,kind,key,canonical(value)) for kind,key,value in records])
+    return receipt
 
 
 def collect_imported(store,run,record):

@@ -14,7 +14,8 @@ def test_w_p17_w_p18_isolated_changes_review_and_pinned_replay(tmp_path,monkeypa
     registry.active_packages.cache_clear()
     ident=repair.ticket(tmp_path,'fixture-owner',base,'主图区为空')
     config=json.loads((base.path/'platform.json').read_bytes())
-    config['version']='1.0.2'
+    major,minor,patch=map(int,config['version'].split('.'))
+    config['version']=f'{major}.{minor}.{patch+1}'
     fixture=base.path/'fixtures'/'dom-order'
     old=(base.path/'snapshot.js').read_text()
     # Preserve the old class as well as the changed main picture class.
@@ -33,7 +34,7 @@ def test_w_p17_w_p18_isolated_changes_review_and_pinned_replay(tmp_path,monkeypa
     with pytest.raises(AgentError,match='变化'):repair.decide(tmp_path,ident,'f'*64,True)
     repair.decide(tmp_path,ident,record['candidate_sha256'],True)
     current=registry.installed()['tmall']
-    assert current.config.version=='1.0.2' and current.sha256!=base.sha256
+    assert current.config.version==config['version'] and current.sha256!=base.sha256
     assert registry.pinned(base.stamp)==base and registry.pinned(current.stamp)==current
     assert current.factory().__module__!=base.factory().__module__
     registry.active_packages.cache_clear()

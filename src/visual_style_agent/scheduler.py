@@ -336,6 +336,8 @@ class Scheduler:
         risk=self.account_risk(resource,options)
         pause=self.store.db.execute('SELECT reason FROM resource_pauses WHERE resource=?',(resource,)).fetchone()
         reason=pause[0] if pause else run['reason']
+        if reason in PLATFORM_ACCESS_PAUSES | {'captcha'} and options.get('workbench_live') and risk.get('status')=='paused':
+            return ['inspect_platform_restriction','manual_import']
         if risk.get('status')=='paused' or (reason in PLATFORM_ACCESS_PAUSES | {'captcha'} and
             (risk.get('status')!='active' or risk.get('access_verified') is not True or not risk.get('verification_url'))):
             return ['inspect_platform_restriction']

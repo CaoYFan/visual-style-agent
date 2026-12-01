@@ -83,7 +83,7 @@ def m2_report(collection, *, mock, scope='references'):
         collection.get('navigation_pause_kind')!='batch_rest') and all(ordinary_interval(row) for row in nav) and all(
         waited(previous,row) for previous,row in zip(nav,nav[1:]))
     click_positions={position for position,row in enumerate(nav,1) if row['kind']=='click'}
-    clicks=collection.get('clicks',[])
+    clicks=[c for c in collection.get('clicks',[]) if c.get('navigation_index') is not None]
     def valid_click(row):
         elapsed=row.get('duration_ms')
         if type(elapsed) not in (int,float) or not math.isfinite(elapsed) or elapsed<0:return False
@@ -176,8 +176,10 @@ class CollectionMetrics:
         rows = self.data['navigations']
         gap = started_at - rows[-1]['at'] if rows else None
         stage='soft_slow' if slow else 'normal'
+        config=self.data.get('pacing') or {}
+        fixed=slow or ('navigation_min_seconds' in config and config['navigation_min_seconds']==config.get('navigation_seconds'))
         rows.append({'at': started_at, 'gap_seconds': round(gap, 3) if gap is not None else None, 'kind': kind,
-            'pacing':'fixed' if slow else 'random','stage':stage,'interval_seconds':interval,'min_interval_seconds':min_interval})
+            'pacing':'fixed' if fixed else 'random','stage':stage,'interval_seconds':interval,'min_interval_seconds':min_interval})
         if batch_position is not None:rows[-1]['batch_position']=batch_position
         if sampled_interval is not None:rows[-1]['sampled_interval_seconds']=sampled_interval
         if account_counts is not None:rows[-1]['account_counts']=account_counts
@@ -188,7 +190,7 @@ class CollectionMetrics:
 
     def click(self, started, state, point=None, *, dispatched=False):
         rows=self.data.setdefault('clicks',[])
-        rows.append({'navigation_index':len(self.data['navigations']), 'status':state,
+        rows.append({'navigation_index':len(self.data['navigations']) if dispatched else None, 'at':time.time(),'status':state,
             'verified':point is not None, 'dispatched':dispatched,
             'x_ratio':point['x_ratio'] if point else None, 'y_ratio':point['y_ratio'] if point else None,
             'duration_ms':round((time.monotonic()-started)*1000,3)})

@@ -1,7 +1,7 @@
 {
   "id": "taobao",
   "display_name": "淘宝 C 店",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "live_env": "VSA_TAOBAO_LIVE_ENABLED",
   "adapter": "ProductCollector",
   "match": [

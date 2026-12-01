@@ -16,7 +16,7 @@ from visual_style_agent.storage import single_task_lock
 from visual_style_agent.worker import Worker
 
 
-@pytest.mark.parametrize('restricted,short,unclassified,auto',[(False,False,False,False),(True,False,False,False),(False,True,False,False),(False,False,True,False),(False,False,False,True)])
+@pytest.mark.parametrize('restricted,short,unclassified,auto',[(False,False,False,False),(True,False,False,False),(False,True,False,False),(False,False,True,False),(False,False,False,True),('manual',False,False,False),('resume',False,False,False),('switch',False,False,False)])
 def test_homepage_collection_reuses_the_verified_tab_and_archived_images(tmp_path,monkeypatch,restricted,short,unclassified,auto):
     monkeypatch.setenv('VSA_TMALL_LIVE_ENABLED','1')
     monkeypatch.setenv('VSA_TMALL_PROFILE',str(tmp_path/'profile'))
@@ -94,11 +94,12 @@ def test_homepage_collection_reuses_the_verified_tab_and_archived_images(tmp_pat
     def download(session,url):
         if url in session.media_cache:return original_download(session,url)
         downloads.append(url)
-        if url==cdn(2104) and blocked:
+        if url==cdn(2103 if restricted in ('manual','resume') else 2104) and blocked:
             session.pause_account('platform_restricted','Fixture restriction on the original product')
         return image_bytes(Path(url).stem)
 
-    driver=fake_driver(monkeypatch,page_factory=Page,cookies=[{'name':'tracknick','value':'fixture-nick','domain':'.taobao.com'}])
+    cookies=[{'name':'tracknick','value':'fixture-nick','domain':'.taobao.com'}]
+    driver=fake_driver(monkeypatch,page_factory=Page,cookies=cookies)
     monkeypatch.setattr(browser_session.ChromiumSession,'follow_link',follow_link)
     monkeypatch.setattr(tmall_browser.TmallBrowser,'download',staticmethod(download))
     root=tmp_path/'workbench'
@@ -113,6 +114,52 @@ def test_homepage_collection_reuses_the_verified_tab_and_archived_images(tmp_pat
         result=worker.once()
         ident=result['id']
         assets=root/'jobs'/ident/'assets'
+        if restricted=='switch':
+            old_account=result['config']['platform_options']['account_id']
+            old_path=assets/'.reference-set-seed.json'
+            old_seed=old_path.read_bytes()
+            blocked=False
+            cookies[0]['value']='new-account'
+            path='/v1/workbench/items/'+item+'/recheck'
+            assert service.write(path,{},'new-account')[0]==202
+            new=worker.once()
+            assert new['status']=='completed' and new['id']!=ident
+            assert new['config']['platform_options']['account_id']!=old_account
+            assert worker.scheduler.run(ident)['status']=='cancelled' and old_path.read_bytes()==old_seed
+            assert navigated.count(urls[100])==2 and navigated.count(shop)==2
+            return
+        if restricted in ('manual','resume'):
+            from test_saved_pages import drain, mhtml, submit_file, view
+            from visual_style_agent.collection_handoff import collected_set
+            from visual_style_agent.workbench_collection import row_for
+            from visual_style_agent.service import ServiceError
+            task=service,item
+            assert result['reason']=='platform_restricted'
+            initial=view(task)
+            assert (initial['valid'],initial['missing'])==(3,3)
+            visits=list(navigated)
+            for i in ((103,104,105) if restricted=='manual' else (104,105)):
+                page=mhtml(i,brand='雪中飞',category='羽绒服',shop=shop_name,shop_id=None,shop_url=shop)
+                submit_file(task,f'{i}.mhtml',page)
+            drain(service)
+            assert visits==navigated
+            if restricted=='resume':
+                assert view(task)['valid']==5
+                probe='/v1/workbench/items/'+item+'/probe'
+                with pytest.raises(ServiceError,match='复查时间'):service.write(probe,{},'early')
+                clock[0]+=7201
+                blocked=False
+                assert service.write(probe,{},'due')[0]==202
+                assert worker.once()['status']=='completed'
+                assert urls[104] not in navigated and urls[105] not in navigated
+                assert navigated[len(visits):]==[urls[103]]
+            row=row_for(service.store,item)
+            dataset=collected_set(service.store,row)
+            receipt=json.loads(Path(dataset['manifest']).read_bytes())
+            assert set(receipt['canonical_ids'])=={f'tmall:{i}' for i in range(100,106)}
+            manual=[p for p in receipt['product_archives'] if json.loads(Path(p['manifest']).read_bytes()).get('source_kind')=='manual_saved_page']
+            assert len(manual)==(3 if restricted=='manual' else 2)
+            return
         if restricted:
             assert result['status']=='waiting_input' and result['reason']=='platform_restricted'
             assert navigated==[urls[100],shop,urls[101],urls[108],urls[102],urls[103],urls[104]]
@@ -455,7 +502,7 @@ def test_login_wait_renews_detection_lease_and_reopens_after_timeout(tmp_path,mo
         service.close()
 
 
-def test_restriction_refreshes_once_and_manual_recheck_is_deduplicated(tmp_path,monkeypatch):
+def test_restriction_stops_without_refresh_and_manual_recheck_is_deduplicated(tmp_path,monkeypatch):
     from visual_style_agent.tmall import TmallPlatform
     from visual_style_agent.workbench_data import WorkbenchView
 
@@ -499,19 +546,27 @@ def test_restriction_refreshes_once_and_manual_recheck_is_deduplicated(tmp_path,
         follower='https://detail.tmall.com/item.htm?id=101'
         item=service.write('/v1/workbench/collections',{'url':url},'initial')[1]['items'][0]['id']
         assert worker.once()['reason']=='platform_restricted'
-        assert [entry[0] for entry in navigations]==['goto','reload']
-        assert navigations[1][1]-navigations[0][1]>=60
+        assert [entry[0] for entry in navigations]==['goto']
+        assert now[0]==navigations[0][1]
         allowed_at=WorkbenchView(service).overview()['pending'][0]['restricted_until']
         assert allowed_at>now[0]
         service.write('/v1/workbench/collections',{'url':follower},'follower')
         assert worker.once()['reason']=='platform_restricted'
-        assert len(navigations)==2
+        assert len(navigations)==1
         path='/v1/workbench/items/'+item
         assert service.write(path+'/recheck',{},'r1')[1]['stage']=='queued'
         assert service.write(path+'/recheck',{},'r2')[1]['stage']=='queued'
         assert worker.once()['reason']=='platform_restricted'
         assert worker.once() is None
-        assert [entry[0] for entry in navigations]==['goto','reload','goto']
+        assert [entry[0] for entry in navigations]==['goto','goto']
+        from visual_style_agent.service import ServiceError
+        now[0]=allowed_at+1
+        for index in range(3):
+            assert service.write(path+'/probe',{},f'probe-{index}')[1]['stage']=='queued'
+        assert worker.once()['reason']=='platform_restricted'
+        assert len(navigations)==3 and worker.once() is None
+        with pytest.raises(ServiceError,match='复查时间'):
+            service.write(path+'/probe',{},'too-soon')
         assert service.delete_workbench_item(path,{})==(200,{'status':'removed'})
         assert service.delete_workbench_item(path,{})==(200,{'status':'removed'})
         assert service.store.db.execute('SELECT COUNT(*) FROM resource_pauses').fetchone()[0]==1

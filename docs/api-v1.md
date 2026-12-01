@@ -68,6 +68,17 @@ HTTP 200 仅证明基础可访问，不证明平台商品真实或身份正确�
 | POST /workbench/collections | 接收单个天猫商品详情页 `url`，沿用 `Idempotency-Key`。worker 按账号核验后留在原商品页采集，归档种子及同店同品牌参考的图片与 SKU/SKC 关联。传入 `pipeline_version: 4` 时，完整快照自动衔接蒸馏和验收 |
 | POST /workbench/items/{item}/start-distill | 工作台「开始蒸馏」，空请求体，使用服务端模型及预算配置校验并复用已冻结图册。支持早期无流水线标记的采集任务。Bearer 接口 `/items/{item}/distill`（同一 `/workbench` 前缀）可显式提供蒸馏配置 |
 | POST /workbench/items/{item}/redistill | 工作台「重新蒸馏」，空请求体。从失败、取消或验收退回后已结束的尝试重开，保留原记录。两个入口均进入共用蒸馏 Worker，由独立验收 Worker 对同一 Skill 执行四层检查 |
+| GET /workbench/items/{id}/import-state | 获取补齐进度、商品清单及其哈希、上传记录和下次可复查时间 |
+| POST /workbench/items/{id}/page-imports | 用 filename、relative_path、size、sha256 登记文件。返回 upload_id。单个文件最多 60 MiB，任务累计最多 1 GiB |
+| POST /workbench/items/{id}/page-imports/{upload_id}/chunks | 发送 index 和 base64 编码的 data。按 4 MiB 原始字节分片，末片可较短，可重传同一分片 |
+| POST /workbench/items/{id}/page-imports/{upload_id}/complete 或 /cancel | 校验整文件哈希并排队解析，或取消未完成的上传 |
+| POST /workbench/collections | 传入 manual=true 可创建仅上传任务，shop_name 可选。未接入平台或空网址进入相同流程 |
+| POST /workbench/items/{id}/page-imports/review | 按 product_id、list_hash 确认通用解析的品牌和图位。choices 可为空或按顺序列出每张图的 key、role |
+| POST /workbench/items/{id}/page-imports/shop | 更新仅上传任务的可选店铺名称 shop_name |
+| POST /workbench/items/{id}/page-imports/seed | 用 product_id 更换仅上传任务的种子商品 |
+| POST /workbench/items/{id}/page-imports/confirm 或 /finish | 按 product_id 确认缺少店铺证据的商品，或按当前 list_hash 提前冻结达到最低数量的清单 |
+| DELETE /workbench/items/{id}/page-imports/{product_id} | 在冻结前移除手动保存的商品 |
+| POST /workbench/items/{id}/probe | 到建议时间后用原专用浏览器检查一次。两次检查至少相隔 2 小时 |
 | POST /workbench/items/{id}/verify、/retry | 天猫明确要求登录或验证码时可打开专用浏览器。账号访问受限时后台停止请求，获得本机恢复回执后续跑原任务 |
 
 节点 `kind` 为 graph/model/tool/check/compile，`status` 为 pending/running/retrying/succeeded/waiting_input/failed/skipped/cancelled。包含 node_key、parent、attempt、attempts、开始/结束/耗时、input_hash、outputs、reason/error、actions、metadata 和 version。Run 绑定 task_id；模型节点 metadata 包含 task/model_id，参考轮/商品信息在相应节点 metadata 中。每轮参考、每次返工和审核修订拥有独立 key。

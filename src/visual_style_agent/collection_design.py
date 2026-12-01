@@ -43,7 +43,9 @@ def freeze_collection(product, *, replay=None):
         by_url[row['source_url']]=by_hash[row['sha256']]
     inputs=[{'path':str(source),'sha256':file_hash(source)}]
     issues=[];occurrences=data.get('media_occurrences')
-    basis='recorded_occurrences'
+    basis='saved_dom' if data.get('source_kind')=='manual_saved_page' and occurrences and all(r.get('order_evidence')=='saved_dom' for r in occurrences) else 'recorded_occurrences'
+    if data.get('source_kind')=='manual_saved_page' and occurrences and all(r.get('order_evidence')=='saved_dom_generic' for r in occurrences):
+        basis='saved_dom_generic'
     if replay is not None:
         if occurrences is not None:raise AgentError('Recorded collection order already exists')
         occurrences=replay['occurrences']

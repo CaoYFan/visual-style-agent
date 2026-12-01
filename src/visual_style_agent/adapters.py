@@ -130,10 +130,16 @@ class ScopedPlatform:
             p for p in self.base.discover(seed) if p["id"] not in submitted]
         return provided+discovered
 
-    def collect_reference_set(self,*,session=None):
+    def collect_reference_set(self,*,session=None,saved_products=None):
         from .intake import normalized
         if not hasattr(self.base,'collect_reference_set'):raise AgentError('Collector does not support full reference sets')
-        result=self.base.collect_reference_set(session=session) if session is not None else self.base.collect_reference_set()
+        if saved_products and self.base.options.get('platform','tmall')!='tmall':
+            result=self.base.collect_reference_set(session=session,saved_products=saved_products)
+        elif saved_products:
+            from .platforms import registry
+            operational=registry.bundled()[registry.LEGACY].module('adapter')
+            result=operational.collect_with_saved(self.base,session,saved_products)
+        else:result=self.base.collect_reference_set(session=session) if session is not None else self.base.collect_reference_set()
         seed=result['products'][0];submitted=self.inputs.get('seed')
         if not submitted or seed['source_url']!=submitted['value'] or normalized(seed['category'])!=self.scope['category'] or (
             normalized(seed['brand']) not in {normalized(value) for value in self.scope['brand_aliases']}):

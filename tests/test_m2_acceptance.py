@@ -326,7 +326,7 @@ def test_m2_session_navigation_evidence_records_floor_and_actual_wait(tmp_path,m
     session=ChromiumSession(options(tmp_path))
     session.wait_until=lambda due:clock.__setitem__(0,max(clock[0],due))
     session.check_risk=lambda:None
-    draws=iter([57.25,45.0,49.5,55.0]);bounds=[]
+    draws=iter([60.0,60.0,60.0,60.0]);bounds=[]
     session.random=SimpleNamespace(uniform=lambda low,high:bounds.append((low,high)) or next(draws))
     with CollectionMetrics(tmp_path/'assets').attempt() as metrics:
         session.metrics=metrics
@@ -336,12 +336,12 @@ def test_m2_session_navigation_evidence_records_floor_and_actual_wait(tmp_path,m
         clock[0]+=2
         session.finish_navigation_batch()
         session.before_collection_navigation('navigate')
-        assert bounds==[(45,60)]*4
+        assert bounds==[]  # 固定 60 秒不需要抽样
         assert [row['batch_position'] for row in rows]==[1,2,3,1]
-        assert [row['min_interval_seconds'] for row in rows]==[45,45,180,45]
-        assert [row['interval_seconds'] for row in rows]==[57.25,45.0,180,55.0]
-        assert [row['gap_seconds'] for row in rows]==[None,57.25,45.0,182.0]
-        assert {row['pacing'] for row in rows}=={'random'}
+        assert [row['min_interval_seconds'] for row in rows]==[60,60,180,60]
+        assert [row['interval_seconds'] for row in rows]==[60,60,180,60]
+        assert [row['gap_seconds'] for row in rows]==[None,60,60,182.0]
+        assert {row['pacing'] for row in rows}=={'fixed'}
         assert m2_report(metrics.data,mock=False)['checks']['navigation_pacing'] is True
         skipped=copy.deepcopy(metrics.data);skipped['navigations'][1]['gap_seconds']=56
         assert m2_report(skipped,mock=False)['checks']['navigation_pacing'] is False
@@ -350,7 +350,7 @@ def test_m2_session_navigation_evidence_records_floor_and_actual_wait(tmp_path,m
 
 
 @pytest.mark.parametrize('interrupted',[False,True])
-def test_batch_rest_survives_new_sessions_and_different_output_and_state_roots(tmp_path,monkeypatch,interrupted):
+def test_batch_rest_survives_new_sessions_and_different_output_in_project(tmp_path,monkeypatch,interrupted):
     from test_playwright_collection import fake_driver
 
     clock=[1000.0];dispatches=[]
@@ -363,7 +363,7 @@ def test_batch_rest_survives_new_sessions_and_different_output_and_state_roots(t
         return SimpleNamespace(status=200)
     fake_driver(monkeypatch,page_factory=lambda:SimpleNamespace(goto=navigate,
         set_default_timeout=lambda value:None,is_closed=lambda:False,close=lambda:None))
-    configs=[options(tmp_path/f'job-{index}')|{'pacing':{'navigation_min_seconds':45,'navigation_seconds':45}}
+    configs=[options(tmp_path/f'job-{index}')|{'session_directory':str(tmp_path/'sessions'),'pacing':{'navigation_min_seconds':45,'navigation_seconds':45}}
         for index in range(4)]
     for index,config in enumerate(configs[:3]):
         session=ChromiumSession(config);session.check_risk=lambda:None
@@ -380,7 +380,7 @@ def test_batch_rest_survives_new_sessions_and_different_output_and_state_roots(t
     due=dispatches[2]+182
     assert error.value.reason=='platform_budget' and error.value.retry_at==due
     assert session_status(configs[3])['next_navigation_at']==due
-    assert len(dispatches)==3 and not (browser_session.account_store(configs[3])/'activity.json').exists()
+    assert len(dispatches)==3 and (browser_session.account_store(configs[3])/'activity.json').exists()
     with ChromiumSession(options(tmp_path/'unrelated')|{'account_id':'another-account'}) as unrelated:
         unrelated.navigate(TARGET)
     assert dispatches[-1]<due

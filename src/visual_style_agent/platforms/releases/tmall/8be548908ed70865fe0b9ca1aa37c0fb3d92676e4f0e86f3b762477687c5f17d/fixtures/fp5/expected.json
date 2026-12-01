@@ -1,0 +1,1664 @@
+{
+  "handoff": {
+    "assets": {
+      "04f5da7805454cf65d06a1d94c96e336d4a8b544d2f16f3078bbcef576e399d0": {
+        "path": "$ROOT/assets/101-04.png",
+        "sha256": "04f5da7805454cf65d06a1d94c96e336d4a8b544d2f16f3078bbcef576e399d0",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "084ba7eafa77629622518beadb8f941c30df58cadbfeb10016b7ad31020b8213": {
+        "path": "$ROOT/assets/103-03.png",
+        "sha256": "084ba7eafa77629622518beadb8f941c30df58cadbfeb10016b7ad31020b8213",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "0c5141d8a7f0fe9b2eeac8e5ccc9e21d70631fddf8f4a2704836316f01c20f51": {
+        "path": "$ROOT/assets/105-03.png",
+        "sha256": "0c5141d8a7f0fe9b2eeac8e5ccc9e21d70631fddf8f4a2704836316f01c20f51",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "1ff2037374bf0d8319ff70f1f25345d048af6831680475f1061c60334a73a9a9": {
+        "path": "$ROOT/assets/103-05.png",
+        "sha256": "1ff2037374bf0d8319ff70f1f25345d048af6831680475f1061c60334a73a9a9",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "2208a2fa475aea1c81d136374212715dd9e3704484f03c1c1535e2fc46b2efa0": {
+        "path": "$ROOT/assets/104-05.png",
+        "sha256": "2208a2fa475aea1c81d136374212715dd9e3704484f03c1c1535e2fc46b2efa0",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "22ff0447b0ca7e6a0e5b846baa595164af7918efc5ed7dc251b48e875aa9fa55": {
+        "path": "$ROOT/assets/100-03.png",
+        "sha256": "22ff0447b0ca7e6a0e5b846baa595164af7918efc5ed7dc251b48e875aa9fa55",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "2a886cd9b37450731561af923c7e7ad0d7a5545cbb111659673e33198424793c": {
+        "path": "$ROOT/assets/101.png",
+        "sha256": "2a886cd9b37450731561af923c7e7ad0d7a5545cbb111659673e33198424793c",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "2f8c8a5090aa2f2d43c320b5a9b5e9e9c3052799e3747d9fc545cd2b3274750d": {
+        "path": "$ROOT/assets/100-04.png",
+        "sha256": "2f8c8a5090aa2f2d43c320b5a9b5e9e9c3052799e3747d9fc545cd2b3274750d",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "31118c2f749d7190f257274f1974711f33fe3b268c7dec2504e35ed2298667c4": {
+        "path": "$ROOT/assets/101-05.png",
+        "sha256": "31118c2f749d7190f257274f1974711f33fe3b268c7dec2504e35ed2298667c4",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "4046437fc747600ef7e875c31cbe0aa13382443031e797e3f13aab4b3fc5ed43": {
+        "path": "$ROOT/assets/102-05.png",
+        "sha256": "4046437fc747600ef7e875c31cbe0aa13382443031e797e3f13aab4b3fc5ed43",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "501896a7cbd2e23f8ceb2c089e33c939b90224334e80dd1bc8c5c03c300ac643": {
+        "path": "$ROOT/assets/102.png",
+        "sha256": "501896a7cbd2e23f8ceb2c089e33c939b90224334e80dd1bc8c5c03c300ac643",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "53d6237d82ed0054e1b09d9ee8d75ca9d255ffd2f2ea1a283b40a456f86c10ea": {
+        "path": "$ROOT/assets/102-04.png",
+        "sha256": "53d6237d82ed0054e1b09d9ee8d75ca9d255ffd2f2ea1a283b40a456f86c10ea",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "689bfbfb116648e875d84daa4f09b50501e7f03988737aeb10be5da0052254a1": {
+        "path": "$ROOT/assets/104.png",
+        "sha256": "689bfbfb116648e875d84daa4f09b50501e7f03988737aeb10be5da0052254a1",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "70d1ab2e599b4aae324212ae4ecfd4293e9afacc55204b5b4377fb03871d9f27": {
+        "path": "$ROOT/assets/104-04.png",
+        "sha256": "70d1ab2e599b4aae324212ae4ecfd4293e9afacc55204b5b4377fb03871d9f27",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "71b926b190518f60f8a8fb735fbab85f8edeffffff4018fcd8741e8359a80d95": {
+        "path": "$ROOT/assets/104-03.png",
+        "sha256": "71b926b190518f60f8a8fb735fbab85f8edeffffff4018fcd8741e8359a80d95",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "7c15588b2ad9ff480e87d77ccd32fbe6269a6346a9812b7bff7c0e4e297070ec": {
+        "path": "$ROOT/assets/101-02.png",
+        "sha256": "7c15588b2ad9ff480e87d77ccd32fbe6269a6346a9812b7bff7c0e4e297070ec",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "7cfdc9bd255aeaee2082b78229fc6228d21638e64ef874940ad64863f59b0172": {
+        "path": "$ROOT/assets/100-05.png",
+        "sha256": "7cfdc9bd255aeaee2082b78229fc6228d21638e64ef874940ad64863f59b0172",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "840ba43e7168d0a81d44eb048364915da7adacf4bb4bc01b01695c415139dcfa": {
+        "path": "$ROOT/assets/102-02.png",
+        "sha256": "840ba43e7168d0a81d44eb048364915da7adacf4bb4bc01b01695c415139dcfa",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "868f3ffc55ed91c661ea96f32edabaacfd2e780fa7351f4bb349a530645a6070": {
+        "path": "$ROOT/assets/105-02.png",
+        "sha256": "868f3ffc55ed91c661ea96f32edabaacfd2e780fa7351f4bb349a530645a6070",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "88339e88f63402f53429603bb469cb1e44492c04310a0d87f4596a8343a250e1": {
+        "path": "$ROOT/assets/103-04.png",
+        "sha256": "88339e88f63402f53429603bb469cb1e44492c04310a0d87f4596a8343a250e1",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "9c3a8286d4db455f85fce48a271b7aa5616b195101c709f11ab9576313a58b42": {
+        "path": "$ROOT/assets/103.png",
+        "sha256": "9c3a8286d4db455f85fce48a271b7aa5616b195101c709f11ab9576313a58b42",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "b204d1dcecc4e8bec448ca58613a9d14f853461b83a4c2dd843537a6758f764d": {
+        "path": "$ROOT/assets/105.png",
+        "sha256": "b204d1dcecc4e8bec448ca58613a9d14f853461b83a4c2dd843537a6758f764d",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "b4e7384328634e384e5d06ae79deee4f3310c0a29a1cb3c116c9bbe89b29f8ca": {
+        "path": "$ROOT/assets/105-05.png",
+        "sha256": "b4e7384328634e384e5d06ae79deee4f3310c0a29a1cb3c116c9bbe89b29f8ca",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "b521672abd32efbd1e430a96d7d44210d5e78846c5910a57084b9c539abb71fe": {
+        "path": "$ROOT/assets/104-02.png",
+        "sha256": "b521672abd32efbd1e430a96d7d44210d5e78846c5910a57084b9c539abb71fe",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "c8c1a531523cc82eb3a2780dbb578846c7c8426d60fbc3933cb51fce15205cd0": {
+        "path": "$ROOT/assets/100.png",
+        "sha256": "c8c1a531523cc82eb3a2780dbb578846c7c8426d60fbc3933cb51fce15205cd0",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "d23aa318bc7d3b565ed0f328756fc507d104e390223d1df58aaf0129f07b3e6d": {
+        "path": "$ROOT/assets/105-04.png",
+        "sha256": "d23aa318bc7d3b565ed0f328756fc507d104e390223d1df58aaf0129f07b3e6d",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "d628d8095e177f18f5660d4e3d28f5855bcb00db0ee31f634512a20705d0f7c7": {
+        "path": "$ROOT/assets/102-03.png",
+        "sha256": "d628d8095e177f18f5660d4e3d28f5855bcb00db0ee31f634512a20705d0f7c7",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "db878e33ab510674a9dcdc00be132eb7a618b082d3458e9e62b96b9c1e4c076e": {
+        "path": "$ROOT/assets/100-02.png",
+        "sha256": "db878e33ab510674a9dcdc00be132eb7a618b082d3458e9e62b96b9c1e4c076e",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "ed09350986bf2f1e82679207a180d483bd0aa458ba2f9b43e1319743edda43f3": {
+        "path": "$ROOT/assets/103-02.png",
+        "sha256": "ed09350986bf2f1e82679207a180d483bd0aa458ba2f9b43e1319743edda43f3",
+        "size": [
+          100,
+          120
+        ]
+      },
+      "fbe101bfbd67afeaa991d7783f7238d8b05e6ab7b8e55e220b4f195547b3d11d": {
+        "path": "$ROOT/assets/101-03.png",
+        "sha256": "fbe101bfbd67afeaa991d7783f7238d8b05e6ab7b8e55e220b4f195547b3d11d",
+        "size": [
+          100,
+          120
+        ]
+      }
+    },
+    "category_coverage": {
+      "羽绒服": 30
+    },
+    "collection_sha256": "$HANDOFF",
+    "coverage_note": "未采集到其他品类",
+    "integrity": {
+      "passed": true,
+      "reasons": []
+    },
+    "main_image_count": 2,
+    "manifest_sha256": "$MANIFEST",
+    "occurrences": [
+      {
+        "asset_id": "seed@1",
+        "occurrence_id": "seed#1",
+        "order": 1,
+        "order_evidence": "capture_input",
+        "product_id": "seed",
+        "region": "main",
+        "sha256": "c8c1a531523cc82eb3a2780dbb578846c7c8426d60fbc3933cb51fce15205cd0",
+        "source_role": "main",
+        "source_url": "https://img.alicdn.com/100-0.png"
+      },
+      {
+        "asset_id": "seed@2",
+        "occurrence_id": "seed#2",
+        "order": 2,
+        "order_evidence": "capture_input",
+        "product_id": "seed",
+        "region": "main",
+        "sha256": "db878e33ab510674a9dcdc00be132eb7a618b082d3458e9e62b96b9c1e4c076e",
+        "source_role": "gallery",
+        "source_url": "https://img.alicdn.com/100-1.png"
+      },
+      {
+        "asset_id": "seed@3",
+        "occurrence_id": "seed#3",
+        "order": 3,
+        "order_evidence": "capture_input",
+        "product_id": "seed",
+        "region": "detail",
+        "sha256": "22ff0447b0ca7e6a0e5b846baa595164af7918efc5ed7dc251b48e875aa9fa55",
+        "source_role": "detail",
+        "source_url": "https://img.alicdn.com/100-2.png"
+      },
+      {
+        "asset_id": "seed@4",
+        "occurrence_id": "seed#4",
+        "order": 4,
+        "order_evidence": "capture_input",
+        "product_id": "seed",
+        "region": "sku",
+        "sha256": "2f8c8a5090aa2f2d43c320b5a9b5e9e9c3052799e3747d9fc545cd2b3274750d",
+        "source_role": "sku",
+        "source_url": "https://img.alicdn.com/100-3.png"
+      },
+      {
+        "asset_id": "seed@5",
+        "occurrence_id": "seed#5",
+        "order": 5,
+        "order_evidence": "capture_input",
+        "product_id": "seed",
+        "region": "notice",
+        "sha256": "7cfdc9bd255aeaee2082b78229fc6228d21638e64ef874940ad64863f59b0172",
+        "source_role": "notice",
+        "source_url": "https://img.alicdn.com/100-4.png"
+      },
+      {
+        "asset_id": "101@1",
+        "occurrence_id": "101#1",
+        "order": 1,
+        "order_evidence": "capture_input",
+        "product_id": "101",
+        "region": "main",
+        "sha256": "2a886cd9b37450731561af923c7e7ad0d7a5545cbb111659673e33198424793c",
+        "source_role": "main",
+        "source_url": "https://img.alicdn.com/101-0.png"
+      },
+      {
+        "asset_id": "101@2",
+        "occurrence_id": "101#2",
+        "order": 2,
+        "order_evidence": "capture_input",
+        "product_id": "101",
+        "region": "main",
+        "sha256": "7c15588b2ad9ff480e87d77ccd32fbe6269a6346a9812b7bff7c0e4e297070ec",
+        "source_role": "gallery",
+        "source_url": "https://img.alicdn.com/101-1.png"
+      },
+      {
+        "asset_id": "101@3",
+        "occurrence_id": "101#3",
+        "order": 3,
+        "order_evidence": "capture_input",
+        "product_id": "101",
+        "region": "detail",
+        "sha256": "fbe101bfbd67afeaa991d7783f7238d8b05e6ab7b8e55e220b4f195547b3d11d",
+        "source_role": "detail",
+        "source_url": "https://img.alicdn.com/101-2.png"
+      },
+      {
+        "asset_id": "101@4",
+        "occurrence_id": "101#4",
+        "order": 4,
+        "order_evidence": "capture_input",
+        "product_id": "101",
+        "region": "sku",
+        "sha256": "04f5da7805454cf65d06a1d94c96e336d4a8b544d2f16f3078bbcef576e399d0",
+        "source_role": "sku",
+        "source_url": "https://img.alicdn.com/101-3.png"
+      },
+      {
+        "asset_id": "101@5",
+        "occurrence_id": "101#5",
+        "order": 5,
+        "order_evidence": "capture_input",
+        "product_id": "101",
+        "region": "notice",
+        "sha256": "31118c2f749d7190f257274f1974711f33fe3b268c7dec2504e35ed2298667c4",
+        "source_role": "notice",
+        "source_url": "https://img.alicdn.com/101-4.png"
+      },
+      {
+        "asset_id": "102@1",
+        "occurrence_id": "102#1",
+        "order": 1,
+        "order_evidence": "capture_input",
+        "product_id": "102",
+        "region": "main",
+        "sha256": "501896a7cbd2e23f8ceb2c089e33c939b90224334e80dd1bc8c5c03c300ac643",
+        "source_role": "main",
+        "source_url": "https://img.alicdn.com/102-0.png"
+      },
+      {
+        "asset_id": "102@2",
+        "occurrence_id": "102#2",
+        "order": 2,
+        "order_evidence": "capture_input",
+        "product_id": "102",
+        "region": "main",
+        "sha256": "840ba43e7168d0a81d44eb048364915da7adacf4bb4bc01b01695c415139dcfa",
+        "source_role": "gallery",
+        "source_url": "https://img.alicdn.com/102-1.png"
+      },
+      {
+        "asset_id": "102@3",
+        "occurrence_id": "102#3",
+        "order": 3,
+        "order_evidence": "capture_input",
+        "product_id": "102",
+        "region": "detail",
+        "sha256": "d628d8095e177f18f5660d4e3d28f5855bcb00db0ee31f634512a20705d0f7c7",
+        "source_role": "detail",
+        "source_url": "https://img.alicdn.com/102-2.png"
+      },
+      {
+        "asset_id": "102@4",
+        "occurrence_id": "102#4",
+        "order": 4,
+        "order_evidence": "capture_input",
+        "product_id": "102",
+        "region": "sku",
+        "sha256": "53d6237d82ed0054e1b09d9ee8d75ca9d255ffd2f2ea1a283b40a456f86c10ea",
+        "source_role": "sku",
+        "source_url": "https://img.alicdn.com/102-3.png"
+      },
+      {
+        "asset_id": "102@5",
+        "occurrence_id": "102#5",
+        "order": 5,
+        "order_evidence": "capture_input",
+        "product_id": "102",
+        "region": "notice",
+        "sha256": "4046437fc747600ef7e875c31cbe0aa13382443031e797e3f13aab4b3fc5ed43",
+        "source_role": "notice",
+        "source_url": "https://img.alicdn.com/102-4.png"
+      },
+      {
+        "asset_id": "103@1",
+        "occurrence_id": "103#1",
+        "order": 1,
+        "order_evidence": "capture_input",
+        "product_id": "103",
+        "region": "main",
+        "sha256": "9c3a8286d4db455f85fce48a271b7aa5616b195101c709f11ab9576313a58b42",
+        "source_role": "main",
+        "source_url": "https://img.alicdn.com/103-0.png"
+      },
+      {
+        "asset_id": "103@2",
+        "occurrence_id": "103#2",
+        "order": 2,
+        "order_evidence": "capture_input",
+        "product_id": "103",
+        "region": "main",
+        "sha256": "ed09350986bf2f1e82679207a180d483bd0aa458ba2f9b43e1319743edda43f3",
+        "source_role": "gallery",
+        "source_url": "https://img.alicdn.com/103-1.png"
+      },
+      {
+        "asset_id": "103@3",
+        "occurrence_id": "103#3",
+        "order": 3,
+        "order_evidence": "capture_input",
+        "product_id": "103",
+        "region": "detail",
+        "sha256": "084ba7eafa77629622518beadb8f941c30df58cadbfeb10016b7ad31020b8213",
+        "source_role": "detail",
+        "source_url": "https://img.alicdn.com/103-2.png"
+      },
+      {
+        "asset_id": "103@4",
+        "occurrence_id": "103#4",
+        "order": 4,
+        "order_evidence": "capture_input",
+        "product_id": "103",
+        "region": "sku",
+        "sha256": "88339e88f63402f53429603bb469cb1e44492c04310a0d87f4596a8343a250e1",
+        "source_role": "sku",
+        "source_url": "https://img.alicdn.com/103-3.png"
+      },
+      {
+        "asset_id": "103@5",
+        "occurrence_id": "103#5",
+        "order": 5,
+        "order_evidence": "capture_input",
+        "product_id": "103",
+        "region": "notice",
+        "sha256": "1ff2037374bf0d8319ff70f1f25345d048af6831680475f1061c60334a73a9a9",
+        "source_role": "notice",
+        "source_url": "https://img.alicdn.com/103-4.png"
+      },
+      {
+        "asset_id": "104@1",
+        "occurrence_id": "104#1",
+        "order": 1,
+        "order_evidence": "capture_input",
+        "product_id": "104",
+        "region": "main",
+        "sha256": "689bfbfb116648e875d84daa4f09b50501e7f03988737aeb10be5da0052254a1",
+        "source_role": "main",
+        "source_url": "https://img.alicdn.com/104-0.png"
+      },
+      {
+        "asset_id": "104@2",
+        "occurrence_id": "104#2",
+        "order": 2,
+        "order_evidence": "capture_input",
+        "product_id": "104",
+        "region": "main",
+        "sha256": "b521672abd32efbd1e430a96d7d44210d5e78846c5910a57084b9c539abb71fe",
+        "source_role": "gallery",
+        "source_url": "https://img.alicdn.com/104-1.png"
+      },
+      {
+        "asset_id": "104@3",
+        "occurrence_id": "104#3",
+        "order": 3,
+        "order_evidence": "capture_input",
+        "product_id": "104",
+        "region": "detail",
+        "sha256": "71b926b190518f60f8a8fb735fbab85f8edeffffff4018fcd8741e8359a80d95",
+        "source_role": "detail",
+        "source_url": "https://img.alicdn.com/104-2.png"
+      },
+      {
+        "asset_id": "104@4",
+        "occurrence_id": "104#4",
+        "order": 4,
+        "order_evidence": "capture_input",
+        "product_id": "104",
+        "region": "sku",
+        "sha256": "70d1ab2e599b4aae324212ae4ecfd4293e9afacc55204b5b4377fb03871d9f27",
+        "source_role": "sku",
+        "source_url": "https://img.alicdn.com/104-3.png"
+      },
+      {
+        "asset_id": "104@5",
+        "occurrence_id": "104#5",
+        "order": 5,
+        "order_evidence": "capture_input",
+        "product_id": "104",
+        "region": "notice",
+        "sha256": "2208a2fa475aea1c81d136374212715dd9e3704484f03c1c1535e2fc46b2efa0",
+        "source_role": "notice",
+        "source_url": "https://img.alicdn.com/104-4.png"
+      },
+      {
+        "asset_id": "105@1",
+        "occurrence_id": "105#1",
+        "order": 1,
+        "order_evidence": "capture_input",
+        "product_id": "105",
+        "region": "main",
+        "sha256": "b204d1dcecc4e8bec448ca58613a9d14f853461b83a4c2dd843537a6758f764d",
+        "source_role": "main",
+        "source_url": "https://img.alicdn.com/105-0.png"
+      },
+      {
+        "asset_id": "105@2",
+        "occurrence_id": "105#2",
+        "order": 2,
+        "order_evidence": "capture_input",
+        "product_id": "105",
+        "region": "main",
+        "sha256": "868f3ffc55ed91c661ea96f32edabaacfd2e780fa7351f4bb349a530645a6070",
+        "source_role": "gallery",
+        "source_url": "https://img.alicdn.com/105-1.png"
+      },
+      {
+        "asset_id": "105@3",
+        "occurrence_id": "105#3",
+        "order": 3,
+        "order_evidence": "capture_input",
+        "product_id": "105",
+        "region": "detail",
+        "sha256": "0c5141d8a7f0fe9b2eeac8e5ccc9e21d70631fddf8f4a2704836316f01c20f51",
+        "source_role": "detail",
+        "source_url": "https://img.alicdn.com/105-2.png"
+      },
+      {
+        "asset_id": "105@4",
+        "occurrence_id": "105#4",
+        "order": 4,
+        "order_evidence": "capture_input",
+        "product_id": "105",
+        "region": "sku",
+        "sha256": "d23aa318bc7d3b565ed0f328756fc507d104e390223d1df58aaf0129f07b3e6d",
+        "source_role": "sku",
+        "source_url": "https://img.alicdn.com/105-3.png"
+      },
+      {
+        "asset_id": "105@5",
+        "occurrence_id": "105#5",
+        "order": 5,
+        "order_evidence": "capture_input",
+        "product_id": "105",
+        "region": "notice",
+        "sha256": "b4e7384328634e384e5d06ae79deee4f3310c0a29a1cb3c116c9bbe89b29f8ca",
+        "source_role": "notice",
+        "source_url": "https://img.alicdn.com/105-4.png"
+      }
+    ],
+    "products": [
+      {
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "category_basis": "product_category",
+        "id": "seed",
+        "is_mock": false,
+        "seed": true,
+        "snapshot_sha256": "$SNAPSHOT-seed",
+        "source_url": "https://detail.tmall.com/item.htm?id=100"
+      },
+      {
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "category_basis": "product_category",
+        "id": "101",
+        "is_mock": false,
+        "seed": false,
+        "snapshot_sha256": "$SNAPSHOT-101",
+        "source_url": "https://detail.tmall.com/item.htm?id=101"
+      },
+      {
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "category_basis": "product_category",
+        "id": "102",
+        "is_mock": false,
+        "seed": false,
+        "snapshot_sha256": "$SNAPSHOT-102",
+        "source_url": "https://detail.tmall.com/item.htm?id=102"
+      },
+      {
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "category_basis": "product_category",
+        "id": "103",
+        "is_mock": false,
+        "seed": false,
+        "snapshot_sha256": "$SNAPSHOT-103",
+        "source_url": "https://detail.tmall.com/item.htm?id=103"
+      },
+      {
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "category_basis": "product_category",
+        "id": "104",
+        "is_mock": false,
+        "seed": false,
+        "snapshot_sha256": "$SNAPSHOT-104",
+        "source_url": "https://detail.tmall.com/item.htm?id=104"
+      },
+      {
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "category_basis": "product_category",
+        "id": "105",
+        "is_mock": false,
+        "seed": false,
+        "snapshot_sha256": "$SNAPSHOT-105",
+        "source_url": "https://detail.tmall.com/item.htm?id=105"
+      }
+    ]
+  },
+  "reference_set": {
+    "canonical_ids": [
+      "100",
+      "101",
+      "102",
+      "103",
+      "104",
+      "105"
+    ],
+    "collection_dataset_version": 1,
+    "discovery_manifest": "$ROOT/assets/.discovery/dace005979b31ee31e48ec0c.json",
+    "distinct_primary_hashes": 6,
+    "image_generation_calls": 0,
+    "media_scope": "full",
+    "model_calls": 0,
+    "product_archives": [
+      {
+        "manifest": "$ROOT/assets/100.source.json",
+        "product_id": "100",
+        "sha256": "$SOURCE-seed",
+        "skc_count": 0,
+        "skc_with_images": 0,
+        "sku_count": 1,
+        "sku_with_images": 1
+      },
+      {
+        "manifest": "$ROOT/assets/101.source.json",
+        "product_id": "101",
+        "sha256": "$SOURCE-101",
+        "skc_count": 0,
+        "skc_with_images": 0,
+        "sku_count": 1,
+        "sku_with_images": 1
+      },
+      {
+        "manifest": "$ROOT/assets/102.source.json",
+        "product_id": "102",
+        "sha256": "$SOURCE-102",
+        "skc_count": 0,
+        "skc_with_images": 0,
+        "sku_count": 1,
+        "sku_with_images": 1
+      },
+      {
+        "manifest": "$ROOT/assets/103.source.json",
+        "product_id": "103",
+        "sha256": "$SOURCE-103",
+        "skc_count": 0,
+        "skc_with_images": 0,
+        "sku_count": 1,
+        "sku_with_images": 1
+      },
+      {
+        "manifest": "$ROOT/assets/104.source.json",
+        "product_id": "104",
+        "sha256": "$SOURCE-104",
+        "skc_count": 0,
+        "skc_with_images": 0,
+        "sku_count": 1,
+        "sku_with_images": 1
+      },
+      {
+        "manifest": "$ROOT/assets/105.source.json",
+        "product_id": "105",
+        "sha256": "$SOURCE-105",
+        "skc_count": 0,
+        "skc_with_images": 0,
+        "sku_count": 1,
+        "sku_with_images": 1
+      }
+    ],
+    "products": [
+      {
+        "asset": "$ROOT/assets/100.png",
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "id": "seed",
+        "is_mock": false,
+        "series": "unspecified",
+        "sha256": "c8c1a531523cc82eb3a2780dbb578846c7c8426d60fbc3933cb51fce15205cd0",
+        "source_url": "https://detail.tmall.com/item.htm?id=100"
+      },
+      {
+        "asset": "$ROOT/assets/101.png",
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "id": "101",
+        "is_mock": false,
+        "series": "unspecified",
+        "sha256": "2a886cd9b37450731561af923c7e7ad0d7a5545cbb111659673e33198424793c",
+        "source_url": "https://detail.tmall.com/item.htm?id=101"
+      },
+      {
+        "asset": "$ROOT/assets/102.png",
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "id": "102",
+        "is_mock": false,
+        "series": "unspecified",
+        "sha256": "501896a7cbd2e23f8ceb2c089e33c939b90224334e80dd1bc8c5c03c300ac643",
+        "source_url": "https://detail.tmall.com/item.htm?id=102"
+      },
+      {
+        "asset": "$ROOT/assets/103.png",
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "id": "103",
+        "is_mock": false,
+        "series": "unspecified",
+        "sha256": "9c3a8286d4db455f85fce48a271b7aa5616b195101c709f11ab9576313a58b42",
+        "source_url": "https://detail.tmall.com/item.htm?id=103"
+      },
+      {
+        "asset": "$ROOT/assets/104.png",
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "id": "104",
+        "is_mock": false,
+        "series": "unspecified",
+        "sha256": "689bfbfb116648e875d84daa4f09b50501e7f03988737aeb10be5da0052254a1",
+        "source_url": "https://detail.tmall.com/item.htm?id=104"
+      },
+      {
+        "asset": "$ROOT/assets/105.png",
+        "brand": "SNOW FLYING/雪中飞",
+        "category": "羽绒服",
+        "id": "105",
+        "is_mock": false,
+        "series": "unspecified",
+        "sha256": "b204d1dcecc4e8bec448ca58613a9d14f853461b83a4c2dd843537a6758f764d",
+        "source_url": "https://detail.tmall.com/item.htm?id=105"
+      }
+    ],
+    "status": "collected"
+  },
+  "sources": [
+    {
+      "adapter_version": "playwright-tmall-v1",
+      "asset_sha256": "c8c1a531523cc82eb3a2780dbb578846c7c8426d60fbc3933cb51fce15205cd0",
+      "brand": "SNOW FLYING/雪中飞",
+      "cached_media": 0,
+      "category": "羽绒服",
+      "category_id": null,
+      "category_source": "product_title_and_filling",
+      "collection_dataset_version": 1,
+      "collection_status": "complete",
+      "description_candidates": [],
+      "detected_media": 5,
+      "duplicate_sources": [],
+      "excluded_by_scope": 0,
+      "gallery": [
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/100.original.png",
+          "original_sha256": "c8c1a531523cc82eb3a2780dbb578846c7c8426d60fbc3933cb51fce15205cd0",
+          "path": "$ROOT/assets/100.png",
+          "role": "main",
+          "sha256": "c8c1a531523cc82eb3a2780dbb578846c7c8426d60fbc3933cb51fce15205cd0",
+          "source_url": "https://img.alicdn.com/100-0.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/100-02.original.png",
+          "original_sha256": "db878e33ab510674a9dcdc00be132eb7a618b082d3458e9e62b96b9c1e4c076e",
+          "path": "$ROOT/assets/100-02.png",
+          "role": "gallery",
+          "sha256": "db878e33ab510674a9dcdc00be132eb7a618b082d3458e9e62b96b9c1e4c076e",
+          "source_url": "https://img.alicdn.com/100-1.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/100-03.original.png",
+          "original_sha256": "22ff0447b0ca7e6a0e5b846baa595164af7918efc5ed7dc251b48e875aa9fa55",
+          "path": "$ROOT/assets/100-03.png",
+          "role": "detail",
+          "sha256": "22ff0447b0ca7e6a0e5b846baa595164af7918efc5ed7dc251b48e875aa9fa55",
+          "source_url": "https://img.alicdn.com/100-2.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/100-04.original.png",
+          "original_sha256": "2f8c8a5090aa2f2d43c320b5a9b5e9e9c3052799e3747d9fc545cd2b3274750d",
+          "path": "$ROOT/assets/100-04.png",
+          "role": "sku",
+          "sha256": "2f8c8a5090aa2f2d43c320b5a9b5e9e9c3052799e3747d9fc545cd2b3274750d",
+          "source_url": "https://img.alicdn.com/100-3.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/100-05.original.png",
+          "original_sha256": "7cfdc9bd255aeaee2082b78229fc6228d21638e64ef874940ad64863f59b0172",
+          "path": "$ROOT/assets/100-05.png",
+          "role": "notice",
+          "sha256": "7cfdc9bd255aeaee2082b78229fc6228d21638e64ef874940ad64863f59b0172",
+          "source_url": "https://img.alicdn.com/100-4.png",
+          "width": 100
+        }
+      ],
+      "identity_source": "jsonld",
+      "media_occurrences": [
+        {
+          "order_evidence": "capture_input",
+          "role": "main",
+          "source_order": 1,
+          "source_url": "https://img.alicdn.com/100-0.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "gallery",
+          "source_order": 2,
+          "source_url": "https://img.alicdn.com/100-1.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "detail",
+          "source_order": 3,
+          "source_url": "https://img.alicdn.com/100-2.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "sku",
+          "source_order": 4,
+          "source_url": "https://img.alicdn.com/100-3.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "notice",
+          "source_order": 5,
+          "source_url": "https://img.alicdn.com/100-4.png"
+        }
+      ],
+      "media_scope": "full",
+      "missing_media": [],
+      "missing_modules": [],
+      "occurrence_version": 1,
+      "original_sha256": "c8c1a531523cc82eb3a2780dbb578846c7c8426d60fbc3933cb51fce15205cd0",
+      "page_sha256": "6a4d85a05226195dbb53074f071225f9012168f54ff494e5a506a80b1532f14d",
+      "pause_reason": null,
+      "product_id": "100",
+      "properties": {
+        "填充物": "鹅绒",
+        "货号": "ARTICLE-100"
+      },
+      "shop": "雪中飞官方旗舰店",
+      "shop_url": "https://shop61401266.taobao.com/category.htm",
+      "source": "browser",
+      "source_url": "https://detail.tmall.com/item.htm?id=100",
+      "title": "Fixture 羽绒服 100",
+      "transfer_stats": {},
+      "truncated_media": 0,
+      "unrequested_modules": [],
+      "unresolved_detail_evidence": [],
+      "unresolved_detail_images": 0,
+      "variant_id": null,
+      "variants": {
+        "selected_sku_id": "1",
+        "skcs": [],
+        "skus": [
+          {
+            "image_urls": [
+              "https://img.alicdn.com/100-3.png"
+            ],
+            "images": [
+              {
+                "path": "$ROOT/assets/100-04.png",
+                "sha256": "2f8c8a5090aa2f2d43c320b5a9b5e9e9c3052799e3747d9fc545cd2b3274750d",
+                "source_url": "https://img.alicdn.com/100-3.png"
+              }
+            ],
+            "missing_image": false,
+            "sku_id": "1",
+            "unarchived_image_urls": []
+          }
+        ],
+        "source_observed": true,
+        "source_truncated": false
+      }
+    },
+    {
+      "adapter_version": "playwright-tmall-v1",
+      "asset_sha256": "2a886cd9b37450731561af923c7e7ad0d7a5545cbb111659673e33198424793c",
+      "brand": "SNOW FLYING/雪中飞",
+      "cached_media": 0,
+      "category": "羽绒服",
+      "category_id": null,
+      "category_source": "product_title_and_filling",
+      "collection_dataset_version": 1,
+      "collection_status": "complete",
+      "description_candidates": [],
+      "detected_media": 5,
+      "duplicate_sources": [],
+      "excluded_by_scope": 0,
+      "gallery": [
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/101.original.png",
+          "original_sha256": "2a886cd9b37450731561af923c7e7ad0d7a5545cbb111659673e33198424793c",
+          "path": "$ROOT/assets/101.png",
+          "role": "main",
+          "sha256": "2a886cd9b37450731561af923c7e7ad0d7a5545cbb111659673e33198424793c",
+          "source_url": "https://img.alicdn.com/101-0.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/101-02.original.png",
+          "original_sha256": "7c15588b2ad9ff480e87d77ccd32fbe6269a6346a9812b7bff7c0e4e297070ec",
+          "path": "$ROOT/assets/101-02.png",
+          "role": "gallery",
+          "sha256": "7c15588b2ad9ff480e87d77ccd32fbe6269a6346a9812b7bff7c0e4e297070ec",
+          "source_url": "https://img.alicdn.com/101-1.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/101-03.original.png",
+          "original_sha256": "fbe101bfbd67afeaa991d7783f7238d8b05e6ab7b8e55e220b4f195547b3d11d",
+          "path": "$ROOT/assets/101-03.png",
+          "role": "detail",
+          "sha256": "fbe101bfbd67afeaa991d7783f7238d8b05e6ab7b8e55e220b4f195547b3d11d",
+          "source_url": "https://img.alicdn.com/101-2.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/101-04.original.png",
+          "original_sha256": "04f5da7805454cf65d06a1d94c96e336d4a8b544d2f16f3078bbcef576e399d0",
+          "path": "$ROOT/assets/101-04.png",
+          "role": "sku",
+          "sha256": "04f5da7805454cf65d06a1d94c96e336d4a8b544d2f16f3078bbcef576e399d0",
+          "source_url": "https://img.alicdn.com/101-3.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/101-05.original.png",
+          "original_sha256": "31118c2f749d7190f257274f1974711f33fe3b268c7dec2504e35ed2298667c4",
+          "path": "$ROOT/assets/101-05.png",
+          "role": "notice",
+          "sha256": "31118c2f749d7190f257274f1974711f33fe3b268c7dec2504e35ed2298667c4",
+          "source_url": "https://img.alicdn.com/101-4.png",
+          "width": 100
+        }
+      ],
+      "identity_source": "jsonld",
+      "media_occurrences": [
+        {
+          "order_evidence": "capture_input",
+          "role": "main",
+          "source_order": 1,
+          "source_url": "https://img.alicdn.com/101-0.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "gallery",
+          "source_order": 2,
+          "source_url": "https://img.alicdn.com/101-1.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "detail",
+          "source_order": 3,
+          "source_url": "https://img.alicdn.com/101-2.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "sku",
+          "source_order": 4,
+          "source_url": "https://img.alicdn.com/101-3.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "notice",
+          "source_order": 5,
+          "source_url": "https://img.alicdn.com/101-4.png"
+        }
+      ],
+      "media_scope": "full",
+      "missing_media": [],
+      "missing_modules": [],
+      "occurrence_version": 1,
+      "original_sha256": "2a886cd9b37450731561af923c7e7ad0d7a5545cbb111659673e33198424793c",
+      "page_sha256": "d93a7a12d5d29bed5ab2a8fa6361d04bca8229d0f13b1a9da0e39c74a064fd47",
+      "pause_reason": null,
+      "product_id": "101",
+      "properties": {
+        "填充物": "鹅绒",
+        "货号": "ARTICLE-101"
+      },
+      "shop": "雪中飞官方旗舰店",
+      "shop_url": "https://shop61401266.taobao.com/category.htm",
+      "source": "browser",
+      "source_url": "https://detail.tmall.com/item.htm?id=101",
+      "title": "Fixture 羽绒服 101",
+      "transfer_stats": {},
+      "truncated_media": 0,
+      "unrequested_modules": [],
+      "unresolved_detail_evidence": [],
+      "unresolved_detail_images": 0,
+      "variant_id": null,
+      "variants": {
+        "selected_sku_id": "1",
+        "skcs": [],
+        "skus": [
+          {
+            "image_urls": [
+              "https://img.alicdn.com/101-3.png"
+            ],
+            "images": [
+              {
+                "path": "$ROOT/assets/101-04.png",
+                "sha256": "04f5da7805454cf65d06a1d94c96e336d4a8b544d2f16f3078bbcef576e399d0",
+                "source_url": "https://img.alicdn.com/101-3.png"
+              }
+            ],
+            "missing_image": false,
+            "sku_id": "1",
+            "unarchived_image_urls": []
+          }
+        ],
+        "source_observed": true,
+        "source_truncated": false
+      }
+    },
+    {
+      "adapter_version": "playwright-tmall-v1",
+      "asset_sha256": "501896a7cbd2e23f8ceb2c089e33c939b90224334e80dd1bc8c5c03c300ac643",
+      "brand": "SNOW FLYING/雪中飞",
+      "cached_media": 0,
+      "category": "羽绒服",
+      "category_id": null,
+      "category_source": "product_title_and_filling",
+      "collection_dataset_version": 1,
+      "collection_status": "complete",
+      "description_candidates": [],
+      "detected_media": 5,
+      "duplicate_sources": [],
+      "excluded_by_scope": 0,
+      "gallery": [
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/102.original.png",
+          "original_sha256": "501896a7cbd2e23f8ceb2c089e33c939b90224334e80dd1bc8c5c03c300ac643",
+          "path": "$ROOT/assets/102.png",
+          "role": "main",
+          "sha256": "501896a7cbd2e23f8ceb2c089e33c939b90224334e80dd1bc8c5c03c300ac643",
+          "source_url": "https://img.alicdn.com/102-0.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/102-02.original.png",
+          "original_sha256": "840ba43e7168d0a81d44eb048364915da7adacf4bb4bc01b01695c415139dcfa",
+          "path": "$ROOT/assets/102-02.png",
+          "role": "gallery",
+          "sha256": "840ba43e7168d0a81d44eb048364915da7adacf4bb4bc01b01695c415139dcfa",
+          "source_url": "https://img.alicdn.com/102-1.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/102-03.original.png",
+          "original_sha256": "d628d8095e177f18f5660d4e3d28f5855bcb00db0ee31f634512a20705d0f7c7",
+          "path": "$ROOT/assets/102-03.png",
+          "role": "detail",
+          "sha256": "d628d8095e177f18f5660d4e3d28f5855bcb00db0ee31f634512a20705d0f7c7",
+          "source_url": "https://img.alicdn.com/102-2.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/102-04.original.png",
+          "original_sha256": "53d6237d82ed0054e1b09d9ee8d75ca9d255ffd2f2ea1a283b40a456f86c10ea",
+          "path": "$ROOT/assets/102-04.png",
+          "role": "sku",
+          "sha256": "53d6237d82ed0054e1b09d9ee8d75ca9d255ffd2f2ea1a283b40a456f86c10ea",
+          "source_url": "https://img.alicdn.com/102-3.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/102-05.original.png",
+          "original_sha256": "4046437fc747600ef7e875c31cbe0aa13382443031e797e3f13aab4b3fc5ed43",
+          "path": "$ROOT/assets/102-05.png",
+          "role": "notice",
+          "sha256": "4046437fc747600ef7e875c31cbe0aa13382443031e797e3f13aab4b3fc5ed43",
+          "source_url": "https://img.alicdn.com/102-4.png",
+          "width": 100
+        }
+      ],
+      "identity_source": "jsonld",
+      "media_occurrences": [
+        {
+          "order_evidence": "capture_input",
+          "role": "main",
+          "source_order": 1,
+          "source_url": "https://img.alicdn.com/102-0.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "gallery",
+          "source_order": 2,
+          "source_url": "https://img.alicdn.com/102-1.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "detail",
+          "source_order": 3,
+          "source_url": "https://img.alicdn.com/102-2.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "sku",
+          "source_order": 4,
+          "source_url": "https://img.alicdn.com/102-3.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "notice",
+          "source_order": 5,
+          "source_url": "https://img.alicdn.com/102-4.png"
+        }
+      ],
+      "media_scope": "full",
+      "missing_media": [],
+      "missing_modules": [],
+      "occurrence_version": 1,
+      "original_sha256": "501896a7cbd2e23f8ceb2c089e33c939b90224334e80dd1bc8c5c03c300ac643",
+      "page_sha256": "ab0e2c98aa5a1cc78d3f59f8dc2ee7fb041606b0228eda56dd14a7eca2167742",
+      "pause_reason": null,
+      "product_id": "102",
+      "properties": {
+        "填充物": "鹅绒",
+        "货号": "ARTICLE-102"
+      },
+      "shop": "雪中飞官方旗舰店",
+      "shop_url": "https://shop61401266.taobao.com/category.htm",
+      "source": "browser",
+      "source_url": "https://detail.tmall.com/item.htm?id=102",
+      "title": "Fixture 羽绒服 102",
+      "transfer_stats": {},
+      "truncated_media": 0,
+      "unrequested_modules": [],
+      "unresolved_detail_evidence": [],
+      "unresolved_detail_images": 0,
+      "variant_id": null,
+      "variants": {
+        "selected_sku_id": "1",
+        "skcs": [],
+        "skus": [
+          {
+            "image_urls": [
+              "https://img.alicdn.com/102-3.png"
+            ],
+            "images": [
+              {
+                "path": "$ROOT/assets/102-04.png",
+                "sha256": "53d6237d82ed0054e1b09d9ee8d75ca9d255ffd2f2ea1a283b40a456f86c10ea",
+                "source_url": "https://img.alicdn.com/102-3.png"
+              }
+            ],
+            "missing_image": false,
+            "sku_id": "1",
+            "unarchived_image_urls": []
+          }
+        ],
+        "source_observed": true,
+        "source_truncated": false
+      }
+    },
+    {
+      "adapter_version": "playwright-tmall-v1",
+      "asset_sha256": "9c3a8286d4db455f85fce48a271b7aa5616b195101c709f11ab9576313a58b42",
+      "brand": "SNOW FLYING/雪中飞",
+      "cached_media": 0,
+      "category": "羽绒服",
+      "category_id": null,
+      "category_source": "product_title_and_filling",
+      "collection_dataset_version": 1,
+      "collection_status": "complete",
+      "description_candidates": [],
+      "detected_media": 5,
+      "duplicate_sources": [],
+      "excluded_by_scope": 0,
+      "gallery": [
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/103.original.png",
+          "original_sha256": "9c3a8286d4db455f85fce48a271b7aa5616b195101c709f11ab9576313a58b42",
+          "path": "$ROOT/assets/103.png",
+          "role": "main",
+          "sha256": "9c3a8286d4db455f85fce48a271b7aa5616b195101c709f11ab9576313a58b42",
+          "source_url": "https://img.alicdn.com/103-0.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/103-02.original.png",
+          "original_sha256": "ed09350986bf2f1e82679207a180d483bd0aa458ba2f9b43e1319743edda43f3",
+          "path": "$ROOT/assets/103-02.png",
+          "role": "gallery",
+          "sha256": "ed09350986bf2f1e82679207a180d483bd0aa458ba2f9b43e1319743edda43f3",
+          "source_url": "https://img.alicdn.com/103-1.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/103-03.original.png",
+          "original_sha256": "084ba7eafa77629622518beadb8f941c30df58cadbfeb10016b7ad31020b8213",
+          "path": "$ROOT/assets/103-03.png",
+          "role": "detail",
+          "sha256": "084ba7eafa77629622518beadb8f941c30df58cadbfeb10016b7ad31020b8213",
+          "source_url": "https://img.alicdn.com/103-2.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/103-04.original.png",
+          "original_sha256": "88339e88f63402f53429603bb469cb1e44492c04310a0d87f4596a8343a250e1",
+          "path": "$ROOT/assets/103-04.png",
+          "role": "sku",
+          "sha256": "88339e88f63402f53429603bb469cb1e44492c04310a0d87f4596a8343a250e1",
+          "source_url": "https://img.alicdn.com/103-3.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/103-05.original.png",
+          "original_sha256": "1ff2037374bf0d8319ff70f1f25345d048af6831680475f1061c60334a73a9a9",
+          "path": "$ROOT/assets/103-05.png",
+          "role": "notice",
+          "sha256": "1ff2037374bf0d8319ff70f1f25345d048af6831680475f1061c60334a73a9a9",
+          "source_url": "https://img.alicdn.com/103-4.png",
+          "width": 100
+        }
+      ],
+      "identity_source": "jsonld",
+      "media_occurrences": [
+        {
+          "order_evidence": "capture_input",
+          "role": "main",
+          "source_order": 1,
+          "source_url": "https://img.alicdn.com/103-0.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "gallery",
+          "source_order": 2,
+          "source_url": "https://img.alicdn.com/103-1.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "detail",
+          "source_order": 3,
+          "source_url": "https://img.alicdn.com/103-2.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "sku",
+          "source_order": 4,
+          "source_url": "https://img.alicdn.com/103-3.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "notice",
+          "source_order": 5,
+          "source_url": "https://img.alicdn.com/103-4.png"
+        }
+      ],
+      "media_scope": "full",
+      "missing_media": [],
+      "missing_modules": [],
+      "occurrence_version": 1,
+      "original_sha256": "9c3a8286d4db455f85fce48a271b7aa5616b195101c709f11ab9576313a58b42",
+      "page_sha256": "9b4e27531e963677aee3f5de85acf55949a0dd7b86c04850915e1a1ec93cb7c4",
+      "pause_reason": null,
+      "product_id": "103",
+      "properties": {
+        "填充物": "鹅绒",
+        "货号": "ARTICLE-103"
+      },
+      "shop": "雪中飞官方旗舰店",
+      "shop_url": "https://shop61401266.taobao.com/category.htm",
+      "source": "browser",
+      "source_url": "https://detail.tmall.com/item.htm?id=103",
+      "title": "Fixture 羽绒服 103",
+      "transfer_stats": {},
+      "truncated_media": 0,
+      "unrequested_modules": [],
+      "unresolved_detail_evidence": [],
+      "unresolved_detail_images": 0,
+      "variant_id": null,
+      "variants": {
+        "selected_sku_id": "1",
+        "skcs": [],
+        "skus": [
+          {
+            "image_urls": [
+              "https://img.alicdn.com/103-3.png"
+            ],
+            "images": [
+              {
+                "path": "$ROOT/assets/103-04.png",
+                "sha256": "88339e88f63402f53429603bb469cb1e44492c04310a0d87f4596a8343a250e1",
+                "source_url": "https://img.alicdn.com/103-3.png"
+              }
+            ],
+            "missing_image": false,
+            "sku_id": "1",
+            "unarchived_image_urls": []
+          }
+        ],
+        "source_observed": true,
+        "source_truncated": false
+      }
+    },
+    {
+      "adapter_version": "playwright-tmall-v1",
+      "asset_sha256": "689bfbfb116648e875d84daa4f09b50501e7f03988737aeb10be5da0052254a1",
+      "brand": "SNOW FLYING/雪中飞",
+      "cached_media": 0,
+      "category": "羽绒服",
+      "category_id": null,
+      "category_source": "product_title_and_filling",
+      "collection_dataset_version": 1,
+      "collection_status": "complete",
+      "description_candidates": [],
+      "detected_media": 5,
+      "duplicate_sources": [],
+      "excluded_by_scope": 0,
+      "gallery": [
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/104.original.png",
+          "original_sha256": "689bfbfb116648e875d84daa4f09b50501e7f03988737aeb10be5da0052254a1",
+          "path": "$ROOT/assets/104.png",
+          "role": "main",
+          "sha256": "689bfbfb116648e875d84daa4f09b50501e7f03988737aeb10be5da0052254a1",
+          "source_url": "https://img.alicdn.com/104-0.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/104-02.original.png",
+          "original_sha256": "b521672abd32efbd1e430a96d7d44210d5e78846c5910a57084b9c539abb71fe",
+          "path": "$ROOT/assets/104-02.png",
+          "role": "gallery",
+          "sha256": "b521672abd32efbd1e430a96d7d44210d5e78846c5910a57084b9c539abb71fe",
+          "source_url": "https://img.alicdn.com/104-1.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/104-03.original.png",
+          "original_sha256": "71b926b190518f60f8a8fb735fbab85f8edeffffff4018fcd8741e8359a80d95",
+          "path": "$ROOT/assets/104-03.png",
+          "role": "detail",
+          "sha256": "71b926b190518f60f8a8fb735fbab85f8edeffffff4018fcd8741e8359a80d95",
+          "source_url": "https://img.alicdn.com/104-2.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/104-04.original.png",
+          "original_sha256": "70d1ab2e599b4aae324212ae4ecfd4293e9afacc55204b5b4377fb03871d9f27",
+          "path": "$ROOT/assets/104-04.png",
+          "role": "sku",
+          "sha256": "70d1ab2e599b4aae324212ae4ecfd4293e9afacc55204b5b4377fb03871d9f27",
+          "source_url": "https://img.alicdn.com/104-3.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/104-05.original.png",
+          "original_sha256": "2208a2fa475aea1c81d136374212715dd9e3704484f03c1c1535e2fc46b2efa0",
+          "path": "$ROOT/assets/104-05.png",
+          "role": "notice",
+          "sha256": "2208a2fa475aea1c81d136374212715dd9e3704484f03c1c1535e2fc46b2efa0",
+          "source_url": "https://img.alicdn.com/104-4.png",
+          "width": 100
+        }
+      ],
+      "identity_source": "jsonld",
+      "media_occurrences": [
+        {
+          "order_evidence": "capture_input",
+          "role": "main",
+          "source_order": 1,
+          "source_url": "https://img.alicdn.com/104-0.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "gallery",
+          "source_order": 2,
+          "source_url": "https://img.alicdn.com/104-1.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "detail",
+          "source_order": 3,
+          "source_url": "https://img.alicdn.com/104-2.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "sku",
+          "source_order": 4,
+          "source_url": "https://img.alicdn.com/104-3.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "notice",
+          "source_order": 5,
+          "source_url": "https://img.alicdn.com/104-4.png"
+        }
+      ],
+      "media_scope": "full",
+      "missing_media": [],
+      "missing_modules": [],
+      "occurrence_version": 1,
+      "original_sha256": "689bfbfb116648e875d84daa4f09b50501e7f03988737aeb10be5da0052254a1",
+      "page_sha256": "ebd1dd0677cffaee19bc7adafd256085bac91fc1f13f0f2f3b51e29e7f49cb4f",
+      "pause_reason": null,
+      "product_id": "104",
+      "properties": {
+        "填充物": "鹅绒",
+        "货号": "ARTICLE-104"
+      },
+      "shop": "雪中飞官方旗舰店",
+      "shop_url": "https://shop61401266.taobao.com/category.htm",
+      "source": "browser",
+      "source_url": "https://detail.tmall.com/item.htm?id=104",
+      "title": "Fixture 羽绒服 104",
+      "transfer_stats": {},
+      "truncated_media": 0,
+      "unrequested_modules": [],
+      "unresolved_detail_evidence": [],
+      "unresolved_detail_images": 0,
+      "variant_id": null,
+      "variants": {
+        "selected_sku_id": "1",
+        "skcs": [],
+        "skus": [
+          {
+            "image_urls": [
+              "https://img.alicdn.com/104-3.png"
+            ],
+            "images": [
+              {
+                "path": "$ROOT/assets/104-04.png",
+                "sha256": "70d1ab2e599b4aae324212ae4ecfd4293e9afacc55204b5b4377fb03871d9f27",
+                "source_url": "https://img.alicdn.com/104-3.png"
+              }
+            ],
+            "missing_image": false,
+            "sku_id": "1",
+            "unarchived_image_urls": []
+          }
+        ],
+        "source_observed": true,
+        "source_truncated": false
+      }
+    },
+    {
+      "adapter_version": "playwright-tmall-v1",
+      "asset_sha256": "b204d1dcecc4e8bec448ca58613a9d14f853461b83a4c2dd843537a6758f764d",
+      "brand": "SNOW FLYING/雪中飞",
+      "cached_media": 0,
+      "category": "羽绒服",
+      "category_id": null,
+      "category_source": "product_title_and_filling",
+      "collection_dataset_version": 1,
+      "collection_status": "complete",
+      "description_candidates": [],
+      "detected_media": 5,
+      "duplicate_sources": [],
+      "excluded_by_scope": 0,
+      "gallery": [
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/105.original.png",
+          "original_sha256": "b204d1dcecc4e8bec448ca58613a9d14f853461b83a4c2dd843537a6758f764d",
+          "path": "$ROOT/assets/105.png",
+          "role": "main",
+          "sha256": "b204d1dcecc4e8bec448ca58613a9d14f853461b83a4c2dd843537a6758f764d",
+          "source_url": "https://img.alicdn.com/105-0.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/105-02.original.png",
+          "original_sha256": "868f3ffc55ed91c661ea96f32edabaacfd2e780fa7351f4bb349a530645a6070",
+          "path": "$ROOT/assets/105-02.png",
+          "role": "gallery",
+          "sha256": "868f3ffc55ed91c661ea96f32edabaacfd2e780fa7351f4bb349a530645a6070",
+          "source_url": "https://img.alicdn.com/105-1.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/105-03.original.png",
+          "original_sha256": "0c5141d8a7f0fe9b2eeac8e5ccc9e21d70631fddf8f4a2704836316f01c20f51",
+          "path": "$ROOT/assets/105-03.png",
+          "role": "detail",
+          "sha256": "0c5141d8a7f0fe9b2eeac8e5ccc9e21d70631fddf8f4a2704836316f01c20f51",
+          "source_url": "https://img.alicdn.com/105-2.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/105-04.original.png",
+          "original_sha256": "d23aa318bc7d3b565ed0f328756fc507d104e390223d1df58aaf0129f07b3e6d",
+          "path": "$ROOT/assets/105-04.png",
+          "role": "sku",
+          "sha256": "d23aa318bc7d3b565ed0f328756fc507d104e390223d1df58aaf0129f07b3e6d",
+          "source_url": "https://img.alicdn.com/105-3.png",
+          "width": 100
+        },
+        {
+          "height": 120,
+          "original_path": "$ROOT/assets/105-05.original.png",
+          "original_sha256": "b4e7384328634e384e5d06ae79deee4f3310c0a29a1cb3c116c9bbe89b29f8ca",
+          "path": "$ROOT/assets/105-05.png",
+          "role": "notice",
+          "sha256": "b4e7384328634e384e5d06ae79deee4f3310c0a29a1cb3c116c9bbe89b29f8ca",
+          "source_url": "https://img.alicdn.com/105-4.png",
+          "width": 100
+        }
+      ],
+      "identity_source": "jsonld",
+      "media_occurrences": [
+        {
+          "order_evidence": "capture_input",
+          "role": "main",
+          "source_order": 1,
+          "source_url": "https://img.alicdn.com/105-0.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "gallery",
+          "source_order": 2,
+          "source_url": "https://img.alicdn.com/105-1.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "detail",
+          "source_order": 3,
+          "source_url": "https://img.alicdn.com/105-2.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "sku",
+          "source_order": 4,
+          "source_url": "https://img.alicdn.com/105-3.png"
+        },
+        {
+          "order_evidence": "capture_input",
+          "role": "notice",
+          "source_order": 5,
+          "source_url": "https://img.alicdn.com/105-4.png"
+        }
+      ],
+      "media_scope": "full",
+      "missing_media": [],
+      "missing_modules": [],
+      "occurrence_version": 1,
+      "original_sha256": "b204d1dcecc4e8bec448ca58613a9d14f853461b83a4c2dd843537a6758f764d",
+      "page_sha256": "59736b2a3dc36c2237f86ff156b6d9ee7a7191acdbe36b18a01a566d79918699",
+      "pause_reason": null,
+      "product_id": "105",
+      "properties": {
+        "填充物": "鹅绒",
+        "货号": "ARTICLE-105"
+      },
+      "shop": "雪中飞官方旗舰店",
+      "shop_url": "https://shop61401266.taobao.com/category.htm",
+      "source": "browser",
+      "source_url": "https://detail.tmall.com/item.htm?id=105",
+      "title": "Fixture 羽绒服 105",
+      "transfer_stats": {},
+      "truncated_media": 0,
+      "unrequested_modules": [],
+      "unresolved_detail_evidence": [],
+      "unresolved_detail_images": 0,
+      "variant_id": null,
+      "variants": {
+        "selected_sku_id": "1",
+        "skcs": [],
+        "skus": [
+          {
+            "image_urls": [
+              "https://img.alicdn.com/105-3.png"
+            ],
+            "images": [
+              {
+                "path": "$ROOT/assets/105-04.png",
+                "sha256": "d23aa318bc7d3b565ed0f328756fc507d104e390223d1df58aaf0129f07b3e6d",
+                "source_url": "https://img.alicdn.com/105-3.png"
+              }
+            ],
+            "missing_image": false,
+            "sku_id": "1",
+            "unarchived_image_urls": []
+          }
+        ],
+        "source_observed": true,
+        "source_truncated": false
+      }
+    }
+  ]
+}

@@ -76,6 +76,8 @@ h1 {font-size:29px;letter-spacing:-.045em;line-height:1.15;font-weight:790}
 .section-title p {font:650 12px/1.4 var(--numbers);border-radius:5px;background:#eaf2ee;color:#395b50;padding:2px 6px}
 .queue-summary {display:flex;gap:19px;align-items:center;color:#4d625b;font-size:12px}
 .queue-summary span {white-space:nowrap}
+.queue-filter {display:inline-flex;align-items:center;gap:4px;white-space:nowrap;color:#4d625b;font-size:12px;cursor:pointer}
+.queue-filter input {width:auto;margin:0}
 .queue-summary b {color:var(--ink);font:700 14px/1 var(--numbers);margin-left:4px}
 .queue {width:100%;border-collapse:collapse;table-layout:fixed;text-align:left;font-size:13px}
 .queue col:nth-child(1) {width:34%}.queue col:nth-child(2) {width:20%}.queue col:nth-child(3) {width:30%}.queue col:nth-child(4) {width:16%}
@@ -623,3 +625,16 @@ dialog::backdrop {background:#102e29a6}
   .nav { flex-wrap:wrap; column-gap:12px; row-gap:0; }
   #collection-fields textarea { width:100%; }
 }
+
+.manual-pages, .page-records { margin: 1rem 0; min-width: 0; }
+.manual-pages details, .manual-pages table, .manual-pages .page-drop { margin: .75rem 0; }
+.manual-pages button, .manual-pages a { margin: .2rem .45rem .2rem 0; }
+.manual-pages .page-drop { padding: 1rem; border: 1px dashed currentColor; border-radius: .45rem; }
+.manual-pages table { width: 100%; border-collapse: collapse; }
+.manual-pages td, .manual-pages th { padding: .45rem; text-align: left; overflow-wrap: anywhere; }
+.manual-pages td img { width: 3rem; height: 3rem; object-fit: contain; vertical-align: middle; }
+.manual-pages details img { max-width: 100%; }
+.manual-pages pre, .page-records small { white-space: pre-wrap; overflow-wrap: anywhere; }
+.page-records > div { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 1rem; }
+.page-records small { display: block; }
+@media(max-width:760px) { .page-records > div { grid-template-columns: 1fr; } .manual-pages { overflow-x:auto; } }

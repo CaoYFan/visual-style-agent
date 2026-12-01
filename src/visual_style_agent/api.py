@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import re
 import json
 import os
 import secrets
@@ -46,6 +47,16 @@ class APIServer(ThreadingHTTPServer):
         self.production_thread=None
         super().__init__((host,port),Handler)
         self.link_threads=start_link_workers(self.root,self.stop_workers,validator)
+        # Saved pages have their own durable queue. A slow CDN transfer must not occupy a collection worker.
+        def parse_pages():
+            from .page_imports import process_one
+            service=Service(self.root)
+            try:
+                while not self.stop_workers.is_set():
+                    if not process_one(service):self.stop_workers.wait(.3)
+            finally:service.close()
+        self.import_thread=threading.Thread(target=parse_pages,name='vsa-page-imports',daemon=True)
+        self.import_thread.start()
         if with_worker:
             def produce():
                 from .worker import Worker
@@ -62,6 +73,7 @@ class APIServer(ThreadingHTTPServer):
         self.stop_workers.set()
         super().server_close()
         for thread in self.link_threads:thread.join(timeout=.2)
+        self.import_thread.join(timeout=1)
         if self.production_thread:self.production_thread.join(timeout=1)
 
 
@@ -99,8 +111,9 @@ class Handler(BaseHTTPRequestHandler):
         pipeline_action = workbench and len(parts)==5 and parts[2]=="pipeline" and parts[4] in {"generate","continue","redo","reference","offline"}
         account_action=workbench and len(parts)==4 and parts[2]=="platform-accounts" and parts[3] in {"add","login","confirm"}
         repair_action=workbench and len(parts)==5 and parts[2]=='platform-repairs' and parts[4] in {'approve','reject','recollect'}
-        allowed = (repair_action or account_action or pipeline_action or skill_generation or effect_action or path=='/v1/workbench/collections' or workbench and len(parts)==5 and parts[2]=='items'
-            and parts[4] in {'verify','retry','recheck','tokens','effects','effect-cancel','effect-assets','final-review','start-distill','redistill','skill-review','skill-wait','model-switch'} or workbench and len(parts)==4 and parts[2]=='items' and self.command=='DELETE') if write else (workbench or len(parts)==5 and parts[:2]==['v1','runs'] and parts[3]=='artifacts')
+        page_import=workbench and parts[2:3]==["items"] and parts[4:5]==["page-imports"]
+        allowed = (page_import or repair_action or account_action or pipeline_action or skill_generation or effect_action or path=='/v1/workbench/collections' or workbench and len(parts)==5 and parts[2]=='items'
+            and parts[4] in {'verify','retry','recheck','probe','tokens','effects','effect-cancel','effect-assets','final-review','start-distill','redistill','skill-review','skill-wait','model-switch'} or workbench and len(parts)==4 and parts[2]=='items' and self.command=='DELETE') if write else (workbench or len(parts)==5 and parts[:2]==['v1','runs'] and parts[3]=='artifacts')
         if allowed and self._same_origin_browser():
             try:cookie=SimpleCookie(self.headers.get('Cookie','')).get('vsa_workbench')
             except CookieError:cookie=None
@@ -162,6 +175,43 @@ class Handler(BaseHTTPRequestHandler):
                 binary=path.read_bytes()
                 self._headers(200,'image/png' if len(parts)==6 else 'application/zip',len(binary))
                 self.wfile.write(binary)
+                return None
+            if len(parts)==5 and parts[2]=='items' and parts[4]=='import-state':
+                from .workbench_collection import row_for,item_state
+                row=row_for(service.store,parts[3])
+                if not row or row['status']=='removed':raise ServiceError(404,'找不到该采集任务')
+                return 200,item_state(service.store,row)
+            if len(parts)==7 and parts[2]=='items' and parts[4]=='page-preview':
+                from .page_imports import PRODUCT
+                product=service.store.get(parts[3],PRODUCT,parts[5],{}).get('product')
+                if not product or not re.fullmatch('[0-9a-f]{64}',parts[6]):raise ServiceError(404,'图片不存在')
+                file=Path(product['asset']).parent/('preview-'+parts[6])
+                root=service.store.root/'jobs'/parts[3]/'manual-pages'
+                if not file.resolve().is_relative_to(root.resolve()) or not file.is_file():raise ServiceError(404,'图片不存在')
+                from PIL import Image
+                from io import BytesIO
+                with Image.open(file) as im:
+                    im.thumbnail((160,160))
+                    out=BytesIO();im.convert('RGB').save(out,'PNG')
+                data=out.getvalue();self._headers(200,'image/png',len(data));self.wfile.write(data)
+                return None
+            if parts[2:3]==['items'] and (len(parts)==6 and parts[4]=='page-images' or len(parts)==5 and parts[4]=='pause-image'):
+                from .page_imports import inventory
+                from .workbench_collection import row_for
+                row=row_for(service.store,parts[3])
+                if not row or row['status']=='removed':raise ServiceError(404,'找不到该采集任务')
+                if parts[4]=='pause-image':
+                    root=service.store.root/'intake'/'platform-diagnostics'/row['id']
+                    paths=[json.loads((root/name).read_bytes()) for name in ('obstruction.json','risk.json') if (root/name).is_file()]
+                    path=next((Path(r['screenshot']) for r in paths if r.get('screenshot')),None)
+                else:
+                    root=service.store.root/'jobs'
+                    products,_=inventory(service.store,row)
+                    path=next((Path(r['product']['asset']) for r in products if r['id']==parts[5] and r.get('product')),None)
+                if not path or not path.resolve().is_relative_to(root.resolve()) or path.suffix!='.png' or not path.is_file():
+                    raise ServiceError(404,'图片未保存')
+                binary=path.read_bytes()
+                self._headers(200,'image/png',len(binary));self.wfile.write(binary)
                 return None
             if path=="/v1/workbench/platform-accounts":
                 from .platforms.accounts import accounts
@@ -301,7 +351,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             url=urlsplit(self.path);path=unquote(url.path)
             static={'/':'business.html','/operator':'index.html',
-                    '/ui/skill-directory.js':'skill-directory.js','/ui/business.js':'business.js','/ui/business.css':'business.css',
+                    '/ui/page-imports.js':'page-imports.js','/ui/skill-directory.js':'skill-directory.js','/ui/business.js':'business.js','/ui/business.css':'business.css',
                     '/skill-review':'skill-review.html','/ui/skill-review.js':'skill-review.js','/ui/skill-review.css':'skill-review.css','/ui/app.js':'app.js','/ui/style.css':'style.css'}
             if not write and path in static:
                 self._origin()

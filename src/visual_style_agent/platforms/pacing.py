@@ -86,6 +86,7 @@ class AccountPacing:
     def finish_navigation_batch(self):
         if not self.batch_boundary:return
         due=self.batch_rest_due()
+        if hasattr(self,'log_operation'):self.log_operation('internal','batch_rest_start',at=time.time(),until=due)
         self.batch_boundary=False
         if self.metrics:
             self.metrics.data['navigations'][-1]['batch_rest_until']=due
@@ -97,14 +98,14 @@ class AccountPacing:
             time.sleep(min(remaining, 1))
         self.check_owner()
 
-    def charge(self,action):
+    def charge(self,action,*,commit=True):
         if self.metrics and action != 'navigate':
             self.check_owner()
             return
         path=self.account_directory/"activity.json";now=time.time()
         state=json.loads(path.read_text()) if path.exists() else {}
         collection_navigation=self.metrics or (action=='navigate' and self.options.get('collection_dataset_version')==1)
-        limits = (self.pacing.navigation_per_ten_minutes,self.pacing.navigation_per_hour) if collection_navigation else (60,120)
+        limits = (self.pacing.navigation_per_ten_minutes,self.pacing.navigation_per_hour) if collection_navigation or action in {'navigate','manual_login'} else (60,120)
         for key in ("navigation_times","other_operation_times"):
             state[key]=[at for at in state.get(key,[]) if at>now-3600]
         timestamps=state["navigation_times"]+state["other_operation_times"]
@@ -125,35 +126,48 @@ class AccountPacing:
         if retry_at:
             raise NeedsInput("platform_budget","Platform account operation budget exhausted; wait for the window to reset",retry_at=retry_at)
         kind="navigation_times" if action in {"navigate","manual_login"} else "other_operation_times"
+        if not commit:return counts
         state[kind].append(now)
         state["last_action"]=action;write_json(path,state)
         return counts
 
-    def before_collection_navigation(self, kind, *, access_check=False):
-        activity=self.account_directory/'activity.json'
+    def wait_collection_navigation(self, *, access_check=False):
         state=self.navigation_activity()
-        self.wait_until(max(state.get('next_navigation_at',0),self.batch_rest_due()))
+        batch_due=self.batch_rest_due();started=time.time()
+        last=state.get('last_navigation')
+        floor=last+self.pacing.navigation_min_seconds if last is not None else 0
+        self.wait_until(max(state.get('next_navigation_at',0),batch_due,floor))
+        if batch_due>started and hasattr(self,'log_operation'):self.log_operation('internal','batch_rest_end',at=time.time())
         while True:
             self.check_account_pause()
             if not access_check:self.check_risk()
             try:
-                account_counts=self.charge('navigate')
-                break
+                self.charge('navigate',commit=False)
+                return
             except NeedsInput as error:
                 if error.reason != 'platform_budget' or error.retry_at is None:
                     raise
                 self.metrics.data.setdefault('budget_waits',[]).append({'at':time.time(),'retry_at':error.retry_at})
                 self.metrics.save()
                 self.wait_until(error.retry_at)
-        now=time.time()
+
+    def before_collection_navigation(self, kind, *, access_check=False):
+        self.wait_collection_navigation(access_check=access_check)
+        self.commit_collection_navigation(kind)
+
+    def commit_collection_navigation(self, kind):
+        activity=self.account_directory/'activity.json'
+        account_counts=self.charge('navigate')
         state=json.loads(activity.read_bytes())
+        now=state['navigation_times'][-1]
         slow=state.get('slow_until',0)>now
         if slow:
             delay=floor=max(self.pacing.navigation_seconds,self.pacing.slow_navigation_seconds)
         else:
             floor=self.pacing.navigation_min_seconds
-            delay=self.random.uniform(floor,self.pacing.navigation_seconds)
+            delay=floor if floor==self.pacing.navigation_seconds else self.random.uniform(floor,self.pacing.navigation_seconds)
         position=self.reserve_navigation_batch(now)
+        if hasattr(self,'note_navigation'):self.note_navigation(state,kind,now)
         state.update(last_navigation=now,next_navigation_at=now+delay,navigation_count=state.get('navigation_count',0)+1)
         write_json(activity,state)
         rest=self.pacing.batch_rest_seconds if position==BATCH_NAVIGATION_LIMIT else 0

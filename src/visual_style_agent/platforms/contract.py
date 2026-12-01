@@ -30,7 +30,7 @@ def validate_product(source, rows):
         if (row['order']!=i or raw.get('source_order')!=i or not row['occurrence_id'] or row['occurrence_id'] in seen
                 or row['region'] not in REGIONS or not re.fullmatch('[a-f0-9]{64}',row['sha256'])
                 or not raw.get('order_evidence') or raw['order_evidence']!=row['order_evidence']
-                or raw.get('source_url')!=row['source_url'] or not urlsplit(row['source_url']).hostname):
+                or raw.get('source_url')!=row['source_url'] or not (urlsplit(row['source_url']).hostname or source.get('source_kind')=='manual_saved_page' and re.fullmatch(r'cid:[0-9a-f]{64}',row['source_url']))):
             raise NeedsInput('needs_platform_update',f'第 {i} 个图位缺少顺序、来源或图片凭据')
         if row['region']=='main' and raw['order_evidence'] in {'network_fallback','legacy_gallery_only'}:
             raise NeedsInput('needs_platform_update',f'主图区第 {i} 位顺序依据不足')

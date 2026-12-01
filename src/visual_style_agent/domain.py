@@ -258,7 +258,7 @@ class AgentConfig(StrictModel):
     def consistent(self):
         from .platforms.registry import for_adapter
         if self.collection_only and (
-            self.execution != 'custom' or not for_adapter(self.platform_adapter)
+            self.execution != 'custom' or not (for_adapter(self.platform_adapter) or self.platform_adapter=='manual-page' and self.platform_options.get('platform')=='manual-page')
             or not self.collect_full_reference_set or self.production_workflow_version is not None
             or self.image_adapter != 'disabled' or self.limits.image_calls != 0
             or self.provider_module or self.text_model or self.vision_model or self.model_budget or self.image_budget
