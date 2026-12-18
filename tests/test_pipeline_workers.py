@@ -166,6 +166,16 @@ def test_six_main_album_and_public_submission(tmp_path,monkeypatch):
         row=row_for(service.store,submission['items'][0]['id'])
         config=json.loads(row['request'])['config']
         assert config['collection_only'] and config['platform_options']['visual_pipeline']==1
+        assert 'seed_category' not in config['platform_options']
+        # 种子页没写品类时，提交链接可带上人工确认的品类。
+        _,submission=service.write('/v1/workbench/collections',{'url':'https://detail.tmall.com/item.htm?id=1104300945757',
+            'pipeline_version':4,'category':' 打底衫 '},'confirmed-category')
+        config=json.loads(row_for(service.store,submission['items'][0]['id'])['request'])['config']
+        assert config['platform_options']['seed_category']=='打底衫'
+        for bad in ('', '很长'*11, '上\n衣'):
+            with pytest.raises(ServiceError,match='品类'):
+                service.write('/v1/workbench/collections',{'url':'https://detail.tmall.com/item.htm?id=1104300945758',
+                    'pipeline_version':4,'category':bad},'bad-'+str(len(bad)))
 
 
 def test_packaged_skill(accepted,tmp_path):

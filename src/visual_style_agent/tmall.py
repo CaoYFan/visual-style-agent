@@ -219,8 +219,9 @@ class TmallPlatform:
             from .tmall_browser import TmallBrowser
             if callable(session):session=session()
             session_arg={'session':session} if session is not None else {}
-            return TmallBrowser(self.options).read(url,lambda info,page,download:self._save_product(product_id,info,page,download),**session_arg)
+            return TmallBrowser(self.options).read(url,lambda info,page,download:self._save_product(product_id,self._confirmed_category(product_id,info),page,download),**session_arg)
         info,page=self._page(url)
+        info=self._confirmed_category(product_id,info)
         def download(source):
             if self.capture is not None:
                 asset=self.pages[info["id"]].get("asset_files",{}).get(source)
@@ -228,6 +229,12 @@ class TmallPlatform:
                 return self._file(asset).read_bytes()
             return self.client.download(source)
         return self._save_product(product_id,info,page,download)
+
+    def _confirmed_category(self,product_id,info):
+        """种子页没写品类（unclassified）时，用提交链接时人工确认的品类；页面写了品类则以页面为准。"""
+        category=self.options.get('seed_category')
+        if product_id!='seed' or not category or info.get('category')!='unclassified':return info
+        return info|{'category':category,'category_source':'user_confirmed'}
 
     def _save_product(self,product_id,info,page,download):
         limit=self.options.get("max_images",20)

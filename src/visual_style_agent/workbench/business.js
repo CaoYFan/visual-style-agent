@@ -1576,7 +1576,8 @@ $('collection-form').addEventListener('submit', async event => {
   const fields = $('collection-fields');
   if (!session || fields.disabled) return;
   const input = $('collection-link');
-  const body = JSON.stringify({url:input.value.trim(),...(ui.pipelineConfigured ? {pipeline_version:4} : {})});
+  const category = $('collection-category').value.trim();
+  const body = JSON.stringify({url:input.value.trim(),...(ui.pipelineConfigured ? {pipeline_version:4} : {}),...(category ? {category} : {})});
   if (collectionSubmission?.body !== body) collectionSubmission = {body, key:crypto.randomUUID()};
   fields.disabled = true;
   collectionFeedbackItem = null;
@@ -1586,6 +1587,7 @@ $('collection-form').addEventListener('submit', async event => {
     if (session !== ui.session) return;
     collectionSubmission = null;
     input.value = '';
+    $('collection-category').value = '';
     collectionFeedbackItem = result.duplicate ? null : result.items[0].id;
     collectionFeedback(result.duplicate ? '该商品已有采集任务。' : result.queue_position ? `已加入队列，前面还有 ${result.queue_position} 个任务。` : '正在打开天猫页面检测登录状态…');
     refresh();

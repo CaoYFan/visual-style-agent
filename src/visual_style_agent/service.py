@@ -392,6 +392,11 @@ class Service:
             except (AgentError, ValueError):
                 link = None
             if not link:raise ServiceError(400, '请输入带有效商品 ID 的天猫商品详情页链接。')
+            category=body.get('category')
+            if category is not None:
+                category=category.strip() if isinstance(category,str) else ''
+                if not 1<=len(category)<=20 or any(c in category for c in '\r\n\t'):
+                    raise ServiceError(400,'品类需为 1～20 个字。')
             if os.environ.get('VSA_TMALL_LIVE_ENABLED') != '1':raise ServiceError(503, '本机服务尚未启用真实天猫采集。')
             existing=existing_item(self.store,link['canonical_url'],1 if body.get('pipeline_version')==4 else None)
             if existing:
@@ -401,6 +406,8 @@ class Service:
             options = TMALL_REFERENCE_OPTIONS | {'account_id':None, 'profile_directory':str(profile), 'workbench_live':True,
                 'session_directory':str(self.store.root/'platform-sessions'), 'source_mode':'browser',
                 'discovery_scope':'same_store', 'collection_dataset_version':1, 'pacing':BrowserPacing().model_dump()}
+            # 种子页没有写品类时，由提交人确认的品类补上（只在页面未给出品类时生效，见 TmallPlatform.collect）。
+            if category:options['seed_category']=category
             if 'pipeline_version' in body:
                 if body['pipeline_version']!=4:raise ServiceError(400,'未知流水线版本')
                 options.update(visual_pipeline=1,max_images=120)
@@ -715,7 +722,7 @@ class Service:
         if not isinstance(body,dict):raise ServiceError(400,"Expected a JSON object")
         allowed=None
         if path=="/v1/assets":allowed={"data"}
-        elif path=='/v1/workbench/collections':allowed={'url','pipeline_version'}
+        elif path=='/v1/workbench/collections':allowed={'url','pipeline_version','category'}
         elif path.startswith('/v1/workbench/skills/') and path.endswith('/generation'):allowed={'data','product_info','sample_id','sample_sha256','album_id','album_sha256','allow_partial_plan','overlays'}
         elif path.startswith('/v1/workbench/runs/'):
             allowed={'tokens':{'add_tokens'},'effect-cancel':{'run_id','run_version'},'album-copy':{'hash','points'},

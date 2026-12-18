@@ -69,7 +69,7 @@ def _collect_handoff(receipt, directory):
                 raise AgentError(f"{product['id']} 第 {expected} 位缺失或顺序不连续")
         snapshot = freeze_collection(product)
         category = product['category']
-        category_basis = 'product_category'
+        category_basis = 'user_confirmed' if raw.get('category_source')=='user_confirmed' else 'product_category'
         if category=='unclassified':
             category = apparel_family(raw.get('title','')) or category
             if category!='unclassified':category_basis='inferred_from_product_title'
