@@ -413,7 +413,8 @@ class Service:
             if category:options['seed_category']=category
             if 'pipeline_version' in body:
                 if body['pipeline_version']!=4:raise ServiceError(400,'未知流水线版本')
-                options.update(visual_pipeline=1,max_images=120)
+                # 流水线：除种子外从同店纯随机挑 5 款（不看销量、榜单和品类）。
+                options.update(visual_pipeline=1,max_images=120,discovery_rank='random')
             config = {'execution':'custom', 'collection_only':True, 'collect_full_reference_set':True,
                 'platform_adapter':'visual_style_agent.tmall:TmallPlatform', 'image_adapter':'disabled',
                 'reference_count':TMALL_REFERENCE_COUNT, 'platform_options':options, 'limits':{'image_calls':0}}

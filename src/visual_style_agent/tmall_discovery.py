@@ -154,6 +154,9 @@ def ranked_catalog(candidates):
 
 
 TIERED_ORDER='sales_then_store_rank_then_random'
+# 纯随机（2026-12-18 用户决定）：目录里看到的同店商品整体打乱，不看销量、榜单和品类。
+RANDOM_ORDER='uniform_random'
+DISCOVERY_RANKS=(None,'observed_sales','verified_sales','random')
 
 
 def tiered_catalog(candidates,rng):
@@ -186,6 +189,8 @@ class TmallDiscovery:
         self.dataset=options.get('collection_dataset_version')==1
         self.sales_rank=options.get('discovery_rank')
         self.rank_sales=self.sales_rank in ('observed_sales','verified_sales')
+        self.uniform=self.sales_rank=='random'
+        if self.sales_rank not in DISCOVERY_RANKS:raise AgentError('Unknown store discovery rank')
         if options.get('discovery_scope','brand_category') not in {'brand_category','same_store'}:raise AgentError('Unknown store discovery scope')
         # seed_click：即使有冻结的店铺证据，也从种子商品页点击店铺链接进店，用于留下真实点击证据。
         self.entry=options.get('discovery_entry','frozen_store')
@@ -203,7 +208,7 @@ class TmallDiscovery:
         binding={k:seed[k] for k in ("source_url","brand","category","sha256")}
         binding.update(count=self.count,limit=self.limit,pages=self.pages)
         if not self.same_category:binding['discovery_scope']='same_store'
-        if self.rank_sales:binding['discovery_rank']=self.sales_rank
+        if self.rank_sales or self.uniform:binding['discovery_rank']=self.sales_rank
         if self.entry=='seed_click':binding['discovery_entry']='seed_click'
         if self.dataset:binding['collection_dataset_version']=1
         return binding
@@ -295,8 +300,9 @@ class TmallDiscovery:
                 public=public_shop_url(listing["url"])
                 if public in seen_pages:break
                 seen_pages.add(public);records.append({"url":public,"title":listing["title"]})
-                merge_candidates(found,listing["links"],seed["source_url"],200*self.pages if self.rank_sales else self.limit)
-                if (not self.rank_sales and len(found)>=min(self.limit,self.count*2)) or page_number+1>=self.pages:break
+                whole=self.rank_sales or self.uniform
+                merge_candidates(found,listing["links"],seed["source_url"],200*self.pages if whole else self.limit)
+                if (not whole and len(found)>=min(self.limit,self.count*2)) or page_number+1>=self.pages:break
                 next_row=next((row for row in listing.get("next",[]) if self.same_catalog(row["url"],aliases)),None)
                 if not next_row:break
                 checkpoint(next_row["url"])
@@ -304,12 +310,14 @@ class TmallDiscovery:
                 session.follow_link(target,next_row["url"])
             session.save(True)
             candidates=list(found.values());order='randomized_frozen'
-            if self.sales_rank=='verified_sales':candidates,order=tiered_catalog(candidates,self.random)
+            if self.uniform:
+                self.random.shuffle(candidates);order=RANDOM_ORDER
+            elif self.sales_rank=='verified_sales':candidates,order=tiered_catalog(candidates,self.random)
             elif self.rank_sales:candidates,order=ranked_catalog(candidates)
             else:
                 self.random.shuffle(candidates)
                 candidates.sort(key=lambda row:seed['category'] not in row['title'])
-            if self.options.get('visual_pipeline')==1:
+            if self.options.get('visual_pipeline')==1 and not self.uniform:
                 candidates=diverse_catalog(candidates,seed['category'] if seed['category']!='unclassified' else info.get('title',''),
                     apparel_only=bool(self.options.get('apparel_only')))
             result={"shop":info["shop"],"shop_url":public_shop_url(entry),"shop_aliases":sorted(aliases),"pages":records,
@@ -399,9 +407,9 @@ class TmallDiscovery:
         binding={k:seed[k] for k in ("source_url","brand","category")}
         binding.update(count=self.count,seed_sha256=seed["sha256"],media_scope=self.options.get("media_scope","full"),max_images=self.options.get("max_images",20))
         if not self.same_category:binding['discovery_scope']='same_store'
-        if self.rank_sales:binding['discovery_rank']=self.sales_rank
+        if self.rank_sales or self.uniform:binding['discovery_rank']=self.sales_rank
         if self.options.get('media_limit_policy'):binding['media_limit_policy']=self.options['media_limit_policy']
-        if self.sales_rank=='verified_sales':binding['discovery_entry']=self.entry
+        if self.sales_rank in ('verified_sales','random'):binding['discovery_entry']=self.entry
         if self.dataset:binding['collection_dataset_version']=1
         return binding
 
@@ -431,7 +439,8 @@ class TmallDiscovery:
         verified={r["id"]:r for r in state["verified"]};rejected={r["id"] for r in state["rejected"]}
         try:
             candidates=catalog['candidates']
-            if self.sales_rank=='verified_sales' and catalog['candidate_order']!=TIERED_ORDER:
+            if (self.sales_rank=='verified_sales' and catalog['candidate_order']!=TIERED_ORDER
+                or self.uniform and catalog['candidate_order']!=RANDOM_ORDER):
                 raise NeedsInput('needs_evidence','Store catalog was frozen under an older ordering rule; use a new output/run')
             for candidate in candidates[:self.limit]:
                 ident=candidate["id"]
@@ -461,7 +470,7 @@ class TmallDiscovery:
                             item.update({k:candidate[k] for k in ('rank_basis','sales','store_rank') if k in candidate})
                         if consume:
                             if product is None:product=consume(ident,info,evidence,download)
-                            if self.sales_rank=='verified_sales' and not self.valid_cached_product(product):
+                            if self.sales_rank in ('verified_sales','random') and not self.valid_cached_product(product):
                                 raise ProductUnavailable('Candidate gallery lacks complete in-scope evidence')
                             if product["sha256"] in hashes:raise ProductUnavailable("Candidate primary image duplicates a collected product")
                             item["product"]=product
