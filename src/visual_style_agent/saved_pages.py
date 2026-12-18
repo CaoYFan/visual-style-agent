@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import email
 import email.policy
+import html as html_lib
 import json
+import re
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from .domain import AgentError, NeedsInput
 
@@ -51,6 +53,99 @@ def read_mhtml(path: Path) -> dict:
     return {'url': page_url, 'document': document, 'resources': resources}
 
 
+SAVED_FROM = re.compile(r'<!--\s*saved from url=\(\d+\)(\S+?)\s*-->')
+CDN_URL = re.compile(r'(?:https?:)?//(?:img|gw)\.alicdn\.com/[^"\'\s<>()\\]+')
+LOCAL_SRC = re.compile(r'(\s(?:src|data-src|data-ks-lazyload|data-original)=")(\./[^"/]+_files/)([^"]+)(")')
+CONTENT_TYPES = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif'}
+
+
+def media_key(name: str) -> str:
+    """图片的稳定文件名：去掉 CDN 缩放／转码后缀，例如 a.jpg_q50.jpg_.webp → a.jpg。"""
+    name = unquote(name.split('?', 1)[0].rsplit('/', 1)[-1])
+    found = re.match(r'(.+?\.(?:jpe?g|png|webp|gif))(?:_.*)?$', name, re.I)
+    return found[1] if found else name
+
+
+def read_html(path: Path) -> dict:
+    """解析 Chrome「网页，全部」或「网页，仅 HTML」保存的 .html。
+
+    这种保存件把已加载的图片改写成本地 `xxx_files/文件名`，丢掉了原始 CDN 地址。页面里仍有未加载图片的
+    data-src 和服务端渲染数据（__ICE_APP_CONTEXT__）里的主图地址，按文件名对回 CDN 地址；对不回的图片
+    保持原样，解析时会被记为来源不明，而不是猜一个地址。旁边有 `xxx_files` 目录时，图片内容也从目录里取。
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise AgentError(f'保存件不存在：{path}')
+    if path.stat().st_size > MAX_SAVED_PAGE_BYTES:
+        raise AgentError('保存件超过 300 MB，请只保存单个商品页')
+    text = path.read_bytes().decode('utf-8', errors='replace')
+    found = SAVED_FROM.search(text[:20000])
+    if not found:
+        raise AgentError('不是 Chrome 保存的网页：缺少「saved from url」原始地址标记')
+    page_url = html_lib.unescape(found[1])
+    if urlsplit(page_url).scheme != 'https':
+        raise AgentError('保存件缺少原始页面地址')
+    known = {}
+    for raw in CDN_URL.findall(text):
+        url = 'https:' + raw if raw.startswith('//') else raw
+        url = url.replace('\\u002F', '/')
+        known.setdefault(media_key(url), url)
+    folder = None
+    resources = {}
+    unresolved = []
+
+    def rewrite(match):
+        nonlocal folder
+        prefix, local, name, quote = match.groups()
+        folder = folder or path.parent / unquote(local[2:-1])
+        key = media_key(name)
+        url = known.get(key)
+        if url is None:
+            tag = match.string[match.string.rfind('<', 0, match.start()):match.string.find('>', match.end()) + 1]
+            # 只统计商品自己的主图、缩略图和详情图；推荐位、图标对不回地址不影响归档。
+            if re.search(r'class="(?:mainPic--|thumbnailPic--|descV8-)', tag) and not re.search(r'data-(?:src|ks-lazyload)="(?:https?:)?//', tag):
+                unresolved.append(name)
+            return match.group(0)
+        file = folder / unquote(name)
+        if file.is_file() and file.stat().st_size < 50_000_000:
+            resources.setdefault(url, {'content_type': CONTENT_TYPES.get(Path(key).suffix.lower(), 'application/octet-stream'),
+                                       'body': file.read_bytes()})
+        return prefix + html_lib.escape(url, quote=True) + quote
+
+    body = LOCAL_SRC.sub(rewrite, text)
+    return {'url': page_url, 'document': {'url': page_url, 'body': body.encode('utf-8'), 'charset': 'utf-8'},
+            'resources': resources, 'format': 'html', 'unresolved_local_images': len(unresolved),
+            'resource_folder': bool(folder and folder.is_dir())}
+
+
+def read_saved(path: Path) -> dict:
+    """按文件内容判断保存格式：MHTML（单个文件）或 HTML（全部／仅 HTML）。"""
+    path = Path(path)
+    if not path.is_file():
+        raise AgentError(f'保存件不存在：{path}')
+    with path.open('rb') as handle:
+        head = handle.read(4096).lstrip().lower()
+    if head.startswith((b'<!doctype', b'<html', b'<!--')):
+        return read_html(path)
+    return read_mhtml(path) | {'format': 'mhtml'}
+
+
+def ssr_responses(saved: dict, ident: str) -> list:
+    """页面自带的服务端渲染数据与详情接口同构（item、skuBase 等），作为接口证据使用，无需另外抓接口。"""
+    from .tmall_browser import response_product
+    text = saved['document']['body'].decode(saved['document'].get('charset') or 'utf-8', errors='replace')
+    marker = text.find('__ICE_APP_CONTEXT__ || {};var b = ')
+    if marker < 0:
+        return []
+    try:
+        value, _ = json.JSONDecoder().raw_decode(text, marker + len('__ICE_APP_CONTEXT__ || {};var b = '))
+        res = value['loaderData']['home']['data']['res']
+        row = response_product(json.dumps({'data': res}).encode(), ident)
+    except (ValueError, KeyError, TypeError):
+        return []
+    return [row] if row else []
+
+
 def offline_snapshot(saved: dict, *, dataset: bool = False, timeout: float = 30) -> dict:
     """在断网的临时浏览器里打开保存件，运行与在线采集相同的页面脚本。"""
     from playwright.sync_api import Error, sync_playwright
@@ -75,7 +170,10 @@ def offline_snapshot(saved: dict, *, dataset: bool = False, timeout: float = 30)
 
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(channel='chrome', headless=True)
+            # 双保险：route 之外的连接（预连接、WebSocket、DNS 预取）也一律在本机失败，不会经系统代理出网。
+            browser = playwright.chromium.launch(channel='chrome', headless=True, proxy={'server': 'http://127.0.0.1:9'},
+                                                 args=['--host-resolver-rules=MAP * ~NOTFOUND',
+                                                       '--disable-background-networking', '--no-pings'])
             try:
                 # 全新临时上下文：不加载任何登录态，也不开放 Service Worker。
                 context = browser.new_context(locale='zh-CN', viewport={'width': 1280, 'height': 900},
@@ -141,7 +239,7 @@ def saved_product(path: Path, *, responses: Path | None = None, dataset: bool = 
     from .tmall import product_link
     from .tmall_browser import parse_snapshot
 
-    saved = read_mhtml(path)
+    saved = read_saved(path)
     link = product_link(saved['url'])
     if not link:
         raise AgentError('保存件不是天猫商品详情页（detail.tmall.com/item.htm）')
@@ -149,7 +247,8 @@ def saved_product(path: Path, *, responses: Path | None = None, dataset: bool = 
     reasons = completeness(snapshot)
     product = None
     if not reasons:
-        product = parse_snapshot(saved['url'], snapshot, saved_responses(responses, link['product_id']),
+        network = saved_responses(responses, link['product_id']) or ssr_responses(saved, link['product_id'])
+        product = parse_snapshot(saved['url'], snapshot, network,
                                  allow_unknown_category=allow_unknown_category,
                                  variant_catalogue_sources=[] if dataset else None)
     images = snapshot.get('images', [])
@@ -158,4 +257,5 @@ def saved_product(path: Path, *, responses: Path | None = None, dataset: bool = 
             'title': snapshot.get('product_title'), 'passed': not reasons, 'reasons': reasons,
             'image_counts': {role: sum(1 for row in images if row.get('role') == role) for role in ('main', 'gallery', 'detail')},
             'images_in_saved_file': sum(1 for row in images if row.get('url') in stored),
-            'blocked_requests': snapshot['blocked_requests'], 'product': product}
+            'blocked_requests': snapshot['blocked_requests'], 'format': saved['format'],
+            'unresolved_local_images': saved.get('unresolved_local_images', 0), 'product': product}

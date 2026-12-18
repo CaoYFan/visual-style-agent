@@ -128,3 +128,45 @@ def test_save_extension_stays_read_only():
     source = '\n'.join(p.read_text() for p in root.glob('*.js'))
     for forbidden in ('webRequest', 'chrome.debugger', 'chrome.cookies', 'XMLHttpRequest()', 'sendBeacon', 'WebSocket'):
         assert forbidden not in source
+
+
+def html_save(directory, *, unknown_detail=False):
+    """模拟 Chrome「网页，全部」：已加载图片改写成本地 _files 路径，原 CDN 地址只剩在 data-src 和服务端数据里。"""
+    files = './item_files/'
+    ssr = json.dumps({'loaderData': {'home': {'data': {'res': {'item': {
+        'itemId': '1104300945757', 'title': 'Fixture 连帽夹克',
+        'images': [CDN + 'O1CN01main.jpg', CDN + 'O1CN01thumb1.jpg']}}}}}})
+    extra = f'<img class="descV8-singleImage-image" src="{files}O1CN01lost.jpg">' if unknown_detail else ''
+    html = page_html().replace(f'src="{CDN}O1CN01main.jpg"', f'src="{files}O1CN01main.jpg_q50.jpg_.webp"') \
+        .replace(f'src="{CDN}O1CN01thumb1.jpg"', f'src="{files}O1CN01thumb1.jpg_760x760q30.jpg_.webp"') \
+        .replace(f'src="{CDN}O1CN01detail1.jpg"', f'data-src="{CDN}O1CN01detail1.jpg" src="{files}s.gif"') \
+        .replace('</body>', extra + '<script>!(function () {var a = window.__ICE_APP_CONTEXT__ || {};var b = ' + ssr +
+                 ';window.__ICE_APP_CONTEXT__=b;})();</script></body>')
+    html = f'<!DOCTYPE html>\n<!-- saved from url=({len(PAGE)}){PAGE}&spm=x -->\n' + html
+    page = directory / 'item.html'
+    page.write_text(html, encoding='utf-8')
+    (directory / 'item_files').mkdir()
+    (directory / 'item_files' / 'O1CN01main.jpg_q50.jpg_.webp').write_bytes(png())
+    return page
+
+
+def test_html_save_maps_local_images_back_to_cdn(tmp_path):
+    from visual_style_agent.saved_pages import read_saved
+    saved = read_saved(html_save(tmp_path))
+    assert saved['format'] == 'html' and saved['url'].startswith(PAGE)
+    assert saved['unresolved_local_images'] == 0 and saved['resource_folder']
+    body = saved['document']['body'].decode()
+    assert f'src="{CDN}O1CN01main.jpg"' in body and 'item_files/O1CN01thumb1' not in body
+    assert set(saved['resources']) == {CDN + 'O1CN01main.jpg'}
+    result = saved_product(tmp_path / 'item.html')
+    assert result['passed'] and result['format'] == 'html'
+    product = result['product']
+    assert (product['id'], product['brand'], product['category']) == ('1104300945757', 'Fixture', '外套')
+    assert product['identity_source'] == 'tmall_response_and_dom'  # 服务端渲染数据当作接口证据
+    assert result['image_counts'] == {'main': 1, 'gallery': 2, 'detail': 1}
+    assert [row['source_url'] for row in product['media_occurrences'] if row['role'] == 'detail'] == [CDN + 'O1CN01detail1.jpg']
+
+
+def test_html_save_counts_product_images_it_cannot_map(tmp_path):
+    from visual_style_agent.saved_pages import read_saved
+    assert read_saved(html_save(tmp_path, unknown_detail=True))['unresolved_local_images'] == 1
