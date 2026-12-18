@@ -60,9 +60,8 @@ def _collect_handoff(receipt, directory):
         if archives.get(source) != file_hash(source):
             raise AgentError('商品相册快照哈希不一致')
         raw = json.loads(source.read_bytes())
-        from .tmall_discovery import apparel_family, sports_equipment
-        if sports_equipment(product['category'],raw.get('title')):
-            reasons.append(f"{product['id']} 为运动器材，超出服装采集范围")
+        # 全品类采集：品类范围由采集配置（apparel_only）在选款时决定，交接完整性只检查相册本身。
+        from .tmall_discovery import apparel_family
         if raw.get('media_scope') != 'full' or raw.get('excluded_by_image_cap') or raw.get('dom_image_limit_reached'):
             reasons.append(f"{product['id']} 相册采集范围不完整")
         for expected, row in enumerate(raw.get('media_occurrences', []), 1):

@@ -132,12 +132,13 @@ def sports_equipment(category, title):
         r'标准球|比赛用球|训练用球|(?:篮球|足球|排球).{0,24}(?:[3-7]号|[Pp][Uu]球|皮球)|[3-7]号.{0,12}(?:篮球|足球|排球)',evidence))
 
 
-def diverse_catalog(candidates,seed_category):
+def diverse_catalog(candidates,seed_category,*,apparel_only=False):
+    """优先挑与种子不同的品类；默认全品类，apparel_only=True 时才排除运动器材等非服装商品。"""
     seen={apparel_family(seed_category)}
     preferred=[]
     rest=[]
     for row in candidates:
-        if sports_equipment(row.get('category'),row.get('title')):continue
+        if apparel_only and sports_equipment(row.get('category'),row.get('title')):continue
         kind=apparel_family(row.get('category') or row.get('title',''))
         if kind and kind not in seen:
             seen.add(kind)
@@ -309,7 +310,8 @@ class TmallDiscovery:
                 self.random.shuffle(candidates)
                 candidates.sort(key=lambda row:seed['category'] not in row['title'])
             if self.options.get('visual_pipeline')==1:
-                candidates=diverse_catalog(candidates,seed['category'] if seed['category']!='unclassified' else info.get('title',''))
+                candidates=diverse_catalog(candidates,seed['category'] if seed['category']!='unclassified' else info.get('title',''),
+                    apparel_only=bool(self.options.get('apparel_only')))
             result={"shop":info["shop"],"shop_url":public_shop_url(entry),"shop_aliases":sorted(aliases),"pages":records,
                 "seed_store_source":source,"candidate_order":order,
                 "candidates":candidates}
@@ -441,7 +443,7 @@ class TmallDiscovery:
                     if prior and (self.dataset or self.options.get('require_resume_checkpoint')):
                         raise NeedsInput('collection_checkpoint','A verified candidate checkpoint changed; authorize a fresh collection or skip')
                     def screen(info):
-                        if self.options.get('visual_pipeline')==1 and sports_equipment(info.get('category'),info.get('title')):
+                        if self.options.get('visual_pipeline')==1 and self.options.get('apparel_only') and sports_equipment(info.get('category'),info.get('title')):
                             raise ProductUnavailable('Candidate is sports equipment outside the apparel sample')
                         if self.dataset and info.get('image_url') in primary_sources:
                             raise ProductUnavailable('Candidate main image source repeats a collected product')

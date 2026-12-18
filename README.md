@@ -18,6 +18,8 @@ V4 方案与进度：[技术方案](docs/design-v4.md)、[实施清单](docs/imp
 
 新任务端到端验收入口为 `.venv/bin/python scripts/verify_e2e.py`。脚本分配独立目录、打开本地工作台并记录通过条件。真实运行使用 `--live` 和已授权的天猫配置，启动及质检仍由操作者在工作台完成。用法见 [三项整改记录](docs/implementation-v4.md#m2-m10-m12-三项整改)。
 
+**采集方式（2026-12-18）**：天猫采集以「人工保存页面（.mhtml）后离线解析」为主路径，CDP 自动采集作为备用，用 `./agent saved-page 文件` 检查保存件，说明见 [采集方案 2](docs/collection-saved-pages.md)。三 Worker（采集、蒸馏、验收）只通过交接文件衔接；蒸馏配置由调度器在交接时读取，验收返修图位以 `repair_slots` 结构化字段传递，默认全品类采集（`platform_options.apparel_only=true` 时才排除非服装）。
+
 本地 Python Agent 框架，以串行 worker 推进多个品牌任务，实现 V3 的主链：一个种子商品＋五个独立参考 → 逐轮观察、比较、修订 → 生成完整 skill → 从归档包实际重新加载 → 通过 pi 工具出图 → 本地通知 → 等待用户确认。
 
 当前默认运行 **mock 平台、mock 模型和 mock 图像后端**。流程编排使用真实 LangGraph，所有模型节点运行于真实 `pi-agent-core@0.80.10` 的循环。PNG 是带 MOCK 标识的确定性渲染样例，不是神经网络生图，不代表真实品牌风格、商品保真或平台采集效果。

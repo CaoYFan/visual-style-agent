@@ -36,6 +36,16 @@ def frozen_asset(root, data, *, font=False):
     return {'path':str(path),'sha256':ident}
 
 
+# 未配置 label_font 时按系统查找可排中文的字体：macOS、Linux、Windows 依次尝试，避免只能在 Mac 上出图。
+DEFAULT_LABEL_FONTS = ('/System/Library/Fonts/STHeiti Medium.ttc','/System/Library/Fonts/PingFang.ttc',
+                       '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc','/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc',
+                       '/usr/share/fonts/truetype/wqy/wqy-microhei.ttc','C:/Windows/Fonts/msyh.ttc','C:/Windows/Fonts/simhei.ttf')
+
+
+def default_label_font():
+    return next((Path(p) for p in DEFAULT_LABEL_FONTS if Path(p).is_file()),Path(DEFAULT_LABEL_FONTS[0]))
+
+
 def overlay_inputs(root, body, config, album=None):
     content = body.get('overlays', {})
     if not isinstance(content,dict) or set(content)-{'selling_points','logo','illustration','use_detected','review_detected','swatches','disabled'}:
@@ -61,7 +71,7 @@ def overlay_inputs(root, body, config, album=None):
               'swatches':[{'name':row['name'].strip(),'asset':frozen_asset(root,row['data'])} for row in swatches]}
     for kind in ('logo','illustration'):
         if kind in content:result[kind]=frozen_asset(root,content[kind])
-    font_path = Path(config.label_font or '/System/Library/Fonts/STHeiti Medium.ttc')
+    font_path = Path(config.label_font) if config.label_font else default_label_font()
     if font_path.is_file():result['font']=frozen_asset(root,font_path,font=True)
     return result
 

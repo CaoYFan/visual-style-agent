@@ -15,6 +15,9 @@ ACTIVE = Path(__file__).resolve().parents[1] / 'verification/pants-seven-2026111
 
 def auto_file(tmp_path, monkeypatch):
     """The real machine's configuration: same models, prices and image adapter, 2M run ceiling."""
+    if not ACTIVE.is_file():
+        # 本机验收配置不随仓库分发（verification/ 不入 Git），其他机器上跳过而不是报错。
+        pytest.skip('本机验收配置 verification/pants-seven-20261117/config-active.json 不存在')
     path = tmp_path / 'auto-distill.json'
     path.write_text(ACTIVE.read_text())
     monkeypatch.setenv('VSA_AUTO_DISTILL_CONFIG', str(path))

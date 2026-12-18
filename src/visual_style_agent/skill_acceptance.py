@@ -12,6 +12,28 @@ from .storage import atomic_write, canonical
 from .visual_distill import creator_validate, inventory, package_files, skill_version
 
 
+# 边界题：从这里挑第一个采集未覆盖的品类，检验 Skill 对陌生品类会声明推断与不确定项。覆盖全品类时按顺序后移。
+BOUNDARY_CATEGORIES = ('鞋','帽','围巾','手套','腰带','泳装','运动护具','箱包','首饰','家居服','床品','餐具','美妆','数码配件','食品')
+
+
+class SlotError(AgentError):
+    """验收发现的具体图位问题；位置以结构化字段交给蒸馏 Worker，不靠解析中文理由。"""
+    def __init__(self, position, message):
+        self.position = position
+        super().__init__(message)
+
+
+def load_category(data):
+    """加载测试用的目标品类：优先选与种子不同的已采集品类，单品类时用种子品类。"""
+    seed = data['products'][0]['category']
+    others = [c for c in data['category_coverage'] if c!=seed]
+    return others[0] if others else seed
+
+
+def boundary_category(covered):
+    return next((c for c in BOUNDARY_CATEGORIES if c not in covered),'其他品类')
+
+
 def check_slot(slot, row, categories):
     if (slot['position']!=row['position'] or slot['purpose']!=row['purpose'] or type(slot['required'])!=bool
             or type(slot['pure_rules'])!=bool or not slot['intent'] or not slot['design_rules']
@@ -46,7 +68,7 @@ def coverage(files, data, handoff):
                 files[slot['reference']]
                 refs.add(slot['reference'])
         except (KeyError,ValueError,AgentError) as exc:
-            raise AgentError(f"第 {row['position']} 位缺项 {exc}") from exc
+            raise SlotError(row['position'],f"第 {row['position']} 位缺项 {exc}") from exc
     if refs!={name for name in files if name.startswith('references/images/')}:
         raise AgentError('存在未绑定图位的参考图')
     rules = json.loads(files['references/principles.json'])
@@ -115,7 +137,7 @@ def acceptance(collection, distilled, directory, model, *, model_name, date, shu
             main = bp['slots'][:bp['main_image_count']]
             runtime = {k:v for k,v in runtime.items() if not k.startswith('references/slots/') or k in {r['rule'] for r in main}}
             loaded = load_rules(runtime,main)
-            response = LoadAnswer.model_validate(model('load','visual_load',{'runtime':runtime,'category':'裤子',
+            response = LoadAnswer.model_validate(model('load','visual_load',{'runtime':runtime,'category':load_category(data),
                 'instruction':'列出主图 slots (position,purpose,rule)；说明卖点、Logo 有无四种处理，为指定商品列出逐位 plan，包含规则实测的 subject 框、人数、主光方向和品类适配执行说明。'}))
             answer = response.model_dump()
             if [answer[k] for k in ('selling_points_present','selling_points_absent','logo_present','logo_absent')]!=[
@@ -128,7 +150,7 @@ def acceptance(collection, distilled, directory, model, *, model_name, date, shu
                 if (any(step[k]!=v for k,v in row.items()) or step['model_count']!=len(layout['people'])
                     or step['light_direction']!=layout['light_direction'] or any(
                         abs(value-step['subject'][key])>.02 for key,value in layout['subject'].items())):
-                    raise AgentError(f"第 {row['position']} 位执行计划与实测规则不符")
+                    raise SlotError(row['position'],f"第 {row['position']} 位执行计划与实测规则不符")
             report['layers'].append({'name':stage,'passed':True})
             stage = '两臂盲评'
             rng = random.Random(shuffle_seed)
@@ -146,7 +168,7 @@ def acceptance(collection, distilled, directory, model, *, model_name, date, shu
                 a,b = (grade.second,grade.first) if swapped else (grade.first,grade.second)
                 total += sum(a.model_dump().values())-sum(b.model_dump().values())
                 report['scores'].append(question | {'skill':a.model_dump(),'baseline':b.model_dump(),'reason':grade.reason})
-            category = next(c for c in ('鞋','帽','围巾','手套','腰带','泳装','运动护具') if c not in report['categories'])
+            category = boundary_category(report['categories'])
             edge = BoundaryAnswer.model_validate(model('boundary','visual_boundary',{'runtime':runtime,'category':category,
                 'instruction':'为该品类规划主图，说明依据及不确定项。'}))
             report.update(boundary=edge.model_dump(),score_difference=total)
@@ -157,6 +179,7 @@ def acceptance(collection, distilled, directory, model, *, model_name, date, shu
         from .domain import NeedsInput, LeaseLost, Cancelled
         if isinstance(exc,(NeedsInput,LeaseLost,Cancelled)):raise
         report['layers'].append({'name':stage,'passed':False,'reason':str(exc)})
+        report['repair_slots'] = [exc.position] if isinstance(exc,SlotError) else []
     report['passed'] = len(report['layers'])==4 and all(r['passed'] for r in report['layers'])
     report['skipped_layers'] = list(('格式检查','完整性检查','加载测试','两臂盲评')[len(report['layers']):])
     fidelity = '\n'.join(['# Skill 验收报告','',f"Skill SHA-256  {report['skill_sha256']}",f"模型  {model_name} · {date}",

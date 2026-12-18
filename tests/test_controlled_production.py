@@ -127,9 +127,15 @@ def test_unsupported_capabilities_and_template_or_target_changes_stop_before_sub
     with pytest.raises(AgentError,match='frozen'):a.provide_input(j,target=str(different))
 
 
+def latin_font():
+    # 同一测试在 macOS 与 Linux 都能跑：Arial 不存在时用 DejaVu Sans。
+    font=next((p for p in (Path('/System/Library/Fonts/Supplemental/Arial.ttf'),Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')) if p.is_file()),None)
+    if font is None:pytest.skip('本机没有可用的测试字体')
+    return font
+
+
 def test_deterministic_labels_validate_font_color_and_overflow(tmp_path):
-    font=Path('/System/Library/Fonts/Supplemental/Arial.ttf')
-    assert font.is_file()
+    font=latin_font()
     label={'box':{'x':.05,'y':.05,'width':.5,'height':.2},'text':'OWN','font_height_ratio':.05,'foreground':'white','background':'#13507a','shape':'rectangle','alignment':'left','font_weight':'bold','hierarchy':'primary'}
     selection={'presentation':{'labels':[label]},'font':{'path':str(font),'sha256':file_hash(font)}}
     validate_design(selection,256,256)
@@ -231,7 +237,7 @@ def test_actual_label_layer_repair_keeps_base_and_uses_only_approved_copy(tmp_pa
                                   'foreground':'white','background':'#145382','shape':'rectangle','alignment':'left','hierarchy':'primary','font_weight':'bold','font_height_ratio':.035}]
         return original(runtime,task,result,payload)
     monkeypatch.setattr(PiRuntime,'validate_result',with_label)
-    font='/System/Library/Fonts/Supplemental/Arial.ttf'
+    font=str(latin_font())
     a=Agent(tmp_path/'labels')
     try:
         j=a.create(config(reference_count=1,label_font=font),demo_target=True)

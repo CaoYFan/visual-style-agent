@@ -64,7 +64,9 @@ def test_collection_evidence(tmp_path):
     assert diverse_catalog([{'title':s} for s in ('外套1','外套2','裤子','鞋')],'外套')[:2]==[{'title':'裤子'},{'title':'鞋'}]
     assert sports_equipment('unclassified','准者儿童篮球专业7号标准球')
     assert not sports_equipment('unclassified','儿童篮球训练紧身裤')
-    assert diverse_catalog([{'title':'儿童篮球7号'},{'title':'运动紧身裤'}],'外套')==[{'title':'运动紧身裤'}]
+    # 默认全品类：运动器材保留，只是排在能补新品类的商品之后；apparel_only 时才排除。
+    assert diverse_catalog([{'title':'儿童篮球7号'},{'title':'运动紧身裤'}],'外套')==[{'title':'运动紧身裤'},{'title':'儿童篮球7号'}]
+    assert diverse_catalog([{'title':'儿童篮球7号'},{'title':'运动紧身裤'}],'外套',apparel_only=True)==[{'title':'运动紧身裤'}]
     receipt=collect_handoff(album(tmp_path,single=True),tmp_path)
     data=load_collection(receipt)
     assert data['coverage_note'] and list(data['category_coverage'])==['外套']
@@ -321,8 +323,19 @@ def test_measured_slot_and_format(accepted,tmp_path):
     files.pop(row['rule'])
     with pytest.raises(AgentError,match='第 4 位规则缺失'):
         load_rules(files,bp['slots'][:bp['main_image_count']])
-    with pytest.raises(AgentError,match='第 4 位'):
+    from visual_style_agent.skill_acceptance import SlotError
+    with pytest.raises(SlotError,match='第 4 位') as error:
         coverage(files,load_collection(collect['collection']),read_receipt(draft['distilled']))
+    assert error.value.position==4  # 返修图位以结构化字段交给蒸馏 Worker
+
+
+def test_acceptance_categories_follow_collection():
+    from visual_style_agent.skill_acceptance import boundary_category,load_category
+    data={'products':[{'category':'外套'}],'category_coverage':{'外套':10,'裤子':4}}
+    assert load_category(data)=='裤子'
+    assert load_category({'products':[{'category':'箱包'}],'category_coverage':{'箱包':3}})=='箱包'
+    assert boundary_category(['外套','鞋'])=='帽'
+    assert boundary_category(['鞋','帽','围巾','手套','腰带','泳装','运动护具'])=='箱包'
 
 
 def test_recover_submitted_visual_call(tmp_path):

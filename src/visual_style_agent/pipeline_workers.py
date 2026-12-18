@@ -1,7 +1,6 @@
 """Queue-backed stage ownership and immutable handoffs for newly submitted albums."""
 import json
 import os
-import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -107,7 +106,9 @@ def execute(agent, run, session):
         if not integrity['passed']:
             return {'status':'failed','reason':'；'.join(integrity['reasons']),'collection':receipt}
         load_collection(receipt,verify_images=False)
-        return {'status':'completed','pipeline_state':'collected','collection':receipt,'next_config':configured(store.root,learning=True)}
+        # 采集 Worker 只交付采集结果；蒸馏用的模型与预算配置由调度器在交接时读取（finish），这里仅提前确认配置存在。
+        configured(store.root,learning=True)
+        return {'status':'completed','pipeline_state':'collected','collection':receipt}
     if not store.db.execute('SELECT 1 FROM jobs WHERE id=?',(job,)).fetchone():
         store.create(job,run['config'],{'queue_run':job,'seed':snap['scope']['brand'],'target':snap.get('target'),
                      'batch_inputs':[],'pipeline_owner':owner})
@@ -155,7 +156,7 @@ def execute(agent, run, session):
                 return {'status':'completed','pipeline_state':'skill_accepted','report':receipt,'version':version['skill_sha256'],
                         'package':published,'fidelity_sha256':file_hash(directory/'FIDELITY.md')}
             reason = report['layers'][-1]['reason']
-            slots = [int(i) for i in re.findall(r'第 (\d+) 位',reason)]
+            slots = report.get('repair_slots',[])
             request = freeze_file(directory/'redistill-request.json',{'skill_sha256':version['skill_sha256'],'slots':slots,
                                   'reason':reason,'source':'acceptance'})
             return {'status':'completed','pipeline_state':'skill_rejected' if snap['attempt']<2 else 'skill_blocked',
@@ -189,7 +190,12 @@ def finish(store, run, result, status, reason):
     common = {'collection_run':root,'collection':snap.get('collection',result.get('collection')),
               'revision':snap.get('revision',0),'attempt':snap.get('attempt',0)}
     if state=='collected':
-        enqueue(store,run,'distill',result['next_config'],common)
+        try:
+            config = configured(store.root,learning=True)
+        except NeedsInput as exc:
+            set_record(store,job,KEY,'result',row | {'reason':str(exc)})
+            return
+        enqueue(store,run,'distill',config,common)
     elif state=='distilled':
         enqueue(store,run,'acceptance',run['config'],common | {'distilled':result['distilled']})
     elif state=='skill_rejected':

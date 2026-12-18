@@ -1,0 +1,104 @@
+"""采集方案 2：人工保存的商品页（MHTML）离线取证。浏览器全程断网，只从保存件取页面与资源。"""
+import base64
+import json
+from email.mime.base import MIMEBase
+from email.mime.multipart import MIMEMultipart
+from email.mime.text import MIMEText
+from io import BytesIO
+
+import pytest
+from PIL import Image
+
+from visual_style_agent.cli import main
+from visual_style_agent.domain import AgentError
+from visual_style_agent.saved_pages import completeness, read_mhtml, saved_product
+
+PAGE = 'https://detail.tmall.com/item.htm?id=1104300945757'
+CDN = 'https://img.alicdn.com/imgextra/i1/2200000000/'
+
+
+def png():
+    out = BytesIO()
+    Image.new('RGB', (8, 8), (200, 40, 40)).save(out, 'PNG')
+    return out.getvalue()
+
+
+def page_html(*, detail=True, title='Fixture 连帽夹克'):
+    rich = f'<div class="descV8-richtext"><img class="richImg" src="{CDN}O1CN01detail1.jpg"></div>' if detail else ''
+    return f"""<html><head><title>{title}-tmall.com天猫</title>
+<script src="https://g.alicdn.com/app/index.js"></script></head><body>
+<div id="page-content-area">
+  <h1 class="mainTitle--a1">{title}</h1>
+  <a href="https://fixture.tmall.com/"><span title="Fixture官方旗舰店">Fixture官方旗舰店</span></a>
+  <img class="mainPic--m1" src="{CDN}O1CN01main.jpg">
+  <img class="thumbnailPic--t1" src="{CDN}O1CN01thumb1.jpg">
+  <img class="thumbnailPic--t1" src="{CDN}O1CN01thumb2.jpg">
+  <div class="generalParamsInfoItem--g1"><span class="generalParamsInfoItemTitle--x">品牌</span><span class="generalParamsInfoItemSubTitle--y">Fixture</span></div>
+  <div class="generalParamsInfoItem--g1"><span class="generalParamsInfoItemTitle--x">品类</span><span class="generalParamsInfoItemSubTitle--y">外套</span></div>
+  {rich}
+</div></body></html>"""
+
+
+def mhtml(path, html, *, url=PAGE, saved=('O1CN01main.jpg', 'O1CN01thumb1.jpg', 'O1CN01detail1.jpg')):
+    root = MIMEMultipart('related', type='text/html')
+    root['Snapshot-Content-Location'] = url
+    doc = MIMEText(html, 'html', 'utf-8')
+    doc['Content-Location'] = url
+    root.attach(doc)
+    for name in saved:
+        part = MIMEBase('image', 'png')
+        part.set_payload(base64.b64encode(png()).decode())
+        part['Content-Transfer-Encoding'] = 'base64'
+        part['Content-Location'] = CDN + name
+        root.attach(part)
+    path.write_bytes(root.as_bytes())
+    return path
+
+
+def test_read_mhtml_keeps_original_page_and_resource_urls(tmp_path):
+    saved = read_mhtml(mhtml(tmp_path / 'item.mhtml', page_html()))
+    assert saved['url'] == PAGE
+    assert set(saved['resources']) == {CDN + n for n in ('O1CN01main.jpg', 'O1CN01thumb1.jpg', 'O1CN01detail1.jpg')}
+    assert b'mainTitle--a1' in saved['document']['body']
+
+
+def test_saved_page_parses_offline_like_live_collector(tmp_path):
+    result = saved_product(mhtml(tmp_path / 'item.mhtml', page_html()))
+    assert result['passed'] and result['reasons'] == []
+    product = result['product']
+    assert (product['id'], product['brand'], product['category']) == ('1104300945757', 'Fixture', '外套')
+    assert product['source_url'] == PAGE and product['shop'] == 'Fixture官方旗舰店'
+    assert result['image_counts'] == {'main': 1, 'gallery': 2, 'detail': 1}
+    assert [row['role'] for row in product['media_occurrences']] == ['main', 'gallery', 'gallery', 'detail']
+    # 未保存的缩略图和外部脚本都被拦截，没有任何请求离开本机。
+    assert result['images_in_saved_file'] == 3 and result['blocked_requests'] >= 2
+
+
+def test_missing_detail_images_asks_for_a_new_save(tmp_path):
+    result = saved_product(mhtml(tmp_path / 'item.mhtml', page_html(detail=False)))
+    assert not result['passed'] and result['product'] is None
+    assert any('滚动到最底部' in reason for reason in result['reasons'])
+
+
+def test_completeness_flags_login_state():
+    snapshot = {'images': [{'role': 'main'}, {'role': 'detail'}], 'product_title': 't', 'login_prompt': True}
+    assert completeness(snapshot) == ['保存时页面处于登录或验证状态，请处理后重新保存']
+
+
+def test_rejects_non_mhtml_and_non_tmall_pages(tmp_path):
+    plain = tmp_path / 'page.html'
+    plain.write_text(page_html())
+    with pytest.raises(AgentError, match='网页，单个文件'):
+        read_mhtml(plain)
+    other = mhtml(tmp_path / 'other.mhtml', page_html(), url='https://item.jd.com/1.html')
+    with pytest.raises(AgentError, match='detail.tmall.com'):
+        saved_product(other)
+
+
+def test_cli_reports_result_and_exit_code(tmp_path, capsys):
+    good = mhtml(tmp_path / 'good.mhtml', page_html())
+    assert main(['saved-page', str(good)]) == 0
+    assert json.loads(capsys.readouterr().out)['product']['brand'] == 'Fixture'
+    bad = mhtml(tmp_path / 'bad.mhtml', page_html(detail=False))
+    assert main(['saved-page', str(bad)]) == 3
+    assert json.loads(capsys.readouterr().out)['passed'] is False

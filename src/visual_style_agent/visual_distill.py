@@ -20,12 +20,21 @@ SECTIONS = ('怎么用这个 Skill','品牌设计语言概要','设计原则与�
 PRIOR = '通用服装电商图通常采用浅色背景、居中构图和正面展示。把品牌特有的裁切、留白、光线、人物和卡片安排与这些先验逐项对照。'
 SPEC = Path(__file__).with_name('visual_distillation.md')
 CREATOR = Path(os.environ.get('VSA_SKILL_CREATOR') or Path.home()/'.codex/skills/.system/skill-creator')
+# 仓库自带的 Skill 编写指引。本机装有 skill-creator 时优先用它，没有时用这份，蒸馏与验收不再依赖仓库外的文件。
+BUNDLED_GUIDE = Path(__file__).with_name('skill_authoring_guide.md')
+
+
+def creator_guide():
+    external = CREATOR/'SKILL.md'
+    return (external if external.is_file() else BUNDLED_GUIDE).read_text()
 
 
 def creator_validate(root):
     script = CREATOR/'scripts/quick_validate.py'
     if not script.is_file():
-        raise AgentError('找不到 skill-creator 校验脚本，请配置 VSA_SKILL_CREATOR')
+        # 内置校验与 skill-creator 的 quick_validate 规则一致（skill_standard.validate_skill）。
+        validate_skill(package_files(root),Path(root).name)
+        return
     result = subprocess.run([sys.executable,str(script),str(root)],capture_output=True,text=True,timeout=30)
     if result.returncode:
         raise AgentError('skill-creator 校验失败 '+result.stdout.strip()[:300])
@@ -218,7 +227,7 @@ def distill(collection, directory, model, *, revision=0, previous=None, feedback
         products[p]['category'] for p in support[idmap[sha]]})} for sha,layout in observations.items()})
     freeze_file(research/'holdout.json',ground)
     freeze_file(root/'references/principles.json',rules | {'support':{k:sorted(v) for k,v in support.items()}})
-    author = VisualAuthor.model_validate(model('skill-author','visual_author',{'creator':(CREATOR/'SKILL.md').read_text(),
+    author = VisualAuthor.model_validate(model('skill-author','visual_author',{'creator':creator_guide(),
         'brand':seed['brand'],'rules':rules,'blueprint':blueprint,'references':references,'sections':list(SECTIONS),
         'instruction':'按给定章节写中文 Skill 正文，分别说明目标资料有无、纯规则、主图首批和每批六张、待补蒸馏，案例逐图填写。'}))
     if set(author.sections)!=set(SECTIONS) or sorted(c.reference for c in author.cards)!=sorted(r['reference'] for r in references):

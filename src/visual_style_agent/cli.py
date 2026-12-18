@@ -247,6 +247,9 @@ def main(argv=None):
     cmd=sub.add_parser('reference-review',help='Review previously collected images locally, without platform/model calls')
     cmd.add_argument('--manifest',type=Path,required=True);cmd.add_argument('--review',type=Path)
     cmd.add_argument('--output',type=Path,required=True)
+    cmd=sub.add_parser('saved-page',help='Check a manually saved Tmall product page (.mhtml) offline, without contacting the platform')
+    cmd.add_argument('file',type=Path);cmd.add_argument('--responses',type=Path,help='Optional detail-API response sidecar (JSON string array)')
+    cmd.add_argument('--dataset',action='store_true',help='Also read SKU/SKC bindings like the dataset collector')
     cmd=sub.add_parser('collection-design',help='Distill complete frozen albums using an existing job and its original budget')
     cmd.add_argument('--analysis-id',help='Run a separate, resumable candidate analysis without replacing the active blueprint')
     cmd.add_argument('job');cmd.add_argument('--manifest',type=Path,required=True)
@@ -269,6 +272,13 @@ def main(argv=None):
             cmd.add_argument("--references-from",type=Path)
     sub.add_parser("doctor")
     args=parser.parse_args(argv)
+    if args.command=='saved-page':
+        from .domain import NeedsInput
+        from .saved_pages import saved_product
+        try:result=saved_product(args.file,responses=args.responses,dataset=args.dataset)
+        except (AgentError,NeedsInput,ValueError,OSError,TypeError,KeyError) as error:
+            print(json.dumps({'error':str(error)},ensure_ascii=False),file=sys.stderr);return 2
+        print(json.dumps(result,ensure_ascii=False,indent=2));return 0 if result['passed'] else 3
     if args.command=='reference-review':
         from .reference_selection import export_review
         try:result=export_review(args.manifest,args.output,args.review)
