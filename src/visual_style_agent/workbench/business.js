@@ -1701,8 +1701,10 @@ function renderPipeline(rows,visible=rows) {
     skill_accepted:'Skill 可用',skill_rejected:'已退回蒸馏',skill_blocked:'验收未通过',batch_ready:'本批已就绪',waiting_input:'待处理',
     effect_review:'出图待人工打分',effect_passed:'效果验收通过',effect_failed:'效果验收未通过'};
   replace($('pipeline-stages'),rows.length ? '<section class="section"><h2>流水线进度</h2><ul>'+rows.map(row=>
-    '<li>'+escape(row.brand)+' · '+owners[row.stage_owner]+' · '+escape(states[row.state]||row.state)+' · '+count(row.tokens)+' tokens '+
-    escape((row.failed_checks||[]).map(check=>check.name+' · '+check.reason).join('，')||row.reason||'')+'</li>').join('')+'</ul></section>' : '');
+    '<li data-stage-run="'+escape(row.id)+'">'+escape(row.brand)+' · '+owners[row.stage_owner]+' · '+escape(states[row.state]||row.state)+' · '+count(row.tokens)+' tokens '+
+    escape((row.failed_checks||[]).map(check=>check.name+' · '+check.reason).join('，')||row.reason||'')+
+    (row.can_distill?' <button data-pipeline-action="distill">开始蒸馏</button>':'')+
+    (row.can_redistill?' <button data-pipeline-action="redistill">重新蒸馏</button>':'')+'</li>').join('')+'</ul></section>' : '');
   const html = visible.map(row=>{
     const id=escape(row.id);
     if(row.fidelity) {
@@ -1800,6 +1802,15 @@ $('pipeline-skills').addEventListener('click',async event=>{
   if(!action)return;
   if(action==='offline' && !confirm('下线这个 Skill 版本？'))return;
   try {await pipelineWrite(event.target.closest('section'),action,{});} catch(error){notice(error.message);}
+});
+$('pipeline-stages').addEventListener('click',async event=>{
+  const action=event.target.dataset.pipelineAction;
+  if(!action)return;
+  if(action==='redistill' && !confirm('重新蒸馏会再调用一次模型并产生费用，确定吗？'))return;
+  event.target.disabled=true;
+  const run=event.target.closest('li').dataset.stageRun;
+  try {await pipelineWrite({dataset:{pipeline:run}},action,{});notice(action==='distill'?'已排入蒸馏。':'已排入重新蒸馏。');}
+  catch(error){notice(error.message);event.target.disabled=false;}
 });
 $('pipeline-skills').addEventListener('change',async event=>{
   const input=event.target;

@@ -217,8 +217,8 @@ class AgentConfig(StrictModel):
     # Render the album in batches (main images first) with a human stop between batches.
     image_set_batches: list[Literal['gallery','detail']] | None = Field(default=None, exclude_if=lambda value: not value)
     skill_main_only: bool = Field(default=False, exclude_if=lambda value: not value)
-    # 验收 Worker 的出图效果验收：Skill 通过后实际出图的主图位数量，0 表示不出图（出图会产生图片费用）。
-    acceptance_render: int = Field(default=0, ge=0, le=12, exclude_if=lambda value: not value)
+    # 验收 Worker 的出图效果验收：Skill 通过后实际出图的主图位数量。不写时按 3 张；写 0 表示不出图（出图会产生图片费用）。
+    acceptance_render: int | None = Field(default=None, ge=0, le=12, exclude_if=lambda value: value is None)
     production_workflow_version: Literal[2] | None = None
     max_redo_rounds: int = Field(default=2,ge=0,le=2)
     store_skill_name: str | None = Field(default=None,max_length=64,pattern=r'^[a-z0-9]+(?:-[a-z0-9]+)*$')

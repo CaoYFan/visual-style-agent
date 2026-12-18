@@ -75,6 +75,21 @@ class HarnessTests(unittest.TestCase):
             with redirect_stdout(self.output), redirect_stderr(self.output):
                 self.assertEqual(check.run_command([sys.executable], self.root), 124)
 
+    def test_timeout_message_uses_given_seconds(self):
+        with patch.object(check.subprocess, "run", side_effect=subprocess.TimeoutExpired("fixture", 7)):
+            with redirect_stdout(self.output), redirect_stderr(self.output):
+                self.assertEqual(check.run_command([sys.executable], self.root, 7), 124)
+        self.assertIn("after 7 seconds", self.output.getvalue())
+
+    def test_full_test_suite_gets_long_timeout(self):
+        for env, expected in (({}, 1800), ({"VSA_CHECK_TEST_TIMEOUT": "900"}, 900), ({"VSA_CHECK_TEST_TIMEOUT": "x"}, 1800)):
+            with patch.dict(check.os.environ, env), patch.object(check, "ROOT", self.root), patch.object(check, "preflight"):
+                with patch.object(check, "run_command", side_effect=[0, 0, 0]) as run, redirect_stdout(self.output):
+                    self.assertEqual(check.main([]), 0)
+                timeouts = [call.args[2] for call in run.call_args_list]
+                self.assertEqual(timeouts, [300, 300, expected])
+                self.assertIn("pytest", run.call_args_list[-1].args[0])
+
     def test_docs_only_does_not_launch_runtime_or_tests(self):
         with patch.object(check, "ROOT", self.root), patch.object(check, "preflight") as preflight:
             with patch.object(check, "run_command") as run, redirect_stdout(self.output):

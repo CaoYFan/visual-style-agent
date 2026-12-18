@@ -11,6 +11,8 @@ from .pipeline_collection import collect_handoff, freeze_file, load_collection, 
 from .storage import canonical, digest, file_hash
 
 KEY = 'visual_pipeline'
+# 验收 Worker 效果验收默认出图张数（auto-distill.json 不写 acceptance_render 时）。
+DEFAULT_ACCEPTANCE_RENDER = 3
 ALLOWED = {'collection':{'collect'},'distill':{'visual_measure','visual_rules','visual_author'},
            'acceptance':{'visual_load','visual_answer','visual_grade','visual_boundary','render'},'generation':{'render','analyze_target'}}
 SETTINGS = {'visual_measure':'observe','visual_rules':'synthesize','visual_author':'author',
@@ -35,8 +37,12 @@ def set_record(store, job, kind, key, value):
                      (job,kind,key,canonical(value)))
 
 
+def run_id(source, owner, snapshot):
+    return 'run-'+digest([source['id'],owner,snapshot])[:24]
+
+
 def enqueue(store, source, owner, config, snapshot):
-    ident = 'run-'+digest([source['id'],owner,snapshot])[:24]
+    ident = run_id(source, owner, snapshot)
     snapshot = snapshot | {'stage_owner':owner,'scope':source['snapshot']['scope'],'items':[]}
     store.db.execute("""INSERT OR IGNORE INTO runs(id,task_id,scope_id,batch_id,config,mode,brief,status,created_at,snapshot)
         VALUES(?,?,?,?,?,'product_art','','queued',?,?)""",(ident,source['task_id'],source['scope_id'],source['batch_id'],
@@ -71,6 +77,84 @@ def configured(root, *, learning):
     return AgentConfig.model_validate(data).model_dump()
 
 
+def handoff_snapshot(run, result):
+    """采集完整后交给蒸馏的快照；finish 与工作台「开始蒸馏」用同一份，保证排队幂等。"""
+    snap = run['snapshot']
+    return {'collection_run':snap.get('collection_run',run['id']),'collection':snap.get('collection',result.get('collection')),
+            'revision':snap.get('revision',0),'attempt':snap.get('attempt',0)}
+
+
+def pending_distill(store, run):
+    """采集完整、但当时缺配置而没有排入蒸馏的运行，返回应排入的快照；否则返回 None。"""
+    rec = store.get(run['id'],KEY,'result',{})
+    if stage_owner(run)!='collection' or rec.get('state')!='collected':return None
+    common = handoff_snapshot(run, rec)
+    exists = store.db.execute('SELECT 1 FROM runs WHERE id=?',(run_id(run,'distill',common),)).fetchone()
+    return None if exists else common
+
+
+def waiting_for_config(store, run):
+    """旧版本留下的：采集做完了，但因缺配置被挂成等待处理的采集运行。"""
+    status = store.db.execute('SELECT status FROM runs WHERE id=?',(run['id'],)).fetchone()
+    return (stage_owner(run)=='collection' and status is not None and status['status']=='waiting_input'
+            and store.get(run['id'],'waiting','current',{}).get('reason')=='pipeline_config')
+
+
+def resume_distill(store, run):
+    """补上 auto-distill.json 后续跑蒸馏；重复调用返回同一个蒸馏运行。"""
+    rec = store.get(run['id'],KEY,'result',{})
+    if stage_owner(run)!='collection' or rec.get('state')!='collected':
+        raise AgentError('只有「采集完整」的运行可以开始蒸馏')
+    common = handoff_snapshot(run, rec)
+    config = configured(store.root,learning=True)
+    return enqueue(store,run,'distill',config,common)
+
+
+REDISTILL_STATES = {('distill','distill_failed'),('acceptance','skill_blocked'),('acceptance','effect_failed')}
+
+
+def can_redistill(store, run):
+    rec = store.get(run['id'],KEY,'result',{})
+    return ((stage_owner(run),rec.get('state')) in REDISTILL_STATES
+            and not store.get(run['id'],KEY,'manual_redistill'))
+
+
+def manual_redistill(store, run):
+    """人工重新蒸馏：蒸馏失败、自动重蒸用完仍被拒、效果验收不通过时各排一个蒸馏运行。
+
+    人工重蒸只给一次机会（attempt 记为 2），之后验收再被拒不会自动重蒸，避免额外费用；
+    对同一个失败运行重复调用，返回同一个蒸馏运行。
+    """
+    from .effect_acceptance import FIDELITY_DIMENSIONS
+    ident = run['id']
+    done = store.get(ident,KEY,'manual_redistill')
+    if done:return done['run_id']
+    rec = store.get(ident,KEY,'result',{})
+    owner, state, snap = stage_owner(run), rec.get('state'), run['snapshot']
+    if (owner,state) not in REDISTILL_STATES:
+        raise AgentError('只有蒸馏失败、验收未通过（自动重蒸已用完）或效果验收未通过的运行可以重新蒸馏')
+    config = configured(store.root,learning=True)
+    common = {'collection_run':snap.get('collection_run',ident),'collection':snap['collection'],
+              'revision':snap.get('revision',0),'attempt':2,'manual_from':ident}
+    if owner=='distill':
+        new = common | {k:snap[k] for k in ('previous','feedback') if k in snap}
+    elif state=='skill_blocked':
+        new = common | {'revision':common['revision']+1,'previous':snap['distilled'],'feedback':rec['feedback']}
+    else:
+        verdict = read_receipt(rec['effect_verdict'])
+        report = read_receipt(rec['effect'])
+        slots = sorted({w['position'] for w in verdict['fidelity_failures']} |
+                       {r['position'] for r in report['images'] if not r['passed']})
+        if not slots:slots = sorted(r['position'] for r in verdict['scores'])
+        request = freeze_file(store.root/'jobs'/ident/'pipeline'/'redistill-request.json',
+                              {'skill_sha256':snap['version'],'slots':slots,'reason':'；'.join(verdict['reasons']),
+                               'source':'effect','fidelity_dimensions':list(FIDELITY_DIMENSIONS)})
+        new = common | {'revision':common['revision']+1,'previous':snap['distilled'],'feedback':request}
+    target = enqueue(store,run,'distill',config,new)
+    set_record(store,ident,KEY,'manual_redistill',{'run_id':target})
+    return target
+
+
 def rendering(run):
     """会提交图片的运行：工作台出图（generation）与验收 Worker 的效果验收出图。"""
     owner = stage_owner(run)
@@ -85,8 +169,12 @@ def queue_effect(store, run, row, common):
         config = configured(store.root,learning=False)
     except NeedsInput:
         return None
-    count = config.get('acceptance_render') or 0
+    value = config.get('acceptance_render')
+    count = DEFAULT_ACCEPTANCE_RENDER if value is None else value
     if not count:return None
+    if config.get('image_adapter')=='disabled':
+        set_record(store,run['id'],KEY,'effect_skipped',{'reason':'未配置出图模型，效果验收没有出图'})
+        return None
     data = load_collection(common['collection'],verify_images=False)
     handoff = read_receipt(run['snapshot']['distilled'])
     count = min(count,len(handoff['slots']))
@@ -153,8 +241,8 @@ def execute(agent, run, session):
         if not integrity['passed']:
             return {'status':'failed','reason':'；'.join(integrity['reasons']),'collection':receipt}
         load_collection(receipt,verify_images=False)
-        # 采集 Worker 只交付采集结果；蒸馏用的模型与预算配置由调度器在交接时读取（finish），这里仅提前确认配置存在。
-        configured(store.root,learning=True)
+        # 采集 Worker 只交付采集结果；蒸馏配置由调度器在交接时读取（finish）。缺配置时停在「采集完整」，
+        # 补上配置后在工作台点「开始蒸馏」续跑，不再把已完成的采集挂成等待处理。
         return {'status':'completed','pipeline_state':'collected','collection':receipt}
     if not store.db.execute('SELECT 1 FROM jobs WHERE id=?',(job,)).fetchone():
         store.create(job,run['config'],{'queue_run':job,'seed':snap['scope']['brand'],'target':snap.get('target'),
@@ -236,8 +324,7 @@ def finish(store, run, result, status, reason):
     if status!='completed':return
     store.db.execute('UPDATE jobs SET status=?,reason=? WHERE id=?',(status,reason,job))
     if state=='batch_ready':set_record(store,job,KEY,'last_batch',result['batch'])
-    common = {'collection_run':root,'collection':snap.get('collection',result.get('collection')),
-              'revision':snap.get('revision',0),'attempt':snap.get('attempt',0)}
+    common = handoff_snapshot(run, result)
     if state=='collected':
         try:
             config = configured(store.root,learning=True)

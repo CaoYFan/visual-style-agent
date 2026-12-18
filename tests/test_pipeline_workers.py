@@ -110,7 +110,7 @@ def fixture_pipeline(directory,*,six=False,render=0):
         return output
     with patch('visual_style_agent.collection_recovery.collect_only',fixture),patch.object(PiRuntime,'run',model):
         runs=worker.drain()
-    owners=('collection','distill','acceptance')+(('acceptance',) if render else ())
+    owners=('collection','distill','acceptance')+(('acceptance',) if render is None or render else ())
     assert [(r['stage_owner'],r['status'],r['reason']) for r in runs]==[(s,'completed',None) for s in owners]
     collect,draft,publish=[svc.store.get(r['id'],KEY,'result') for r in runs[:3]]
     assert [collect['state'],draft['state'],publish['state']]==['collected','distilled','skill_accepted']

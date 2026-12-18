@@ -5,9 +5,14 @@ from pathlib import Path
 from .model_budget import ModelLedger
 from .pipeline_collection import read_receipt
 from .pipeline_generation import advance, publication, resource, start
-from .pipeline_workers import KEY, set_record
+from .pipeline_workers import KEY, can_redistill, pending_distill, set_record
 from .service import ServiceError
 from .storage import file_hash
+
+
+def run_row(store,ident):
+    row = store.db.execute('SELECT id,snapshot,config FROM runs WHERE id=?',(ident,)).fetchone()
+    return {'id':row['id'],'snapshot':json.loads(row['snapshot'] or '{}'),'config':json.loads(row['config'])}
 
 
 def overview(store,real_only):
@@ -37,6 +42,12 @@ def overview(store,real_only):
             if file_hash(report)!=rec['fidelity_sha256']:raise ServiceError(409,'验收报告已变化')
             public.update(version=rec['version'],offline=bool(store.get(ident,KEY,'offline')),
                 fidelity=report.read_text(),main_count=len(handoff['slots']),switches=store.get(ident,KEY,'switches',{}))
+        if owner=='collection' and rec.get('state')=='collected':
+            public['can_distill'] = pending_distill(store,run_row(store,ident)) is not None
+        elif owner=='collection' and row['status']=='waiting_input' and waiting.get('reason')=='pipeline_config':
+            public['can_distill'] = True
+        if rec.get('state') in {'distill_failed','skill_blocked','effect_failed'}:
+            public['can_redistill'] = can_redistill(store,run_row(store,ident))
         if rec.get('effect'):
             from .effect_acceptance import public_view
             public['effect'] = public_view(rec['effect'],rec.get('effect_verdict'))
@@ -56,6 +67,7 @@ def action(service,ident,kind,body):
     run = service.scheduler.run(ident)
     if kind in {'continue','redo'}:return 202,advance(service,run,kind,body)
     if kind=='effect-score':return 200,effect_score(store,run,ident,body)
+    if kind in {'distill','redistill'}:return 202,{'run_id':requeue(service,run,kind)}
     row,handoff,root = publication(store,ident,available=kind!='offline')
     if body.get('version')!=row['version']:raise ServiceError(409,'Skill 版本冲突')
     if kind=='generate':return 202,start(service,run,body)
@@ -84,6 +96,23 @@ def download(store,ident,position=None):
     if not path.is_relative_to(store.root/'jobs'/ident) or file_hash(path)!=asset['sha256']:
         raise ServiceError(409,'工作台文件与回执不符')
     return path
+
+
+def requeue(service,run,kind):
+    store = service.store
+    """「开始蒸馏」（补配置后续跑）与「重新蒸馏」（失败后人工重来）。"""
+    from .domain import AgentError, NeedsInput
+    from .pipeline_workers import configured, manual_redistill, resume_distill, waiting_for_config
+    try:
+        if kind=='distill' and waiting_for_config(store,run):
+            configured(store.root,learning=True)
+            service.scheduler.enqueue(run['id'],'resume')
+            return run['id']
+        return resume_distill(store,run) if kind=='distill' else manual_redistill(store,run)
+    except NeedsInput as exc:
+        raise ServiceError(409,str(exc)) from exc
+    except AgentError as exc:
+        raise ServiceError(409,str(exc)) from exc
 
 
 def effect_score(store,run,ident,body):

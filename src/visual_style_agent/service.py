@@ -400,6 +400,9 @@ class Service:
             if os.environ.get('VSA_TMALL_LIVE_ENABLED') != '1':raise ServiceError(503, '本机服务尚未启用真实天猫采集。')
             existing=existing_item(self.store,link['canonical_url'],1 if body.get('pipeline_version')==4 else None)
             if existing:
+                held=json.loads(existing['request'])['config']['platform_options'].get('seed_category')
+                if category and category!=held:
+                    raise ServiceError(409,f"该商品已有进行中的采集任务（品类：{held or '未填写'}），请等它结束或停止后再用新品类提交。")
                 return 202,self.batch(existing['batch_id']) | {
                     'platform':'tmall','queue_position':queue_position(self.store,existing['id']),'duplicate':True}
             profile = Path(os.environ.get('VSA_COLLECTOR_PROFILE') or os.environ.get('VSA_TMALL_PROFILE', '.browser-profiles/tmall-main')).resolve()

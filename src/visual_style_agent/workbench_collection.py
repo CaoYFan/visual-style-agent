@@ -43,10 +43,11 @@ def queued(store):
 
 
 def existing_item(store, url, pipeline=None):
+    """同一链接正在排队、采集或等待处理时视为重复；采集结束（完成、失败、取消）后可以重新提交。"""
     return store.db.execute(ROWS+''' AND json_extract(i.data,'$.value')=?
         AND json_extract(b.request,'$.config.platform_options.visual_pipeline') IS ?
         AND i.status IN ('validating','needs_identity','grouped')
-        AND (r.status IS NULL OR r.status NOT IN ('failed','cancelled'))
+        AND (r.status IS NULL OR r.status NOT IN ('failed','cancelled','completed'))
         AND NOT EXISTS (SELECT 1 FROM records WHERE job=i.id AND kind='collection_control' AND key='stop')
         ORDER BY c.created_at,i.id LIMIT 1''',(url,pipeline)).fetchone()
 

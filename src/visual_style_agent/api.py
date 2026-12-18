@@ -95,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
         workbench = parts[:2] == ['v1','workbench']
         skill_generation = workbench and len(parts)==6 and parts[2]=='skills' and parts[5]=='generation'
         effect_action = workbench and len(parts)==5 and parts[2]=='runs' and parts[4] in {'tokens','effect-cancel','final-review','album-copy'}
-        pipeline_action = workbench and len(parts)==5 and parts[2]=="pipeline" and parts[4] in {"generate","continue","redo","reference","offline","effect-score"}
+        pipeline_action = workbench and len(parts)==5 and parts[2]=="pipeline" and parts[4] in {"generate","continue","redo","reference","offline","effect-score","distill","redistill"}
         allowed = (pipeline_action or skill_generation or effect_action or path=='/v1/workbench/collections' or workbench and len(parts)==5 and parts[2]=='items'
             and parts[4] in {'verify','retry','recheck','tokens','effects','effect-cancel','effect-assets','final-review','redistill','skill-review','model-switch'} or workbench and len(parts)==4 and parts[2]=='items' and self.command=='DELETE') if write else (workbench or len(parts)==5 and parts[:2]==['v1','runs'] and parts[3]=='artifacts')
         if allowed and self._same_origin_browser():

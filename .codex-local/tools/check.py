@@ -76,12 +76,22 @@ def preflight(root):
     print(f"PASS: Python {sys.version.split()[0]}, Node {actual}, locked dependencies", flush=True)
 
 
-def run_command(command, root):
+COMMAND_TIMEOUT = 300
+# 全量离线测试约 9 分钟（GitHub 托管机器上更慢），单独给足时间；可用环境变量调整。
+TEST_TIMEOUT_DEFAULT = 1800
+
+
+def test_timeout():
+    value = os.environ.get("VSA_CHECK_TEST_TIMEOUT", "")
+    return int(value) if value.isdigit() and int(value) > 0 else TEST_TIMEOUT_DEFAULT
+
+
+def run_command(command, root, timeout=COMMAND_TIMEOUT):
     print(f"RUN: {shlex.join(map(str, command))}", flush=True)
     try:
-        result = subprocess.run(command, cwd=root, env=os.environ | {"PYTHONDONTWRITEBYTECODE": "1"}, timeout=300)
+        result = subprocess.run(command, cwd=root, env=os.environ | {"PYTHONDONTWRITEBYTECODE": "1"}, timeout=timeout)
     except subprocess.TimeoutExpired:
-        print("FAIL: command timed out after 300 seconds", file=sys.stderr)
+        print(f"FAIL: command timed out after {timeout} seconds", file=sys.stderr)
         return 124
     if result.returncode:
         print(f"FAIL: command exited {result.returncode}", file=sys.stderr)
@@ -102,10 +112,11 @@ def main(argv=None):
             [shutil.which("node"), "--check", "services/pi-runner/runner.mjs"],
         ]
         with tempfile.TemporaryDirectory(prefix="visual-style-harness-") as directory:
-            commands.append([sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
-                             "--basetemp", str(Path(directory) / "pytest"), "tests"])
-            for command in commands:
-                code = run_command(command, ROOT)
+            commands = [(command, COMMAND_TIMEOUT) for command in commands]
+            commands.append(([sys.executable, "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                              "--basetemp", str(Path(directory) / "pytest"), "tests"], test_timeout()))
+            for command, timeout in commands:
+                code = run_command(command, ROOT, timeout)
                 if code:
                     return code
         print("PASS: local Harness and offline business tests; real services/visual quality unverified", flush=True)
