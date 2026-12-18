@@ -11,6 +11,7 @@
 | [collection-saved-pages.md](collection-saved-pages.md) | 离线保存件解析、同店随机 5 款、种子品类 |
 | [p0-fixes-acceptance.md](p0-fixes-acceptance.md) | P0 修复的验收标准与测试用例 |
 | [p1-fixes-acceptance.md](p1-fixes-acceptance.md) | 第二轮修复的验收标准与测试用例 |
+| [p2-fixes-acceptance.md](p2-fixes-acceptance.md) | 第三轮修复（盲评改由 Qwen 打分、账号每日上限与夜间静默、旧出图入口停用、保存件导入）的验收标准与测试用例 |
 | [api-v1.md](api-v1.md) | 本地 HTTP API 与工作台接口 |
 | [adapters.md](adapters.md) | 采集、会话与适配器契约 |
 | [relay-station.md](relay-station.md) | Relay Station 模型协议接入 |

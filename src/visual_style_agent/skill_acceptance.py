@@ -107,8 +107,10 @@ def load_rules(runtime, main):
     return rules
 
 
-def acceptance(collection, distilled, directory, model, *, model_name, date, shuffle_seed):
-    report = {'date':date,'model':model_name,'layers':[],'scores':[],'boundary':None,'blind_spots':[]}
+def acceptance(collection, distilled, directory, model, *, model_name, date, shuffle_seed, grader_name=None):
+    # grader：两臂盲评打分所用模型（双模型配置下为视觉模型 Qwen），与作答模型分开记录。
+    grader_name = grader_name or model_name
+    report = {'date':date,'model':model_name,'grader':grader_name,'layers':[],'scores':[],'boundary':None,'blind_spots':[]}
     handoff = read_receipt(distilled)
     report['skill_sha256'] = handoff['skill_sha256']
     data = load_collection(collection,verify_images=False)
@@ -182,7 +184,7 @@ def acceptance(collection, distilled, directory, model, *, model_name, date, shu
         report['repair_slots'] = [exc.position] if isinstance(exc,SlotError) else []
     report['passed'] = len(report['layers'])==4 and all(r['passed'] for r in report['layers'])
     report['skipped_layers'] = list(('格式检查','完整性检查','加载测试','两臂盲评')[len(report['layers']):])
-    fidelity = '\n'.join(['# Skill 验收报告','',f"Skill SHA-256  {report['skill_sha256']}",f"模型  {model_name} · {date}",
+    fidelity = '\n'.join(['# Skill 验收报告','',f"Skill SHA-256  {report['skill_sha256']}",f"模型  {model_name} · {date}",f"盲评打分  {grader_name}",
         '覆盖品类  '+'、'.join(report['categories']),*['- '+r['name']+' '+('通过' if r['passed'] else r['reason']) for r in report['layers']],
         *['- '+layer+' 未执行' for layer in report['skipped_layers']],
         '','## 推理得分','',*[canonical(s) for s in report['scores']],f"两臂总分差  {report.get('score_difference','未测')}",f"边界测试  {canonical(report['boundary'])}",

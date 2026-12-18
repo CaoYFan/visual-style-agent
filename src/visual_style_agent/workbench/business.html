@@ -41,6 +41,23 @@
         <p id="collection-error" role="alert" hidden></p>
         <p class="collection-feedback" id="collection-status" role="status"></p>
       </form>
+      <details class="saved-import" id="saved-import">
+        <summary>账号被风控时：导入手动保存的商品页</summary>
+        <form id="saved-import-form">
+          <fieldset id="saved-import-fields" aria-label="导入保存件">
+            <p class="audit-subtle">把种子商品和同店另外 5 款的详情页各保存一份（.mhtml 或 .html，可用「保存给 Agent」扩展），放进同一个文件夹。导入后不用采集账号，照常交给蒸馏。</p>
+            <label for="saved-import-directory">保存件所在文件夹（本机路径）</label>
+            <input id="saved-import-directory" required autocomplete="off" spellcheck="false" placeholder="例如 /Users/me/Downloads/店铺A">
+            <label for="saved-import-seed">种子商品链接</label>
+            <input id="saved-import-seed" type="url" required autocomplete="off" spellcheck="false" placeholder="种子商品的天猫详情页链接">
+            <label for="saved-import-category">品类（可选，种子页没写品类时填）</label>
+            <input id="saved-import-category" maxlength="20" autocomplete="off">
+            <button class="primary" type="submit">导入保存件</button>
+          </fieldset>
+          <p id="saved-import-error" role="alert" hidden></p>
+          <p class="collection-feedback" id="saved-import-status" role="status"></p>
+        </form>
+      </details>
     </section>
     <div id="pipeline-stages"></div>
     <div id="workflow"></div>

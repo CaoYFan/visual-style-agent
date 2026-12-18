@@ -176,6 +176,16 @@ class LearningOptimization(StrictModel):
         return self
 
 
+# platform_budget 暂停的最长自动续跑窗口：覆盖「次日 7 点」这种跨夜暂停（最长约 31 小时）。
+BUDGET_DEFER_SECONDS = 36*3600
+
+
+# 走视觉模型（vision_model）的任务；同时配了 text_model 时其余任务走文本模型。
+# 运行路由、学习预算的单次预估和整阶段预测都读这一处。visual_grade：两臂盲评打分交给 Qwen，不让作答的 GLM 自评。
+VISION_TASKS = frozenset({'visual_measure','visual_grade','observe','observe_collection','observe_palette','organize_collection',
+                          'analyze_target','plan','evaluate','evaluate_style','evaluate_set'})
+
+
 class BrowserPacing(StrictModel):
     # 普通换页间隔每次在 [navigation_min_seconds, navigation_seconds] 内均匀随机抽取；降速阶段仍固定。
     navigation_min_seconds: float = Field(default=45,ge=45,le=900,allow_inf_nan=False)
@@ -190,6 +200,10 @@ class BrowserPacing(StrictModel):
     slow_navigation_seconds: float = Field(default=60,ge=60,le=900,allow_inf_nan=False)
     verification_timeout_seconds: int = Field(default=300,ge=30,le=900)
     verification_cooldown_seconds: int = Field(default=120,ge=120,le=300)
+    # 账号保护（北京时间）：每个账号每天最多打开 navigation_per_day 个页面；0 点到 quiet_end_hour 点不打开页面。
+    # 只能调得更保守：每天不超过 150 页，静默时段至少到 7 点。
+    navigation_per_day: int = Field(default=150,ge=1,le=150)
+    quiet_end_hour: int = Field(default=7,ge=7,le=12)
 
     @model_validator(mode='after')
     def ordered(self):

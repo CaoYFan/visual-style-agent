@@ -1060,7 +1060,6 @@ function renderLibrary() {
       <div class="cover-meta cover-source"><span>来源任务 ${skill.archived ? escape(skill.source_id) : `<a href="${runURL(skill.source_id)}" data-route>${escape(skill.source_id)}</a>`}</span>
         <span class="file-spec">${skill.version != null ? 'v' + escape(skill.version) : '版本未记录'}</span></div>
       </div><div class="cover-actions">
-        ${skill.status === 'approved' ? `<button type="button" class="primary skill-generate" data-action="skill-generate" data-key="${escape(skillKey(skill))}">用此 Skill 生成</button>` : ''}
         ${runs.length ? `<a class="skill-card-runs" href="${escape(skillRunURL({skill:skillKey(skill)}))}" data-route>查看出图 ${count(runs.length)} 轮${runs.some(skillRunAction) ? ` · ${count(runs.filter(skillRunAction).length)} 待处理` : ''}</a>` : ''}
         ${skillButton(skill)}${downloadButton(skill.download,skill.filename)}</div></li>`;
   }).join('')}</ul>`);
@@ -1595,6 +1594,37 @@ $('collection-form').addEventListener('submit', async event => {
     if (session !== ui.session) return;
     if (error.status === 401) disconnect(error.message);
     collectionFeedback('', error instanceof TypeError ? '连接中断，请重试提交。' : error.message);
+  } finally {
+    fields.disabled = false;
+  }
+});
+
+let savedImportSubmission = null;
+$('saved-import-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const session = ui.session;
+  const fields = $('saved-import-fields');
+  if (!session || fields.disabled) return;
+  const category = $('saved-import-category').value.trim();
+  const body = JSON.stringify({directory:$('saved-import-directory').value.trim(), seed_url:$('saved-import-seed').value.trim(),
+    ...(category ? {category} : {})});
+  if (savedImportSubmission?.body !== body) savedImportSubmission = {body, key:crypto.randomUUID()};
+  const error = $('saved-import-error');
+  error.hidden = true;
+  fields.disabled = true;
+  $('saved-import-status').textContent = '正在逐个检查保存件（不联网），大约需要半分钟…';
+  try {
+    const result = await collectionWrite('/v1/workbench/saved-imports', body, savedImportSubmission.key);
+    if (session !== ui.session) return;
+    savedImportSubmission = null;
+    $('saved-import-status').textContent = `已导入 ${result.pages.length} 个商品，采集任务已排队，完成后自动交给蒸馏。`;
+    refresh();
+  } catch (failure) {
+    if (session !== ui.session) return;
+    if (failure.status === 401) disconnect(failure.message);
+    $('saved-import-status').textContent = '';
+    error.textContent = failure instanceof TypeError ? '连接中断，请重试导入。' : failure.message;
+    error.hidden = false;
   } finally {
     fields.disabled = false;
   }

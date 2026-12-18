@@ -7,7 +7,7 @@ import random
 import re
 import time
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urljoin, urlsplit
 from zoneinfo import ZoneInfo
@@ -21,6 +21,16 @@ AUTH_URLS=["https://detail.tmall.com","https://www.tmall.com","https://www.taoba
 PAUSED_STATUSES={"login":"login_required","platform_restricted":"access_restricted","captcha":"verification_required",
     "platform_detail_missing":"detail_review_required"}
 LEGACY_PAGE_INTERVAL=60
+ACCOUNT_ZONE=ZoneInfo('Asia/Shanghai')
+
+
+def account_clock(timestamp):
+    """账号作息按北京时间计算（每日上限的日期、0～7 点静默）。"""
+    return datetime.fromtimestamp(timestamp,ACCOUNT_ZONE)
+
+
+class AccountPause(NeedsInput):
+    """夜间静默或当天页数用完：退出并排队到 retry_at，不在进程里等几个小时。"""
 HTTP_ACCESS_REASONS={401:'login',403:'platform_restricted',429:'platform_restricted'}
 ACCESS_PATH=re.compile(r'(?:^|[/_.-])(punish|captcha|verify)(?=$|[/_.-])',re.I)
 RESTRICTION_TIME=re.compile(r'预计\s*(\d{4})-(\d{1,2})-(\d{1,2})\s*(\d{1,2})\s*时')
@@ -182,6 +192,20 @@ class ChromiumSession:
         if guard := self.options.get('collection_guard'):
             guard()
 
+    def check_account_day(self, state, now=None):
+        """北京时间 0 点到 quiet_end_hour 不打开页面；当天已开满 navigation_per_day 页则停到次日 quiet_end_hour。"""
+        if self.allow_login:return
+        now=time.time() if now is None else now
+        local=account_clock(now)
+        wake=local.replace(hour=self.pacing.quiet_end_hour,minute=0,second=0,microsecond=0)
+        if local.hour<self.pacing.quiet_end_hour:
+            raise AccountPause('platform_budget',f'Account night pause: no pages before {self.pacing.quiet_end_hour:02d}:00 Beijing time',
+                retry_at=wake.timestamp())
+        day=state.get('day_navigations') or {}
+        if day.get('date')==local.date().isoformat() and day.get('count',0)>=self.pacing.navigation_per_day:
+            raise AccountPause('platform_budget',f'Daily page limit ({self.pacing.navigation_per_day}) reached; resume tomorrow at {self.pacing.quiet_end_hour:02d}:00 Beijing time',
+                retry_at=(wake+timedelta(days=1)).timestamp())
+
     def batch_rest_due(self):
         state=read_navigation_batch(self.batch_directory)
         if state.get("pending"):
@@ -254,6 +278,8 @@ class ChromiumSession:
                 due=max(self.navigation_activity().get("next_navigation_at",0),self.batch_rest_due())
                 if not self.allow_login and due-time.time()>30 and not self.metrics:
                     raise NeedsInput("platform_budget","Account quiet period is active; browser launch deferred until next_navigation_at",retry_at=due)
+            # 夜间静默或当天页数已满时不启动浏览器。
+            self.check_account_day(self.navigation_activity())
             from playwright.sync_api import sync_playwright
             self.playwright=sync_playwright().start()
             if self.metrics:
@@ -303,6 +329,7 @@ class ChromiumSession:
         state=json.loads(path.read_text()) if path.exists() else {}
         collection_navigation=self.metrics or (action=='navigate' and self.options.get('collection_dataset_version')==1)
         limits = (self.pacing.navigation_per_ten_minutes,self.pacing.navigation_per_hour) if collection_navigation else (60,120)
+        if action=='navigate':self.check_account_day(state,now)
         for key in ("navigation_times","other_operation_times"):
             state[key]=[at for at in state.get(key,[]) if at>now-3600]
         timestamps=state["navigation_times"]+state["other_operation_times"]
@@ -324,6 +351,10 @@ class ChromiumSession:
             raise NeedsInput("platform_budget","Platform account operation budget exhausted; wait for the window to reset",retry_at=retry_at)
         kind="navigation_times" if action in {"navigate","manual_login"} else "other_operation_times"
         state[kind].append(now)
+        if action=='navigate' and not self.allow_login:
+            date=account_clock(now).date().isoformat()
+            day=state.get('day_navigations') or {}
+            state['day_navigations']={'date':date,'count':(day.get('count',0) if day.get('date')==date else 0)+1}
         state["last_action"]=action;write_json(path,state)
         return counts
 
@@ -353,6 +384,7 @@ class ChromiumSession:
     def before_collection_navigation(self, kind, *, access_check=False):
         activity=self.account_directory/'activity.json'
         state=self.navigation_activity()
+        self.check_account_day(state)
         self.wait_until(max(state.get('next_navigation_at',0),self.batch_rest_due()))
         while True:
             status=session_status(self.options)
@@ -363,7 +395,7 @@ class ChromiumSession:
                 account_counts=self.charge('navigate')
                 break
             except NeedsInput as error:
-                if error.reason != 'platform_budget' or error.retry_at is None:
+                if error.reason != 'platform_budget' or error.retry_at is None or isinstance(error,AccountPause):
                     raise
                 self.metrics.data.setdefault('budget_waits',[]).append({'at':time.time(),'retry_at':error.retry_at})
                 self.metrics.save()

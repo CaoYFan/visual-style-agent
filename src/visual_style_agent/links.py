@@ -16,7 +16,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit, quote
 
-from .domain import AgentError, BatchItem, BatchSubmission, LinkVerdict, NeedsInput, PLATFORM_ACCESS_PAUSES, PLATFORM_ACCOUNT_PAUSES
+from .domain import AgentError, BatchItem, BatchSubmission, LinkVerdict, NeedsInput, PLATFORM_ACCESS_PAUSES, PLATFORM_ACCOUNT_PAUSES, BUDGET_DEFER_SECONDS
 from .intake import Intake, canonical_url, normalized
 from .storage import Store, canonical, digest
 
@@ -386,7 +386,7 @@ class LinkWorker:
         result=result | {"elapsed_ms":round((time.time()-started)*1000,2)}
         if result["reason"]=="resource_busy" and result["status"]=="needs_input":result["retry_at"]=time.time()+5
         due=result.get("retry_at")
-        deferred=result["status"]=="needs_input" and result["reason"] in {"platform_budget","resource_busy"} and type(due) in {int,float} and time.time()<due<=time.time()+3600
+        deferred=result["status"]=="needs_input" and result["reason"] in {"platform_budget","resource_busy"} and type(due) in {int,float} and time.time()<due<=time.time()+BUDGET_DEFER_SECONDS
         if result["status"]=="valid":
             identity=result.get("identity",{})
             existing=(item.get("brand") or {}).get("name")

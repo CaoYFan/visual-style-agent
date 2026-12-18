@@ -4,6 +4,8 @@ import re
 import hashlib
 import json
 import os
+import random
+import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack,contextmanager,nullcontext
@@ -16,6 +18,9 @@ from PIL import Image
 
 from .domain import AgentError, NeedsInput, Product, ProductUnavailable
 from .storage import atomic_write, file_hash, single_task_lock, write_json
+
+# 保存件导入时下载原图的间隔（秒，均匀随机），与在线采集 BrowserPacing 的 CDN 默认间隔一致。
+SAVED_CDN_DELAY=(1.5,4.0)
 
 
 def product_link(value: str):
@@ -135,7 +140,7 @@ def checkpoint_original(directory,source,original,sha,raw_path):
 class TmallPlatform:
     """Structured public pages or explicit local captures; credentials stay outside options."""
     def __init__(self,options,client=None):
-        if options.get("source_mode","browser") not in {"public_http","browser"}:raise AgentError("Unknown Tmall source mode")
+        if options.get("source_mode","browser") not in {"public_http","browser","saved_pages"}:raise AgentError("Unknown Tmall source mode")
         if type(options.get("candidate_limit",20)) is not int or not 1<=options.get("candidate_limit",20)<=20:raise AgentError("Tmall candidate limit must be between one and twenty")
         if type(options.get("max_images",20)) is not int or not 1<=options.get("max_images",20)<=MAX_IMAGES:raise AgentError(f"Image limit must be between one and {MAX_IMAGES}")
         if options.get('media_limit_policy') not in (None,'verified_cap'):raise AgentError('Unknown Tmall media limit policy')
@@ -152,6 +157,12 @@ class TmallPlatform:
                 if not link:raise AgentError("Capture contains an unsupported product URL")
                 if link["product_id"] in self.pages:raise AgentError("Capture contains duplicate product identities")
                 self.pages[link["product_id"]]=row
+        # saved_pages：风控时人工保存的商品页，导入时已离线解析并冻结（saved_import.py）。
+        self.saved=None
+        if options.get("source_mode")=="saved_pages":
+            from .saved_import import load_manifest
+            if not options.get("saved_pages"):raise AgentError("Saved-page collection requires its frozen import manifest")
+            self.saved_manifest,self.saved=load_manifest(options["saved_pages"])
         self.urls={}
         for row in options.get("batch_inputs",[])+options.get("supplied_candidates",[]):
             value=row.get("value") or row.get("source_url")
@@ -159,6 +170,7 @@ class TmallPlatform:
                 link=product_link(value)
                 if link:self.urls[link["product_id"]]=link["canonical_url"]
         for ident,row in self.pages.items():self.urls[ident]=product_link(row["url"])["canonical_url"]
+        for ident,row in (self.saved or {}).items():self.urls[ident]=row["url"]
 
     def _file(self,value):
         path=(self.base/value).resolve()
@@ -173,6 +185,15 @@ class TmallPlatform:
     def _page(self,url):
         link=product_link(url)
         if not link:raise ProductUnavailable("Unsupported Tmall URL")
+        if self.saved is not None:
+            # 只读冻结的保存件与解析结果；load_manifest 已核对哈希，这里不联网、不开浏览器。
+            row=self.saved.get(link["product_id"])
+            if not row:raise ProductUnavailable("Product is absent from the saved-page import")
+            base=Path(row["base"])
+            info=json.loads((base/row["info"]).read_bytes())
+            page=(base/row["file"]).read_bytes()
+            if hashlib.sha256(page).hexdigest()!=row["sha256"]:raise NeedsInput("needs_evidence","保存件已改动，请重新导入")
+            return info,page
         if self.capture is not None:
             row=self.pages.get(link["product_id"])
             if not row:raise ProductUnavailable("Product is absent from the authorized capture")
@@ -223,6 +244,12 @@ class TmallPlatform:
         info,page=self._page(url)
         info=self._confirmed_category(product_id,info)
         def download(source):
+            if self.saved is not None:
+                # 保存件里多是缩略图；原图按 CDN 原地址无 Cookie 下载，节奏与在线采集的 CDN 间隔一致。
+                from . import http_assets
+                delay=SAVED_CDN_DELAY
+                if delay[1]>0:time.sleep(random.uniform(*delay))
+                return http_assets.download(source)
             if self.capture is not None:
                 asset=self.pages[info["id"]].get("asset_files",{}).get(source)
                 if not asset:raise NeedsInput("needs_evidence","Capture is missing the original product image")
@@ -439,6 +466,7 @@ class TmallPlatform:
         session_arg={'session':session} if session is not None else {}
         if self.options.get('require_resume_checkpoint'):self.validate_reference_resume()
         if self.options.get("reference_manifest"):return self._collect_frozen_reference_set(**session_arg)
+        if self.saved is not None:return self._collect_saved_reference_set()
         checker=TmallDiscovery(self.options)
         binding={k:self.options.get(k) for k in ('seed_url','account_id','media_scope','max_images','discovery_scope')}
         if self.options.get('media_limit_policy'):binding['media_limit_policy']=self.options['media_limit_policy']
@@ -480,6 +508,35 @@ class TmallPlatform:
                 variants=proof['variants']
                 public_id='tmall:'+proof['product_id'] if self.options.get('workbench_live') else proof['product_id']
                 result['product_archives'].append({'product_id':public_id,'manifest':str(path),'sha256':file_hash(path),
+                    'sku_count':len(variants['skus']),'skc_count':len(variants['skcs']),
+                    'sku_with_images':sum(bool(row['images']) for row in variants['skus']),
+                    'skc_with_images':sum(bool(row['images']) for row in variants['skcs'])})
+        write_json(self.directory/"reference-set.json",result)
+        return result
+
+    def _collect_saved_reference_set(self):
+        """人工保存的种子 + 同店 5 款：逐个归档成与在线采集相同的相册清单，再写 reference-set.json。"""
+        from .tmall_discovery import TmallDiscovery
+        manifest=self.saved_manifest
+        checker=TmallDiscovery(self.options)
+        seed_id=manifest["seed_product_id"]
+        if product_link(self.options["seed_url"])["product_id"]!=seed_id:raise AgentError("Saved-page import seed differs from the task seed")
+        products=[self.collect("seed")]
+        for page in manifest["pages"]:
+            if page["product_id"]!=seed_id:products.append(self.collect(page["product_id"]))
+        incomplete=[p["source_url"] for p in products if not checker.valid_cached_product(p)]
+        if incomplete:raise NeedsInput("needs_evidence","保存件商品的图片没有归档完整："+"、".join(incomplete))
+        result={"status":"collected","media_scope":self.options.get("media_scope","full"),"products":products,
+            "canonical_ids":[product_link(p["source_url"])["product_id"] for p in products],"distinct_primary_hashes":len({p["sha256"] for p in products}),
+            "source":"saved_pages","saved_import":str(Path(self.options["saved_pages"]).resolve()),"model_calls":0,"image_generation_calls":0}
+        if checker.dataset:
+            result['collection_dataset_version']=1
+            result['product_archives']=[]
+            for product in products:
+                path=Path(product['asset']).with_suffix('.source.json')
+                proof=json.loads(path.read_bytes())
+                variants=proof['variants']
+                result['product_archives'].append({'product_id':proof['product_id'],'manifest':str(path),'sha256':file_hash(path),
                     'sku_count':len(variants['skus']),'skc_count':len(variants['skcs']),
                     'sku_with_images':sum(bool(row['images']) for row in variants['skus']),
                     'skc_with_images':sum(bool(row['images']) for row in variants['skcs'])})

@@ -21,6 +21,13 @@ from .storage import canonical, digest, file_hash
 from .collection_recovery import collection_hold
 
 
+def legacy_generation_gate():
+    """旧出图流程停用后，新开旧流程出图一律 410（见 legacy_generation.py）。"""
+    from .legacy_generation import LegacyGenerationDisabled, refuse
+    try:refuse()
+    except LegacyGenerationDisabled as error:raise ServiceError(410,str(error)) from None
+
+
 class ServiceError(AgentError):
     def __init__(self, status: int, message: str):super().__init__(message);self.status=status
 
@@ -381,6 +388,19 @@ class Service:
         if len(parts)==5 and parts[:3]==['v1','workbench','pipeline']:
             from .pipeline_workbench import action
             return action(self,parts[3],parts[4],body)
+        if path == '/v1/workbench/saved-imports':
+            # 风控时的人工兜底：本机文件夹里的种子 + 同店 5 款保存件，离线解析后作为流水线采集任务提交。
+            from .saved_import import submit
+            if set(body)-{'directory','seed_url','category'}:raise ServiceError(400,'Unknown request fields')
+            directory=body.get('directory');category=body.get('category')
+            if not isinstance(directory,str) or not directory.strip() or len(directory)>4096:raise ServiceError(400,'请填写保存件所在的文件夹路径。')
+            if category is not None:
+                category=category.strip() if isinstance(category,str) else ''
+                if not 1<=len(category)<=20 or any(c in category for c in '\r\n\t'):raise ServiceError(400,'品类需为 1～20 个字。')
+            prepared=getattr(self,'prepared_import',None)
+            try:result=submit(self.store,directory.strip(),body.get('seed_url'),category,prepared=prepared)
+            except AgentError as error:raise ServiceError(400,str(error)) from None
+            return 202,result|{'batch':self.batch(result['batch_id'])}
         if path == '/v1/workbench/collections':
             from .domain import BrowserPacing
             from .production import TMALL_REFERENCE_COUNT, TMALL_REFERENCE_OPTIONS
@@ -482,6 +502,7 @@ class Service:
             return 202,result
         if len(parts)==6 and parts[:3]==['v1','workbench','skills'] and parts[5]=='generation':
             from .workbench_skill_generation import start_generation
+            legacy_generation_gate()
             try:
                 return 202,start_generation(self,parts[3],parts[4],body)
             except ServiceError:raise
@@ -516,6 +537,7 @@ class Service:
             # Workbench-cookie actions on an item's own distillation chain; each is an explicit user click.
             from . import collection_handoff as handoff
             from .workbench_collection import row_for
+            if parts[4]=='effects':legacy_generation_gate()
             row=row_for(self.store,parts[3])
             if not row or row['status']=='removed':raise ServiceError(404,'找不到该采集任务。')
             try:
@@ -612,12 +634,14 @@ class Service:
             return 202, start(self.store, options, row['id'], url or json.loads(row['data'])['value'])
         if path=="/v1/batches":
             request=json.loads(canonical(body))
+            if any(isinstance(item,dict) and item.get('role')=='target' for item in request.get('items',[])):legacy_generation_gate()
             for item in request.get("items",[]):
                 if isinstance(item,dict) and item.get("kind")=="image":item["value"]=str(self.asset_path(item["value"]))
             ident=self.ingress.submit(request,"batch-"+digest(key)[:24])
             return 202,self.batch(ident)
         if path=='/v1/productions':
             from .production import production_request,production_config
+            if body.get('target_asset'):legacy_generation_gate()
             target=str(self.asset_path(body['target_asset'])) if body.get('target_asset') else None
             request=production_request(body['url'],production_config(body['config']),brief=body.get('brief',''),target=target,product_info=body.get('product_info'))
             ident=self.ingress.submit(request,'production-'+digest(key)[:24])
@@ -626,6 +650,7 @@ class Service:
             asset=self.upload_asset(body)
             return 201,{"id":asset.stem,"url":"/v1/assets/"+asset.stem}
         if path=="/v1/generations":
+            legacy_generation_gate()
             source=self.scheduler.run(body["source_run_id"])
             artifact=self.store.get(source["id"],"skill_artifacts",body["skill_hash"])
             if not artifact:raise ServiceError(404,"Skill is not registered in the source run")
@@ -660,6 +685,7 @@ class Service:
                 return 201,export_delivery(self.store,ident)
             elif action=="priority":self.scheduler.priority(ident,body["priority"]);result=self.scheduler.run(ident)
             elif action=="inputs":
+                if body.get('target') or body.get('target_asset'):legacy_generation_gate()
                 payload=dict(body);payload.pop("expected_version",None)
                 if "target_asset" in payload:payload["target"]=str(self.asset_path(payload.pop("target_asset")))
                 if payload.get("target") and not Path(payload["target"]).resolve().is_relative_to(self.store.root/"intake"/"assets"):
@@ -727,6 +753,7 @@ class Service:
         allowed=None
         if path=="/v1/assets":allowed={"data"}
         elif path=='/v1/workbench/collections':allowed={'url','pipeline_version','category'}
+        elif path=='/v1/workbench/saved-imports':allowed={'directory','seed_url','category'}
         elif path.startswith('/v1/workbench/skills/') and path.endswith('/generation'):allowed={'data','product_info','sample_id','sample_sha256','album_id','album_sha256','allow_partial_plan','overlays'}
         elif path.startswith('/v1/workbench/runs/'):
             allowed={'tokens':{'add_tokens'},'effect-cancel':{'run_id','run_version'},'album-copy':{'hash','points'},
@@ -760,6 +787,14 @@ class Service:
         if allowed is not None and set(body)-allowed-{"expected_version"}:raise ServiceError(400,"Unknown request fields")
         fingerprint=digest({"path":path,"body":body})
         parts=path.strip("/").split("/")
+        self.prepared_import=None
+        if path=='/v1/workbench/saved-imports' and not self.store.db.execute("SELECT 1 FROM api_requests WHERE key=?",(key,)).fetchone():
+            # 离线解析 6 个保存件要几十秒，放在写事务之外做，不挡住采集和蒸馏 Worker。
+            from .saved_import import prepare
+            category=body.get('category')
+            if isinstance(body.get('directory'),str) and body['directory'].strip() and (category is None or isinstance(category,str)):
+                try:self.prepared_import=prepare(self.store.root,body['directory'].strip(),body.get('seed_url'),category)
+                except AgentError as error:raise ServiceError(400,str(error)) from None
         with self.store.transaction():
             prior=self.store.db.execute("SELECT * FROM api_requests WHERE key=?",(key,)).fetchone()
             if prior:

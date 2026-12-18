@@ -283,7 +283,8 @@ def execute(agent, run, session):
         if owner=='acceptance':
             receipt = acceptance(snap['collection'],snap['distilled'],directory,model,
                 date=datetime.fromtimestamp(run['created_at'],timezone.utc).isoformat(),
-                model_name=config.text_model.model_id if config.text_model else config.model_id,shuffle_seed=job)
+                model_name=config.text_model.model_id if config.text_model else config.model_id,shuffle_seed=job,
+                grader_name=pi.profile('visual_grade').model_id)
             report = read_receipt(receipt)
             version = read_receipt(snap['distilled'])
             if report['passed']:

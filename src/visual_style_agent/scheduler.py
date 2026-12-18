@@ -5,7 +5,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .domain import AgentConfig, AgentError, Batch, BrandTask, LeaseLost, PLATFORM_ACCESS_PAUSES, PLATFORM_ACCOUNT_PAUSES, QueuePolicy, Run
+from .domain import AgentConfig, AgentError, Batch, BrandTask, LeaseLost, PLATFORM_ACCESS_PAUSES, PLATFORM_ACCOUNT_PAUSES, QueuePolicy, Run, BUDGET_DEFER_SECONDS
 from .intake import Intake, freeze_image
 from .storage import Store, canonical, run_lock
 from .relay_images import poll_command
@@ -239,7 +239,8 @@ class Scheduler:
                 status="queued";next_at=time.time()+pending[0]["external_state"]["poll_after_seconds"]
             elif status=="waiting_input" and reason=="platform_budget":
                 due=(result.get("waiting") or {}).get("retry_at")
-                if type(due) in {int,float} and time.time()<due<=time.time()+3600:status="queued";next_at=due
+                # 账号夜间静默、当天页数用完会停到次日 7 点，窗口放宽到 BUDGET_DEFER_SECONDS。
+                if type(due) in {int,float} and time.time()<due<=time.time()+BUDGET_DEFER_SECONDS:status="queued";next_at=due
             elif not collection_failed and status=="waiting_input" and reason in {"model_error","stage_timeout","pi_process_exit","execution_error","platform_timeout","platform_connection"} and retries<retry_policy["max_retries"]:
                 next_at=time.time()+min(300,retry_policy["retry_delay"]*(2**retries));retries+=1
                 status,reason="queued","retry_backoff"

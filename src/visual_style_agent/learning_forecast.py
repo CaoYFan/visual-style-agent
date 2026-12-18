@@ -14,9 +14,9 @@ STAGES=('collection_analysis','distill','revise','eval','render')
 
 
 def profile(config,task):
-    vision={'visual_measure','observe','observe_collection','observe_palette','organize_collection','analyze_target','plan','evaluate','evaluate_style','evaluate_set'}
+    from .domain import VISION_TASKS
     if config.text_model and config.learning_optimization and task=='organize_collection':return config.text_model
-    return (config.vision_model if task in vision else config.text_model) if config.text_model else config
+    return (config.vision_model if task in VISION_TASKS else config.text_model) if config.text_model else config
 
 
 def workload(store,job,config):

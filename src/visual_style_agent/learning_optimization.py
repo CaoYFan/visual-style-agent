@@ -80,6 +80,12 @@ def call_stage(store,row,meta):
     return category(meta.get('task') or (stage['task'] if stage else ''),row['stage'])
 
 
+def estimate_model(config,task):
+    """单次预估按实际路由的模型计价；与 PiRuntime.profile、learning_forecast.profile 同读 domain.VISION_TASKS。"""
+    from .learning_forecast import profile as routed
+    return routed(config,task).model_id if config.text_model else config.model_id
+
+
 def check_stage_budget(store,job,config,task,key,input_tokens,output_tokens,*,attempt=1,model=None):
     from .model_budget import nano,price
     policy=config.learning_optimization
@@ -91,8 +97,7 @@ def check_stage_budget(store,job,config,task,key,input_tokens,output_tokens,*,at
         check_burn(store,job,config,name)
         items=forecast['stages'][name]['items']
         if not any(item['task']==task for item in items):raise NeedsInput('learning_forecast_input','Task is not included in the frozen whole-stage forecast: '+task)
-    profile=config.vision_model if task in {'observe','observe_collection','observe_palette','analyze_target','plan','evaluate','evaluate_style','evaluate_set'} else config.text_model
-    model=model or (profile.model_id if profile else config.model_id)
+    model=model or estimate_model(config,task)
     amount=price(input_tokens,output_tokens,config.model_budget.prices[model]) if config.model_budget else 0
     estimate={'stage':name,'input_tokens':input_tokens,'output_tokens':output_tokens,'amount':amount,'requests':1,
         'basis':'bounded_request_context_plus_stage_max_tokens','policy_sha256':digest(policy.model_dump()),

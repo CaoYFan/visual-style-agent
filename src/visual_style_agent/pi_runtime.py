@@ -236,7 +236,8 @@ class PiRuntime:
     def profile(self,task):
         if self.config.text_model:
             if self.config.learning_optimization and task=='organize_collection':return self.config.text_model
-            return self.config.vision_model if task in {"visual_measure","observe","observe_collection","observe_palette","organize_collection","analyze_target","plan","evaluate","evaluate_style","evaluate_set"} else self.config.text_model
+            from .domain import VISION_TASKS
+            return self.config.vision_model if task in VISION_TASKS else self.config.text_model
         return self.config
 
     def _paid_collection_response(self,key,payload,input_hash,model,task='observe_collection'):

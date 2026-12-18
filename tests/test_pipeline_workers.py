@@ -130,6 +130,9 @@ def fixture_pipeline(directory,*,six=False,render=0):
     assert len(set(v['reference_categories'].values()))>=2
     assert '鞋' in json.loads(files['references/categories.json'])['inferred']
     assert '推理' in files['FIDELITY.md'].decode() and read_receipt(publish['report'])['score_difference']>=2
+    # 第 7 项：报告分开记录作答模型与盲评打分模型（单模型配置下两者相同）。
+    assert read_receipt(publish['report'])['grader']==read_receipt(publish['report'])['model']
+    assert '盲评打分' in files['FIDELITY.md'].decode()
     isolated=directory/'isolated'/root.name
     shutil.copytree(root,isolated)
     shutil.rmtree(isolated/'references/research')

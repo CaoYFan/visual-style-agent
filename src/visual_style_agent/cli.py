@@ -71,6 +71,9 @@ def queue_main(args):
         elif args.command in {'batch','production'}:
             if args.command=='production':
                 from .production import production_request,production_config
+                if args.target:
+                    from .legacy_generation import refuse
+                    refuse()
                 request=production_request(args.url,production_config(args.config),brief=args.brief,target=args.target,
                     product_info=json.loads(args.product_info.read_text()) if args.product_info else None)
             else:request=json.loads(args.file.read_text())
@@ -124,6 +127,10 @@ def queue_main(args):
             scheduler.unblock(args.resource);result={"resource":args.resource,"status":"unblocked"}
         elif args.command=="queue-collection-recovery":
             result=scheduler.recover_collection(args.run,args.action)
+        elif args.command=="saved-import":
+            # 风控时的人工兜底：种子 + 同店 5 款保存件 → 流水线采集任务（不用采集账号）。
+            from .saved_import import submit
+            result=submit(scheduler.store,args.directory,args.seed,args.category)
         elif args.command=="queue-import-collection":
             from .collection_recovery import import_collection
             result=import_collection(scheduler,args.directory,AgentConfig.model_validate(json.loads(args.config.read_bytes())))
@@ -232,6 +239,8 @@ def main(argv=None):
     cmd=sub.add_parser("queue-priority");cmd.add_argument("run");cmd.add_argument("--priority",type=int,required=True)
     cmd=sub.add_parser("queue-unblock");cmd.add_argument("resource")
     cmd=sub.add_parser("queue-collection-recovery");cmd.add_argument("run");cmd.add_argument("action",choices=['retry','restart','skip'])
+    cmd=sub.add_parser("saved-import",help="Import seed + 5 same-store saved product pages as a pipeline collection")
+    cmd.add_argument("directory",type=Path);cmd.add_argument("--seed",required=True);cmd.add_argument("--category")
     cmd=sub.add_parser("queue-import-collection");cmd.add_argument("directory",type=Path);cmd.add_argument("--config",required=True,type=Path)
     cmd=sub.add_parser("queue-budget");cmd.add_argument("--scope",choices=["task","batch"],required=True)
     cmd.add_argument("--id",required=True)
@@ -332,12 +341,16 @@ def main(argv=None):
         try:result=production_preflight(production_config(args.config))
         except (AgentError,ValueError,OSError):result={'ready':False,'missing':['invalid_configuration'],'network_calls':0}
         print(json.dumps(result,ensure_ascii=False,indent=2));return 0 if result['ready'] else 2
-    queue_commands={"batch","production","production-start","batch-status","queue-run","tasks","worker","identify","brand-alias","queue-priority","queue-unblock","queue-collection-recovery","queue-import-collection","queue-budget","serve","link-worker","nodes","snapshot","pending","events"}
+    queue_commands={"batch","production","production-start","batch-status","queue-run","tasks","worker","identify","brand-alias","queue-priority","queue-unblock","queue-collection-recovery","queue-import-collection","saved-import","queue-budget","serve","link-worker","nodes","snapshot","pending","events"}
     if args.command in queue_commands:
         return queue_main(args)
     agent=Agent(args.data_dir,args.project)
     try:
         if args.command in {"demo","create","execute"}:
+            if args.target and args.command!='demo':
+                # demo 只用 mock 夹具；create/execute 带目标图会走旧出图流程。
+                from .legacy_generation import refuse
+                refuse()
             job=agent.create(read_config(args.config),args.seed,args.mode,args.target,args.brief,
                              demo_target=args.command=="demo" and args.mode!="concept_design" and not args.target,
                              job_id=args.job_id,skill_archive=getattr(args,"skill",None),skill_hash=getattr(args,"hash",None))
@@ -374,6 +387,9 @@ def main(argv=None):
             if args.command=="changes":decision.update(feedback=args.feedback,change_scope=args.change_scope)
             result=agent.decide(args.job,args.review,decision)
         elif args.command=="input":
+            if args.target:
+                from .legacy_generation import refuse
+                refuse()
             result=agent.provide_input(args.job,args.target,args.brief,args.feedback,production=json.loads(args.production.read_text()) if args.production else None)
         elif args.command=='image-set-decision':result=agent.decide_image_set(args.job,args.review,json.loads(args.file.read_text()))
         elif args.command=='image-set-export':result=agent.export_image_set(args.job)

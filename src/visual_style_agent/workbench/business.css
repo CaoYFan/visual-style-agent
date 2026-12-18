@@ -241,6 +241,11 @@ button:active {transform:translateY(1px)}
 .collection-feedback,#collection-error {font-size:13px;overflow-wrap:anywhere}
 .collection-feedback:not(:empty),#collection-error {margin-top:8px}
 #collection-error {color:#8b4126}
+.saved-import {padding:0 19px 14px}
+.saved-import summary {cursor:pointer;font-size:13px;font-weight:650;color:#5a5a5a}
+.saved-import form {padding:8px 0 0}
+.saved-import fieldset button {justify-self:start;margin-top:6px}
+#saved-import-error {color:#8b4126;font-size:13px;margin-top:8px;overflow-wrap:anywhere}
 .notice {border:1px solid #e3ce91;border-radius:6px;background:#fcf4db;color:#5e4712;padding:9px 12px}
 .empty {padding:18px 19px;color:var(--muted);font-size:14px}
 .flow.empty-flow .diagram {min-height:190px;display:grid;align-content:center;gap:10px}
