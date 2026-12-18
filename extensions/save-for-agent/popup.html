@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>保存给 Agent</title>
+<style>
+  body { font: 13px/1.5 system-ui, sans-serif; width: 300px; margin: 12px; color: #222; }
+  h1 { font-size: 15px; margin: 0 0 8px; }
+  button { width: 100%; padding: 8px; font-size: 14px; cursor: pointer; }
+  #status { margin: 10px 0 0; white-space: pre-wrap; }
+  .warn { color: #b45309; }
+  .error { color: #b91c1c; }
+  .ok { color: #15803d; }
+  label { display: block; margin-top: 12px; }
+  small { color: #666; display: block; }
+</style>
+</head>
+<body>
+<h1>保存给 Agent</h1>
+<p id="page">正在读取当前页面…</p>
+<button id="save" disabled>保存当前页面</button>
+<p id="status"></p>
+<label><input type="checkbox" id="record"> 同时记录详情接口数据</label>
+<small>默认关闭。开启后只在 detail.tmall.com 商品页生效，需刷新页面；它会读取页面自己收到的详情接口响应，不会发起请求，但会在页面里挂一个监听脚本。</small>
+<script src="popup.js"></script>
+</body>
+</html>

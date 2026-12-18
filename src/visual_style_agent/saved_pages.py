@@ -128,6 +128,13 @@ def completeness(snapshot: dict) -> list[str]:
     return reasons
 
 
+def sidecar(path: Path) -> Path | None:
+    """「保存给 Agent」扩展把接口数据存成同名的 .responses.json，放在保存件旁边时自动使用。"""
+    path = Path(path)
+    candidate = path.with_name(path.stem + '.responses.json')
+    return candidate if candidate.is_file() else None
+
+
 def saved_product(path: Path, *, responses: Path | None = None, dataset: bool = False,
                   allow_unknown_category: bool = True) -> dict:
     """读取一个商品保存件，返回与在线采集一致的商品证据，以及保存质量检查结果。"""

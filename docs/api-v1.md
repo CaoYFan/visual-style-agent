@@ -226,3 +226,4 @@ Agent摘要及Run详情增加`codex_skill_exports`，每项含`name/entry/archiv
 | POST /v1/workbench/pipeline/{验收运行}/offline | 提交 `version` 后下线，历史包和已完成图仍可查看 |
 | GET /v1/workbench/pipeline/{验收运行}/download | 下载包含运行规则、参考图和 FIDELITY.md 的包 |
 | GET /v1/workbench/pipeline/{出图运行}/images/{图位} | 下载对应图位的最终图片 |
+| POST /v1/workbench/pipeline/{效果验收运行}/effect-score | 提交 `hash`（effect-report 的 sha256）、`scorer` 与逐图位 8 维度 1～5 分，写入不可改的效果结论；详见 [效果验收](effect-acceptance.md) |

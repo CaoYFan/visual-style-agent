@@ -12,7 +12,7 @@ from .storage import canonical, digest, file_hash
 
 KEY = 'visual_pipeline'
 ALLOWED = {'collection':{'collect'},'distill':{'visual_measure','visual_rules','visual_author'},
-           'acceptance':{'visual_load','visual_answer','visual_grade','visual_boundary'},'generation':{'render','analyze_target'}}
+           'acceptance':{'visual_load','visual_answer','visual_grade','visual_boundary','render'},'generation':{'render','analyze_target'}}
 SETTINGS = {'visual_measure':'observe','visual_rules':'synthesize','visual_author':'author',
             'visual_load':'author','visual_answer':'author','visual_grade':'author','visual_boundary':'author'}
 
@@ -71,6 +71,53 @@ def configured(root, *, learning):
     return AgentConfig.model_validate(data).model_dump()
 
 
+def rendering(run):
+    """会提交图片的运行：工作台出图（generation）与验收 Worker 的效果验收出图。"""
+    owner = stage_owner(run)
+    return owner=='generation' or owner=='acceptance' and (run.get('snapshot') or {}).get('phase')=='effect'
+
+
+def queue_effect(store, run, row, common):
+    """Skill 通过验收后，按配置排一次效果验收出图；未配置出图数量时不出图、不产生图片费用。"""
+    from .effect_acceptance import effect_target
+    from .skill_layers import overlay_inputs
+    try:
+        config = configured(store.root,learning=False)
+    except NeedsInput:
+        return None
+    count = config.get('acceptance_render') or 0
+    if not count:return None
+    data = load_collection(common['collection'],verify_images=False)
+    handoff = read_receipt(run['snapshot']['distilled'])
+    count = min(count,len(handoff['slots']))
+    try:
+        target,category,from_seed = effect_target(data)
+        overlays = overlay_inputs(store.root,{'overlays':{'use_detected':False}},AgentConfig.model_validate(config))
+    except AgentError as error:
+        # 效果验收排不上不影响已发布的 Skill，只记录原因供工作台展示。
+        set_record(store,run['id'],KEY,'effect_skipped',{'reason':str(error)})
+        return None
+    snap = common | {'phase':'effect','publication':run['id'],'version':row['version'],'distilled':run['snapshot']['distilled'],
+                     'target':target,'category':category,'target_is_seed_product':from_seed,'main_count':len(handoff['slots']),
+                     'total':count,'switches':{},'overlays':overlays,'colors':[],'request_id':digest([run['id'],row['version']])}
+    ident = enqueue(store,run,'acceptance',config,snap)
+    set_record(store,ident,KEY,'command',{'positions':list(range(1,count+1)),'publication':run['id'],'end':count})
+    return ident
+
+
+def effect_render(store, run, tools, model, directory):
+    """效果验收出图：复用工作台的逐图位出图，再做自动检查，等待人工打分。"""
+    from .effect_acceptance import build_report
+    from .pipeline_generation import render_batch
+    snap = run['snapshot']
+    output = render_batch(store,run,tools,model)
+    batch = output['batch']
+    report = build_report(directory,run['id'],snap['version'],snap['target'],snap['category'],
+                          snap.get('target_is_seed_product',False),batch,tools.config.width,tools.config.height)
+    # 缺规则的图位如实记在报告里，不在效果验收中触发重蒸，避免越过蒸馏 Worker 的边界。
+    return {'status':'completed','pipeline_state':'effect_review','batch':batch,'effect':report}
+
+
 def stage_owner(run):
     return (run.get('snapshot') or {}).get('stage_owner') or (
         'collection' if run['config'].get('collection_only') and run['config']['platform_options'].get('visual_pipeline')==1 else None)
@@ -96,7 +143,7 @@ def execute(agent, run, session):
         if not cmd.get('applied'):
             agent._apply_model_budget(job,**cmd['payload'])
     elif cmd and cmd['kind'] not in {'resume','production_start'}:
-        if not (owner=='generation' and cmd['kind'] in {'reconcile','poll_image'}):
+        if not (rendering(run) and cmd['kind'] in {'reconcile','poll_image'}):
             authorize(store,job,owner,cmd['kind'])
     if owner=='collection':
         authorize(store,job,owner,'collect')
@@ -125,9 +172,9 @@ def execute(agent, run, session):
             sequence = album_sequence(data)
             positions = read_receipt(snap['feedback']).get('slots',[])
             units = ceil(len({sequence[n-1]['sha256'] for n in positions if 1<=n<=len(sequence)})/4)
-        approved = store.get(job,KEY,'command',{}) if owner=='generation' else {}
+        approved = store.get(job,KEY,'command',{}) if rendering(run) else {}
         work = {'distill':{'visual_rules':1,'visual_author':1},'collection_analysis':{'visual_measure':units}} if owner=='distill' else (
-            {'eval':{'visual_load':1,'visual_answer':h*2,'visual_grade':h,'visual_boundary':1}} if owner=='acceptance' else
+            {'eval':{'visual_load':1,'visual_answer':h*2,'visual_grade':h,'visual_boundary':1}} if owner=='acceptance' and not rendering(run) else
             {'render':{'render_image':approved['end']},'distill':{'analyze_target':int(snap['overlays']['use_detected'])}})
         store.put(job,'learning_forecast_work','current',{'workload':work})
     tools = Tools(store,job,config)
@@ -143,6 +190,8 @@ def execute(agent, run, session):
             receipt = distill(snap['collection'],directory,model,revision=snap['revision'],
                               previous=snap.get('previous'),feedback=feedback)
             return {'status':'completed','pipeline_state':'distilled','distilled':receipt}
+        if owner=='acceptance' and snap.get('phase')=='effect':
+            return effect_render(store,run,tools,model,directory)
         if owner=='acceptance':
             receipt = acceptance(snap['collection'],snap['distilled'],directory,model,
                 date=datetime.fromtimestamp(run['created_at'],timezone.utc).isoformat(),
@@ -182,7 +231,7 @@ def finish(store, run, result, status, reason):
             state = {'collection':'collection_incomplete','distill':'distill_failed'}.get(owner,status)
     row = {'stage_owner':owner,'state':state,'reason':result.get('reason') if result['status']=='failed' else reason,'run_id':job,
            'collection_run':root,'brand':snap['scope']['brand'],'is_mock':run['config']['execution']=='mock'}
-    row.update({k:result[k] for k in ('report','version','package','fidelity_sha256','collection','distilled','feedback','batch') if k in result})
+    row.update({k:result[k] for k in ('report','version','package','fidelity_sha256','collection','distilled','feedback','batch','effect') if k in result})
     set_record(store,job,KEY,'result',row)
     if status!='completed':return
     store.db.execute('UPDATE jobs SET status=?,reason=? WHERE id=?',(status,reason,job))
@@ -205,6 +254,7 @@ def finish(store, run, result, status, reason):
         latest = store.get(root,KEY,'latest',{})
         if common['revision']>latest.get('revision',-1):
             set_record(store,root,KEY,'latest',{'run_id':job,'version':row['version'],'revision':common['revision']})
+        queue_effect(store,run,row,common)
     elif state=='batch_ready' and result.get('repair'):
         from .pipeline_generation import queue_repair
         queue_repair(store,run,result['repair'])

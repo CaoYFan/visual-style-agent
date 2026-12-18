@@ -75,19 +75,19 @@ def test_collection_evidence(tmp_path):
     with pytest.raises(AgentError,match='哈希'):load_collection(receipt)
     svc=Service(tmp_path/'data')
     try:
-        for owner,cmd in [('collection','visual_author'),('acceptance','render')]:
+        for owner,cmd in [('collection','visual_author'),('acceptance','visual_author')]:
             with pytest.raises(AgentError):authorize(svc.store,'test',owner,cmd)
         assert len(svc.store.events('test'))==2
     finally:svc.close()
 
 
 @contextmanager
-def fixture_pipeline(directory,*,six=False):
+def fixture_pipeline(directory,*,six=False,render=0):
     # W01/W09/W11/W13/W16/W17/W18/W20/W22/W23/W26/W30
     receipt=album(directory,six=six)
     worker=Worker(directory/'data',collection_links=False)
     svc=Service(worker.root)
-    config=AgentConfig(limits={'model_requests':240,'image_calls':50,'tool_calls':100})
+    config=AgentConfig(limits={'model_requests':240,'image_calls':50,'tool_calls':100},acceptance_render=render)
     write_json(worker.root/'auto-distill.json',config.model_dump())
     batch=worker.scheduler.intake.submit({'items':['mock://catalog/Sample/apparel/one'],'config':config.model_dump()})
     ident=worker.scheduler.batch(batch)['runs'][0]['id']
@@ -110,10 +110,11 @@ def fixture_pipeline(directory,*,six=False):
         return output
     with patch('visual_style_agent.collection_recovery.collect_only',fixture),patch.object(PiRuntime,'run',model):
         runs=worker.drain()
-    assert [(r['stage_owner'],r['status'],r['reason']) for r in runs]==[(s,'completed',None) for s in ('collection','distill','acceptance')]
-    collect,draft,publish=[svc.store.get(r['id'],KEY,'result') for r in runs]
+    owners=('collection','distill','acceptance')+(('acceptance',) if render else ())
+    assert [(r['stage_owner'],r['status'],r['reason']) for r in runs]==[(s,'completed',None) for s in owners]
+    collect,draft,publish=[svc.store.get(r['id'],KEY,'result') for r in runs[:3]]
     assert [collect['state'],draft['state'],publish['state']]==['collected','distilled','skill_accepted']
-    assert not any(r['usage'].get('image_calls') for r in runs)
+    assert not any(r['usage'].get('image_calls') for r in runs[:3])
     v=read_receipt(draft['distilled'])
     root=Path(publish['package']['entry']).parent
     files=package_files(root)

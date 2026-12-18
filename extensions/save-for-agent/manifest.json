@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "保存给 Agent",
+  "version": "0.1.0",
+  "description": "把当前天猫页面另存为单个 .mhtml 文件，供风格蒸馏 Agent 离线解析。只读，不发起任何额外请求。",
+  "minimum_chrome_version": "116",
+  "action": {"default_title": "保存给 Agent", "default_popup": "popup.html"},
+  "permissions": ["activeTab", "pageCapture", "downloads", "scripting", "storage"],
+  "optional_host_permissions": ["https://detail.tmall.com/*"]
+}

@@ -37,6 +37,9 @@ def overview(store,real_only):
             if file_hash(report)!=rec['fidelity_sha256']:raise ServiceError(409,'验收报告已变化')
             public.update(version=rec['version'],offline=bool(store.get(ident,KEY,'offline')),
                 fidelity=report.read_text(),main_count=len(handoff['slots']),switches=store.get(ident,KEY,'switches',{}))
+        if rec.get('effect'):
+            from .effect_acceptance import public_view
+            public['effect'] = public_view(rec['effect'],rec.get('effect_verdict'))
         if batch:=rec.get('batch'):
             public['batch'] = {k:batch[k] for k in ('end','total','hash')} | {'slots':[
                 {k:v for k,v in r.items() if k!='output'} | ({'image':f"/v1/workbench/pipeline/{ident}/images/{r['position']}"} if r.get('output') else {})
@@ -52,6 +55,7 @@ def action(service,ident,kind,body):
     store = service.store
     run = service.scheduler.run(ident)
     if kind in {'continue','redo'}:return 202,advance(service,run,kind,body)
+    if kind=='effect-score':return 200,effect_score(store,run,ident,body)
     row,handoff,root = publication(store,ident,available=kind!='offline')
     if body.get('version')!=row['version']:raise ServiceError(409,'Skill 版本冲突')
     if kind=='generate':return 202,start(service,run,body)
@@ -80,3 +84,19 @@ def download(store,ident,position=None):
     if not path.is_relative_to(store.root/'jobs'/ident) or file_hash(path)!=asset['sha256']:
         raise ServiceError(409,'工作台文件与回执不符')
     return path
+
+
+def effect_score(store,run,ident,body):
+    """人工为效果验收打分；结论写入不可改的 effect-verdict.json，并更新该运行的状态。"""
+    from .domain import AgentError
+    from .effect_acceptance import public_view, score
+    rec = store.get(ident,KEY,'result') or {}
+    if (run.get('snapshot') or {}).get('phase')!='effect' or rec.get('state')!='effect_review' or not rec.get('effect'):
+        raise ServiceError(409,'该运行没有待打分的效果验收')
+    try:
+        verdict = score(rec['effect'],body,store.root/'jobs'/ident/'pipeline')
+    except AgentError as exc:
+        raise ServiceError(400,str(exc)) from exc
+    passed = read_receipt(verdict)['passed']
+    set_record(store,ident,KEY,'result',rec | {'state':'effect_passed' if passed else 'effect_failed','effect_verdict':verdict})
+    return public_view(rec['effect'],verdict)

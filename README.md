@@ -20,6 +20,8 @@ V4 方案与进度：[技术方案](docs/design-v4.md)、[实施清单](docs/imp
 
 **采集方式（2026-12-18）**：天猫采集以「人工保存页面（.mhtml）后离线解析」为主路径，CDP 自动采集作为备用，用 `./agent saved-page 文件` 检查保存件，说明见 [采集方案 2](docs/collection-saved-pages.md)。三 Worker（采集、蒸馏、验收）只通过交接文件衔接；蒸馏配置由调度器在交接时读取，验收返修图位以 `repair_slots` 结构化字段传递，默认全品类采集（`platform_options.apparel_only=true` 时才排除非服装）。
 
+**出图效果验收（2026-12-18）**：Skill 通过文本验收后，验收 Worker 按 `auto-distill.json` 的 `acceptance_render`（默认 0，即不出图）用一件非种子商品真实出图，做尺寸、空白、商品颜色色差等自动检查，再在工作台由人按 8 个维度打 1～5 分，结论写入不可改的 `effect-verdict.json`。说明见 [效果验收](docs/effect-acceptance.md)。
+
 本地 Python Agent 框架，以串行 worker 推进多个品牌任务，实现 V3 的主链：一个种子商品＋五个独立参考 → 逐轮观察、比较、修订 → 生成完整 skill → 从归档包实际重新加载 → 通过 pi 工具出图 → 本地通知 → 等待用户确认。
 
 当前默认运行 **mock 平台、mock 模型和 mock 图像后端**。流程编排使用真实 LangGraph，所有模型节点运行于真实 `pi-agent-core@0.80.10` 的循环。PNG 是带 MOCK 标识的确定性渲染样例，不是神经网络生图，不代表真实品牌风格、商品保真或平台采集效果。

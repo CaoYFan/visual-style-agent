@@ -1696,7 +1696,8 @@ connect();
 function renderPipeline(rows,visible=rows) {
   const owners = {collection:'采集',distill:'蒸馏',acceptance:'验收',generation:'出图'};
   const states = {queued:'已排队',running:'执行中',collected:'采集完整',distilled:'已蒸馏',collection_incomplete:'采集不完整',distill_failed:'蒸馏失败',
-    skill_accepted:'Skill 可用',skill_rejected:'已退回蒸馏',skill_blocked:'验收未通过',batch_ready:'本批已就绪',waiting_input:'待处理'};
+    skill_accepted:'Skill 可用',skill_rejected:'已退回蒸馏',skill_blocked:'验收未通过',batch_ready:'本批已就绪',waiting_input:'待处理',
+    effect_review:'出图待人工打分',effect_passed:'效果验收通过',effect_failed:'效果验收未通过'};
   replace($('pipeline-stages'),rows.length ? '<section class="section"><h2>流水线进度</h2><ul>'+rows.map(row=>
     '<li>'+escape(row.brand)+' · '+owners[row.stage_owner]+' · '+escape(states[row.state]||row.state)+' · '+count(row.tokens)+' tokens '+
     escape((row.failed_checks||[]).map(check=>check.name+' · '+check.reason).join('，')||row.reason||'')+'</li>').join('')+'</ul></section>' : '');
@@ -1712,6 +1713,7 @@ function renderPipeline(rows,visible=rows) {
         '<label>卖点（每行一条）<textarea name="points"></textarea></label><label>商品 Logo <input type="file" name="logo" accept="image/*"></label>'+
         '<button class="primary">生成主图</button></form></details><button data-pipeline-action="offline">下线版本</button>':'')+'</section>';
     }
+    if(row.effect) return effectSection(row);
     if(row.batch) return '<section class="section" data-pipeline="'+id+'" data-hash="'+escape(row.batch.hash)+'"><h2>'+escape(row.brand)+' · 已处理 '+row.batch.end+'/'+row.batch.total+' 位</h2><ol>'+
       row.batch.slots.map(slot=>'<li>第 '+slot.position+' 位 '+(slot.image?'<button data-action="image" data-key="'+escape(slot.image)+'" data-caption="第 '+slot.position+' 位">查看生成图</button>':escape(slot.state==='pending_distill'?'待补蒸馏':'生成失败')+' '+escape(slot.reason||''))+'</li>').join('')+'</ol>'+
       (row.batch.end<row.batch.total?'<button data-pipeline-action="continue">继续</button>':'')+
@@ -1725,6 +1727,45 @@ function renderPipeline(rows,visible=rows) {
   }
 }
 
+const CHECK_NAMES={generated:'已出图',file:'文件',size:'尺寸',not_blank:'非空白',product_color:'商品颜色'};
+function effectSection(row) {
+  const effect=row.effect, id=escape(row.id);
+  const images={};(row.batch?row.batch.slots:[]).forEach(slot=>{images[slot.position]=slot.image;});
+  const dims=[...effect.rubric.fidelity,...effect.rubric.style];
+  const scored=effect.verdict?Object.fromEntries(effect.verdict.scores.map(r=>[r.position,r])):{};
+  const checks=image=>Object.entries(image.checks).map(([name,check])=>escape(CHECK_NAMES[name]||name)+(check.passed?' ✓':' ✗')+
+    (check.delta_e!==undefined?'（ΔE '+check.delta_e+'）':'')+(check.reason&&!check.passed?' '+escape(check.reason):'')).join('，');
+  const select=(position,dim)=>'<label>'+escape(dim)+' <select name="s-'+position+'-'+escape(dim)+'" required><option value=""></option>'+
+    [1,2,3,4,5].map(n=>'<option>'+n+'</option>').join('')+'</select></label>';
+  const items=effect.images.map(image=>{
+    const pos=image.position, view=images[pos]?'<button type="button" data-action="image" data-key="'+escape(images[pos])+'" data-caption="效果验收第 '+pos+' 位">查看生成图</button>':'';
+    let scoring='';
+    if(effect.verdict&&scored[pos]) scoring='<p>'+dims.map(d=>escape(d)+' '+scored[pos][d]).join(' · ')+(scored[pos].note?' · '+escape(scored[pos].note):'')+'</p>';
+    else if(!effect.verdict&&images[pos]) scoring='<p class="effect-dims" data-position="'+pos+'">'+dims.map(d=>select(pos,d)).join(' ')+
+      ' <label>备注 <input name="n-'+pos+'" maxlength="500"></label></p>';
+    return '<li>第 '+pos+' 位 '+view+'<br>自动检查：'+checks(image)+scoring+'</li>';
+  }).join('');
+  const head='<h2>'+escape(row.brand)+' · 效果验收（'+escape(effect.category)+(effect.target_is_seed_product?'，种子商品':'')+'）</h2>'+
+    '<p>自动检查'+(effect.auto_passed?'通过':'未通过')+'。保真维度：'+effect.rubric.fidelity.map(escape).join('、')+'；风格维度：'+
+    effect.rubric.style.map(escape).join('、')+'。1～5 分，平均 ≥ '+effect.rubric.pass_mean+' 且保真维度每项 ≥ '+effect.rubric.fidelity_floor+' 才算通过。</p>';
+  if(effect.verdict) {
+    const v=effect.verdict;
+    return '<section class="section" data-pipeline="'+id+'">'+head+'<p><strong>'+(v.passed?'效果验收通过':'效果验收未通过')+'</strong> · 打分人 '+
+      escape(v.scorer)+' · 平均 '+v.mean+(v.reasons.length?' · '+v.reasons.map(escape).join('；'):'')+'</p><ol>'+items+'</ol></section>';
+  }
+  return '<section class="section" data-pipeline="'+id+'" data-hash="'+escape(effect.hash)+'">'+head+
+    '<form class="effect-score"><ol>'+items+'</ol><label>打分人 <input name="scorer" required maxlength="64"></label> '+
+    '<button class="primary">提交打分</button></form></section>';
+}
+function effectScores(form) {
+  return [...form.querySelectorAll('.effect-dims')].map(p=>{
+    const pos=Number(p.dataset.position), row={position:pos};
+    p.querySelectorAll('select').forEach(sel=>{row[sel.name.slice(('s-'+pos+'-').length)]=Number(sel.value);});
+    const note=form.elements['n-'+pos].value.trim(); if(note)row.note=note;
+    return row;
+  });
+}
+
 async function pipelineWrite(section, action, body) {
   await collectionWrite('/v1/workbench/pipeline/'+encodeURIComponent(section.dataset.pipeline)+'/'+action,
     JSON.stringify({...body,version:section.dataset.version,hash:section.dataset.hash}));
@@ -1733,6 +1774,14 @@ async function pipelineWrite(section, action, body) {
 $('pipeline-skills').addEventListener('submit', async event=>{
   const form=event.target;
   event.preventDefault();
+  if(form.classList.contains('effect-score')) {
+    const submit=form.querySelector('button.primary');
+    submit.disabled=true;
+    try {await pipelineWrite(form.closest('section'),'effect-score',{scorer:form.elements.scorer.value.trim(),scores:effectScores(form)});
+      notice('打分已提交，效果验收结论已生成。');}
+    catch(error){notice(error.message);} finally {submit.disabled=false;}
+    return;
+  }
   const button=form.querySelector('button');
   button.disabled=true;
   try {

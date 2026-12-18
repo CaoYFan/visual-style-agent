@@ -138,7 +138,9 @@ def render_batch(store,run,tools,model):
         except NeedsInput as exc:
             outcomes[n] = base | {'state':'failed','reason':str(exc)}
             continue
-        authorize(store,job,'generation','render')
+        # 工作台出图属于 generation，Skill 通过后的效果验收出图属于 acceptance；两者都只能执行 render。
+        from .pipeline_workers import stage_owner
+        authorize(store,job,stage_owner(run),'render')
         plan = {'prompt':prompt,'width':width,'height':height,'count':1}
         stage = f'slot-{n:03}-{sha[:12]}'
         payload = {'target_asset':target,'target':target['path'],'reference_images':references,'loaded_hash':sha,'plan':plan}

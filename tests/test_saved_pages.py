@@ -102,3 +102,29 @@ def test_cli_reports_result_and_exit_code(tmp_path, capsys):
     bad = mhtml(tmp_path / 'bad.mhtml', page_html(detail=False))
     assert main(['saved-page', str(bad)]) == 3
     assert json.loads(capsys.readouterr().out)['passed'] is False
+
+
+def test_cli_uses_extension_sidecar_next_to_saved_page(tmp_path, capsys):
+    from visual_style_agent.saved_pages import sidecar
+    good = mhtml(tmp_path / 'tmall-item-1.mhtml', page_html())
+    assert sidecar(good) is None
+    ident = PAGE.split('id=')[1].split('&')[0]
+    body = {'data': {'item': {'itemId': ident, 'title': 'Fixture 连帽夹克'}, 'props': {'groupProps': [{'基本信息': [{'品牌': 'Other'}]}]}}}
+    (tmp_path / 'tmall-item-1.responses.json').write_text(json.dumps([json.dumps(body)]))
+    assert sidecar(good) == tmp_path / 'tmall-item-1.responses.json'
+    # 扩展导出的接口数据被读到：品牌与页面不一致时拒绝，而不是静默忽略。
+    assert main(['saved-page', str(good)]) == 2
+    assert 'disagree' in capsys.readouterr().err
+
+
+def test_save_extension_stays_read_only():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1] / 'extensions' / 'save-for-agent'
+    manifest = json.loads((root / 'manifest.json').read_text())
+    assert manifest['manifest_version'] == 3
+    assert set(manifest['permissions']) == {'activeTab', 'pageCapture', 'downloads', 'scripting', 'storage'}
+    assert 'host_permissions' not in manifest and 'content_scripts' not in manifest
+    assert manifest['optional_host_permissions'] == ['https://detail.tmall.com/*']
+    source = '\n'.join(p.read_text() for p in root.glob('*.js'))
+    for forbidden in ('webRequest', 'chrome.debugger', 'chrome.cookies', 'XMLHttpRequest()', 'sendBeacon', 'WebSocket'):
+        assert forbidden not in source
